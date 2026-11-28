@@ -1100,9 +1100,9 @@ static int g_wws_all, g_wws_sync = -1;
 static volatile LONG64 g_wws_done;
 static volatile LONG g_wws_started;
 static HANDLE g_wws_ev, g_wws_done_ev;
-static volatile LONG g_hot_page[1 << 18];                 /* by page (hashed buckets): the frame a question last found it written by the game (SnapSet) */
+static volatile LONG g_hot_page[1 << 20];                 /* by page (hashed buckets): the frame a question last found it written by the game (SnapSet); 4 MB keeps recent writes from aliasing unrelated ranges */
 static volatile LONG g_hot_all;                           /* the frame of a question that found more written pages than it could list */
-#define HOT_BUCKET(pg) (((uint64_t)(pg) * 0x9E3779B97F4A7C15ULL) >> 46)
+#define HOT_BUCKET(pg) (((uint64_t)(pg) * 0x9E3779B97F4A7C15ULL) >> 44)
 static void hot_mark(void *const *pages, ULONG_PTR count, int all) {
     LONG fr = (LONG)g_st.frames;
     if (all) { g_hot_all = fr; return; }
