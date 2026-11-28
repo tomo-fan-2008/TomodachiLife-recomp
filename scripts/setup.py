@@ -590,11 +590,21 @@ def deps_linux(cx):
 
 
 def probe_msvc(clang, probe):
-    """True when clang can build a Windows program with the MSVC linker and the Windows SDK."""
+    """Check clang's MSVC linker / Windows SDK setup and report the toolchain error when it fails."""
     with open(os.path.join(probe, 'p.c'), 'w') as f:
         f.write('#include <windows.h>\n#include <stdio.h>\nint main(void){puts("ok");return 0;}\n')
     r = subprocess.run([clang, os.path.join(probe, 'p.c'), '-o', os.path.join(probe, 'p.exe'), '-luser32'], capture_output=True, text=True, errors='replace')
-    return not r.returncode and subprocess.run([os.path.join(probe, 'p.exe')], capture_output=True, text=True, errors='replace').stdout.strip() == 'ok'
+    if r.returncode:
+        detail = (r.stdout + r.stderr).strip()
+        raise Fail('clang cannot compile and link a Windows program. Check that the MSVC Build Tools and Windows SDK are initialized; clang said:\n' + detail[-1800:])
+    try:
+        run = subprocess.run([os.path.join(probe, 'p.exe')], capture_output=True, text=True, errors='replace')
+    except OSError as e:
+        raise Fail('clang linked its Windows test program, but it could not run (%s)' % e)
+    if run.returncode or run.stdout.strip() != 'ok':
+        detail = (run.stdout + run.stderr).strip()
+        raise Fail('clang linked its Windows test program, but it did not run correctly (exit %d): %s' % (run.returncode, detail[-1000:]))
+    return True
 
 
 def probe_nocrt(clang, probe):

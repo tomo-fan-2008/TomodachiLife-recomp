@@ -14,7 +14,7 @@ it draws with Vulkan. No Wine, no emulator.
 ## Install
 
 ```bash
-git clone https://github.com/josiahg2502-glitch/TomodachiLife-recomp.git
+git clone https://github.com/tomo-fan-2008/TomodachiLife-recomp.git
 cd TomodachiLife-recomp
 scripts/linux/install.sh ~/path/to/your/dump
 ```
