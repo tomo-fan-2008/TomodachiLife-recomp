@@ -274,6 +274,7 @@ static struct {
     /* stream ring */
     VkBuffer ring; VMem ring_mem; uint64_t ring_pos, ring_size; uint32_t gen;
     struct { uint64_t addr, size, off, stamp; LONG64 wraps; uint32_t gen, kgen; } acache[8192];      /* stamp 0: this batch only */
+    struct { uint64_t addr, size, off; LONG64 wraps; uint32_t gen, slot; uint8_t probe; int valid; } arlast; /* immediately repeated ring range */
     VkBuffer zero; VMem zero_mem;
     /* pass */
     int in_pass, pass_w, pass_h;
@@ -480,7 +481,7 @@ static uint64_t c2_ring(int s) {
     return off;
 }
 static int g_dprof;                                /* SSBU_VK_DRAWPROF (draw_prepare): also the stream ring's part of it */
-static LONG64 g_dprof_snap, g_dprof_copy, g_dprof_bytes, g_dprof_hits, g_dprof_puts;
+static LONG64 g_dprof_snap, g_dprof_copy, g_dprof_bytes, g_dprof_hits, g_dprof_puts, g_dprof_fast;
 /* Kept across batches, as OpenGL's arena_put keeps them: a range stays in the ring, until it wraps, while write watch says no
  * page of it was written since it was copied (the scan at each submission stamps what the game wrote, nvn_front_ww_note what
  * this thread wrote). Without it every batch copied every range: ~20 MB a frame on the 70-Mii title. Memory that is not
@@ -494,13 +495,27 @@ static LONG64 g_dprof_kept;
 static uint64_t ring_put(uint64_t addr, uint64_t size) {
     static int mode = -1;
     if (mode < 0) mode = getenv("SSBU_VK_RINGKEEP") ? atoi(getenv("SSBU_VK_RINGKEEP")) : 1;
+    if (g_dprof > 0) g_dprof_puts++;
+    /* Same result as the table's current-generation hit, when its exact slot still
+     * holds the entry. The slot check preserves collision-eviction behavior; the
+     * generation and wrap checks keep this shortcut inside the ring's lifetime. */
+    if (R.arlast.valid && R.arlast.probe >= 2 && R.arlast.addr == addr && R.arlast.size == size && R.arlast.gen == R.gen && R.arlast.wraps == R.ring_wraps &&
+        R.arlast.slot < 8192 && R.acache[R.arlast.slot].addr == addr && R.acache[R.arlast.slot].size == size &&
+        R.acache[R.arlast.slot].off == R.arlast.off && R.acache[R.arlast.slot].gen == R.gen && R.acache[R.arlast.slot].wraps == R.ring_wraps) {
+        if (g_dprof > 0) { g_dprof_hits++; g_dprof_fast++; }
+        return R.arlast.off;
+    }
     const unsigned h = (unsigned)(((addr >> 4) ^ (size * 0x9E3779B1u)) * 2654435761u) >> 19;
     unsigned pick = 8192, found = 8192;
-    if (g_dprof > 0) g_dprof_puts++;
     for (int probe = 0; probe < 8; probe++) {
         const unsigned i = (h + (unsigned)probe) & 8191;
         if (R.acache[i].addr == addr && R.acache[i].size == size) {
-            if (R.acache[i].gen == R.gen) { if (g_dprof > 0) g_dprof_hits++; return R.acache[i].off; }
+            if (R.acache[i].gen == R.gen) {
+                R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = R.acache[i].off;
+                R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = i; R.arlast.probe = (uint8_t)probe; R.arlast.valid = 1;
+                if (g_dprof > 0) g_dprof_hits++;
+                return R.acache[i].off;
+            }
             found = i;
             break;
         }
@@ -512,6 +527,8 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
     LONG64 t1 = g_dprof > 0 ? tk() : 0;
     if (found < 8192 && now && R.acache[found].stamp && now <= R.acache[found].stamp && R.acache[found].wraps == R.ring_wraps && R.acache[found].kgen == g_ring_kgen) {
         R.acache[found].gen = R.gen;
+        R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = R.acache[found].off;
+        R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = found; R.arlast.probe = (uint8_t)((found - h) & 8191); R.arlast.valid = 1;
         if (g_dprof > 0) { g_dprof_kept++; g_dprof_snap += t1 - t0; }
         return R.acache[found].off;
     }
@@ -521,6 +538,8 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
     if (g_dprof > 0) { g_dprof_snap += t1 - t0; g_dprof_copy += tk() - t1; g_dprof_bytes += (LONG64)size; }
     R.acache[to].addr = addr; R.acache[to].size = size; R.acache[to].off = off; R.acache[to].gen = R.gen;
     R.acache[to].stamp = stamp; R.acache[to].wraps = R.ring_wraps; R.acache[to].kgen = g_ring_kgen;
+    R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = off;
+    R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = to; R.arlast.probe = (uint8_t)((to - h) & 8191); R.arlast.valid = 1;
     return off;
 }
 
@@ -1137,12 +1156,51 @@ static void bk_copy(Tex *s, const View *sv, const int *sr, Tex *d, const View *d
 /* Session 8: textures made and read AHEAD of their first draw (tex_ahead, below), and what is still made at a draw. */
 static LONG64 g_ta_n, g_ta_bytes, g_ta_tk, g_ta_max_tk, g_late_n, g_late_tk, g_late_fight_n, g_late_fight_tk, g_up_fr_tk, g_up_fr_bytes;
 static int g_up_fr_n, g_ta_inside;
+/* SSBU_VK_TEXDIAG=1: bounded, render-thread-only aggregates for expensive texture
+ * creation/source reads. A source read is unchanged when the front end's hash or
+ * write-watch stamp is unchanged across the read; no texture behavior is affected. */
+typedef struct { Tex *t; LONG64 makes, reads, same, make_tk, read_tk; uint64_t last_stamp; int have_stamp; } TexDiag;
+static TexDiag g_texdiag[64];
+static int g_texdiag_n, g_texdiag_on = -1;
+static TexDiag *texdiag_entry(Tex *t) {
+    if (g_texdiag_on < 0) g_texdiag_on = getenv("SSBU_VK_TEXDIAG") && atoi(getenv("SSBU_VK_TEXDIAG"));
+    if (!g_texdiag_on) return NULL;
+    for (int i = 0; i < g_texdiag_n; i++) if (g_texdiag[i].t == t) return &g_texdiag[i];
+    if (g_texdiag_n == (int)(sizeof g_texdiag / sizeof g_texdiag[0])) return NULL;
+    TexDiag *d = &g_texdiag[g_texdiag_n++]; memset(d, 0, sizeof *d); d->t = t; return d;
+}
+static uint64_t texdiag_source_stamp(Tex *t, int *known) {
+    *known = t->uploaded && !t->dirty && (t->ww_hashed || t->hash != 0);
+    return t->ww_hashed ? (t->ww_seen ^ 0xa5a5a5a55a5a5a5aULL) : t->hash;
+}
+static void texdiag_report(const char *period) {
+    if (!g_texdiag_on) return;
+    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+    uint8_t emitted[64] = {0};
+    int total = 0;
+    for (int i = 0; i < g_texdiag_n; i++) if (g_texdiag[i].t && (g_texdiag[i].makes || g_texdiag[i].reads)) total++;
+    printf("nvn_vk_texdiag: %s; tracked %d textures (cap 64); counts and times are interval totals; unchanged = same front-end source stamp before/after read\n", period, total);
+    for (int rank = 0; rank < 8; rank++) {
+        int best = -1;
+        for (int i = 0; i < g_texdiag_n; i++) if (!emitted[i] && g_texdiag[i].t && (best < 0 || g_texdiag[i].read_tk + g_texdiag[i].make_tk > g_texdiag[best].read_tk + g_texdiag[best].make_tk)) best = i;
+        if (best < 0 || (!g_texdiag[best].makes && !g_texdiag[best].reads)) break;
+        TexDiag *d = &g_texdiag[best]; Tex *t = d->t;
+        printf("nvn_vk_texdiag: guest=%llx fmt=0x%x %dx%dx%d target=%d makes=%lld %.3fms reads=%lld %.3fms unchanged_reads=%lld\n",
+               (unsigned long long)t->guest, t->b.format, t->b.width, t->b.height, t->b.depth, t->b.target,
+               (long long)d->makes, (double)d->make_tk * 1000.0 / (double)fq.QuadPart,
+               (long long)d->reads, (double)d->read_tk * 1000.0 / (double)fq.QuadPart,
+               (long long)d->same);
+        emitted[best] = 1;
+    }
+    for (int i = 0; i < g_texdiag_n; i++) g_texdiag[i].makes = g_texdiag[i].reads = g_texdiag[i].same = g_texdiag[i].make_tk = g_texdiag[i].read_tk = 0;
+}
 static volatile LONG g_in_fight;                   /* nvn_vk_m4.c (included further down) */
 static void alias_inherit_vk(Tex *t);
 static VTex *vt_get2(Tex *t, int sync) {
     VTex *vt = t->vk;
     const int made = !vt;
     LONG64 tu0 = 0, ub0 = R.upload_bytes;
+    TexDiag *td = texdiag_entry(t);
     if (!vt) {
         tu0 = tk();
         TexBuilder *b = &t->b;
@@ -1202,6 +1260,7 @@ static VTex *vt_get2(Tex *t, int sync) {
         }
         {   static int il = -1; if (il < 0) il = getenv("SSBU_VK_IMGLOG") != NULL;      /* TEST: every image made */
             if (il) printf("imglog: frame %lld fmt 0x%x target %d %dx%dx%d levels %d layers %d samples %d mem %p guest %llx rt_tick %lld alias %d\n", (long long)nvn_front_frame_next(), b->format, b->target, vt->w, vt->h, vt->d, vt->levels, vt->layers, vt->samples, (void *)t->mem, (unsigned long long)t->guest, t->rt_tick, t->alias_from != NULL); }
+        if (td) { td->makes++; td->make_tk += tk() - tu0; }
         if (!same_mem && (can_color || vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT)) {      /* an image nothing was written to reads as zero (the OpenGL driver's behaviour, which the comparison saw) */
             VkImageSubresourceRange sr = {vt->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
             vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1216,9 +1275,13 @@ static VTex *vt_get2(Tex *t, int sync) {
     if (made) alias_inherit_vk(t);
     if (sync && nvn_front_tex_changed(t)) {
         if (!tu0) tu0 = tk();
+        int stamp_known = 0;
+        uint64_t before = td ? texdiag_source_stamp(t, &stamp_known) : 0;
+        LONG64 read0 = td ? tk() : 0;
         g_put_vt = vt;
         cmd_begin();
         if (!nvn_front_tex_read(t, vt->decode == 1, vt_put)) { static int n; if (n++ < 20) printf("nvn_vk: texture %dx%d format 0x%x: its memory is not readable; not uploaded\n", t->b.width, t->b.height, t->b.format); }
+        if (td) { td->reads++; td->read_tk += tk() - read0; if (stamp_known && td->have_stamp && before == td->last_stamp) td->same++; td->last_stamp = before; td->have_stamp = stamp_known; }
         bcd_flush();
         vt->bk_ok = 0;                             /* (decode 2) the guest memory's blocks again */
         R.uploads++;
@@ -3015,6 +3078,23 @@ static int cb_overlap(uint64_t addr, uint64_t size) {
     for (int i = 0; i < n; i++) if (g_cb[i].state == 1 && addr < g_cb[i].addr + g_cb[i].size && g_cb[i].addr < addr + size) return 1;
     return 0;
 }
+/* CPU-side commands that read or overwrite guest memory must first observe any compute
+ * writes held in a Vulkan buffer. Match OpenGL's cbuf_flush_if: land only overlapping
+ * kept ranges, and submit/wait only when a live or pending buffer overlaps. */
+static void cb_cpu_access(uint64_t addr, uint64_t size, int land_cause, int sync_cause) {
+    if (!addr || !size) return;
+    if (g_cb_nkept) cb_kept_range(addr, size, land_cause);
+    if (cb_touches(addr, size)) {
+        CB_WHY(sync_cause, addr, size); cb_sync();
+        /* cb_sync can turn the just-finished batch's pending ranges into kept
+         * buffers. Those were not in this batch's start-of-batch kept index. */
+        for (int i = 0; i < g_cb_hi; i++) {
+            CB *c = &g_cb[i];
+            if (c->state < 3 || !(addr < c->addr + c->size && c->addr < addr + size)) continue;
+            if (c->state == 3) cb_kept_land(c, land_cause); else cb_land_force(c, land_cause);
+        }
+    }
+}
 static CB *cb_new(uint64_t addr, uint64_t size) {
     CB *c = NULL, *empty = NULL, *victim = NULL;
     if (cb_keep_mode() && g_cb_nkept) {            /* SSBU_VK_CBKEEP: the buffer of the last dispatch into this very range, as the GPU left it */
@@ -3359,9 +3439,9 @@ static void dprof_draw_done(void) {
     for (int i = 0; i < 7; i++) all += (double)g_dprof_t[i] * us;
     printf("nvn_vk_drawprof: us per draw over %lld draws: stages %.2f, textures %.2f, buffers %.2f, pass+pipeline %.2f, vertex input %.2f, descriptors %.2f, push constants %.2f; all %.2f\n",
            (long long)g_dprof_n, g_dprof_t[0] * us, g_dprof_t[1] * us, g_dprof_t[2] * us, g_dprof_t[3] * us, g_dprof_t[4] * us, g_dprof_t[5] * us, g_dprof_t[6] * us, all);
-    printf("nvn_vk_drawprof:   stream ring per draw: %.1f ranges (%.1f found in this batch's cache, %.2f kept from an earlier batch), %.0f bytes copied; look-ups %.2f us, copies %.2f us (with any ring-wrap wait)\n",
-           (double)g_dprof_puts / (double)g_dprof_n, (double)g_dprof_hits / (double)g_dprof_n, (double)g_dprof_kept / (double)g_dprof_n, (double)g_dprof_bytes / (double)g_dprof_n, g_dprof_snap * us, g_dprof_copy * us);
-    memset(g_dprof_t, 0, sizeof g_dprof_t); g_dprof_n = 0; g_dprof_snap = g_dprof_copy = g_dprof_bytes = g_dprof_hits = g_dprof_puts = g_dprof_kept = 0;
+    printf("nvn_vk_drawprof:   stream ring per draw: %.1f ranges (%.1f found in this batch's cache, %.2f fast repeats, %.2f kept from an earlier batch), %.0f bytes copied; look-ups %.2f us, copies %.2f us (with any ring-wrap wait)\n",
+           (double)g_dprof_puts / (double)g_dprof_n, (double)g_dprof_hits / (double)g_dprof_n, (double)g_dprof_fast / (double)g_dprof_n, (double)g_dprof_kept / (double)g_dprof_n, (double)g_dprof_bytes / (double)g_dprof_n, g_dprof_snap * us, g_dprof_copy * us);
+    memset(g_dprof_t, 0, sizeof g_dprof_t); g_dprof_n = 0; g_dprof_snap = g_dprof_copy = g_dprof_bytes = g_dprof_hits = g_dprof_puts = g_dprof_kept = g_dprof_fast = 0;
 }
 /* At exit (vk_shutdown_at_exit): draws still queued are left out. On lavapipe a batch of new pipelines held the render
  * thread for minutes and the shutdown job behind it was never reached (every WSL run killed by its timeout, 2026-11-03). */
@@ -4124,7 +4204,10 @@ static void exec(const Cmd *m, int depth) {
     case OP_WAITSYNC: break;                       /* one queue: what was submitted before has run before */
     case OP_CONSRASTER: if (a[0] & 1) nvn_vk_missing("conservative rasterisation (nvnCommandBufferSetConservativeRasterEnable)"); break;
     case OP_DEPTHBOUNDS: if (a[0] & 1) nvn_vk_missing("the depth bounds test (nvnCommandBufferSetDepthBounds)"); break;
-    case OP_RENDER_ENABLE: R.render_off = a[1] ? nvn_front_render_off((int)a[1], a[2]) : !(a[0] & 1); break;
+    case OP_RENDER_ENABLE:
+        if (a[1] && a[2]) cb_cpu_access(a[2], 32, 1, CBW_READ);     /* OpenGL lands overlapping compute writes before comparing the counters */
+        R.render_off = a[1] ? nvn_front_render_off((int)a[1], a[2]) : !(a[0] & 1);
+        break;
     case OP_COUNTER_RESET: break;
     case OP_EVENT_SIGNAL:                          /* written when the replay reaches it, as on OpenGL, which lands no compute results there:
                                                     * landing them was a wait for the GPU in every frame of the 70-Mii island (28 ms).
@@ -4157,8 +4240,20 @@ static void exec(const Cmd *m, int depth) {
         free(t);
         break;
     }
-    case OP_COUNTER_REPORT: nvn_front_counter_report((int)a[0], a[1]); break;
-    case OP_REPORT_VALUE: nvn_front_report_value((uint32_t)a[0], a[1]); break;
+    case OP_COUNTER_REPORT:
+        if (a[1]) {
+            cb_cpu_access(a[1], 16, 3, CBW_GCMD);
+            nvn_front_counter_report((int)a[0], a[1]);
+            nvn_front_ww_note(a[1], 16); R.gen++;
+        }
+        break;
+    case OP_REPORT_VALUE:
+        if (a[1]) {
+            cb_cpu_access(a[1], 16, 3, CBW_GCMD);
+            nvn_front_report_value((uint32_t)a[0], a[1]);
+            nvn_front_ww_note(a[1], 16); R.gen++;
+        }
+        break;
     case OP_ROWSTRIDE: R.row_stride = (int64_t)a[0]; break;      /* PR #14 (xtlg511): no longer read by the copies (they carry their own strides); kept as state */
     case OP_IMAGESTRIDE: R.image_stride = (int64_t)a[0]; break;
     case OP_BARRIER: if (a[0] & 0x10) nvn_front_barrier_texmem(); break;      /* ordering bits: every draw is recorded in order; feedback is handled at the draw */
@@ -4976,6 +5071,7 @@ swap: ;
         LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
         double k = 1000.0 / (double)fq.QuadPart / 300.0;
         if (g_ts_on > 0) { static double ts_last; static LONG64 n_last; printf("nvn_vk_gpu: frames %lld..%lld: GPU time %.2f ms per frame (first to last command of %lld command buffers finished in the window)\n", (long long)frame - 300, (long long)frame, (g_ts_ns - ts_last) / 1e6 / 300.0, (long long)(g_ts_n - n_last)); ts_last = g_ts_ns; n_last = g_ts_n; }
+        texdiag_report("interval totals");
         printf("nvn_vk_perf: frames %lld..%lld ms/frame: batch replay %.2f (of it: dispatch %.2f, draw preparation %.2f, pipelines %.2f, shader modules %.2f), wait for the GPU %.2f, copy-back %.2f (waiting at batch start %.2f), present %.2f | per frame: %.1f dispatches, %.0f descriptor sets allocated, %.0f reused, %.1f submissions | pipelines not made ahead so far: %lld | holds so far: %lld, %.1f ms, longest %.1f ms\n",
                (long long)frame - 300, (long long)frame, (double)(g_tm[3] - last[3]) * k, (double)(g_tm[2] - last[2]) * k, (double)(g_tm[8] - last[8]) * k, (double)(g_tm[5] - last[5]) * k, (double)(g_tm[6] - last[6]) * k,
                (double)(g_tm[0] - last[0]) * k, (double)(g_tm[1] - last[1]) * k, (double)(g_tm[7] - last[7]) * k, (double)(g_tm[4] - last[4]) * k, (double)(R.dispatches - last_disp) / 300.0, (double)(R.sets - last_sets) / 300.0, (double)(R.sets_reused - last_reused) / 300.0, (double)(R.flushes - last_flush) / 300.0, (long long)g_pipe_miss,
@@ -5301,6 +5397,7 @@ static void frstat_report(void) {
 static void vkd_shutdown(void) {
     wd_stop();
     if (!R.ring) return;
+    texdiag_report("shutdown totals");
     {   LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
         double k = 1000.0 / (double)fq.QuadPart;
         printf("nvn_vk_tex: textures made ahead of their first use: %lld (%.0f MB, %.0f ms in all, at most %.1f ms after one present); made or read at their use: %lld times, %.0f ms (of them in fight frames: %lld, %.0f ms)\n",
