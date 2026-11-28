@@ -408,6 +408,44 @@ static LONG64 g_pf_arena_bytes, g_pf_cflush_bytes, g_pf_hash_bytes;
 static LONG64 g_gs_draws, g_gs_prog_same, g_gs_attr_set, g_gs_attr_same, g_gs_vbuf_bind, g_gs_buf_bind, g_gs_gl_binds;      /* (gl_binds: glBindBufferRange calls made) */
 static GLuint g_gs_last_prog[2];
 static uint32_t g_gs_last_attr[16];
+
+/* Per-draw translated-shader uniforms are often re-sent unchanged to the same GL program. Cache a small direct-mapped
+ * set: collisions only lose a skip, never change program state. Deleting any program invalidates the cache so a recycled
+ * GL name cannot inherit stale values. TOMO_GL_UNIFORM_CACHE=0 restores the original calls for A/B profiling. */
+typedef struct { GLuint program; GLint location; uint32_t x, y; uint8_t type; } GlUniformCacheEntry;
+static GlUniformCacheEntry g_gl_uniform_cache[64];
+static LONG64 g_gl_uniform_checks, g_gl_uniform_skips;
+static int g_gl_uniform_cache_on = -1;
+static int gl_uniform_cache_skip(GLuint program, GLint location, uint8_t type, uint32_t x, uint32_t y) {
+    if (g_gl_uniform_cache_on < 0) { const char *e = getenv("TOMO_GL_UNIFORM_CACHE"); g_gl_uniform_cache_on = !(e && e[0] == '0'); }
+    g_gl_uniform_checks++;
+    if (!g_gl_uniform_cache_on || !program) return 0;
+    unsigned i = (program * 0x9e3779b1u ^ (uint32_t)location * 0x85ebca6bu ^ type * 0xc2b2ae35u) & 63u;
+    GlUniformCacheEntry *e = &g_gl_uniform_cache[i];
+    if (e->program == program && e->location == location && e->type == type && e->x == x && e->y == y) {
+        g_gl_uniform_skips++;
+        return 1;
+    }
+    e->program = program; e->location = location; e->type = type; e->x = x; e->y = y;
+    return 0;
+}
+static void gl_uniform_cache_reset(void) { memset(g_gl_uniform_cache, 0, sizeof g_gl_uniform_cache); }
+static void gl_delete_program(GLuint program) {
+    if (!program) return;
+    gl_uniform_cache_reset();
+    glDeleteProgram(program);
+}
+static void gl_program_uniform2ui_cached(GLuint program, GLint location, GLuint x, GLuint y) {
+    if (!gl_uniform_cache_skip(program, location, 1, x, y)) glProgramUniform2ui(program, location, x, y);
+}
+static void gl_program_uniform2f_cached(GLuint program, GLint location, GLfloat x, GLfloat y) {
+    uint32_t xb, yb; memcpy(&xb, &x, sizeof xb); memcpy(&yb, &y, sizeof yb);
+    if (!gl_uniform_cache_skip(program, location, 2, xb, yb)) glProgramUniform2f(program, location, x, y);
+}
+static void gl_program_uniform1f_cached(GLuint program, GLint location, GLfloat x) {
+    uint32_t xb; memcpy(&xb, &x, sizeof xb);
+    if (!gl_uniform_cache_skip(program, location, 3, xb, 0)) glProgramUniform1f(program, location, x);
+}
 static inline LONG64 pf_now(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 static LONG64 g_pp[10]; static int g_pp_on = -1;     /* TOMO_PREPPROF=1: draw_prepare by part (ms per frame) */
 /* The per-command and per-draw scopes (commands, prep, draw calls, texture handles) cost two QueryPerformanceCounter calls
@@ -2632,7 +2670,7 @@ static GLuint shader_binary_load(uint64_t h, size_t len, GLint *ok) {
                 HS_OUT();
                 while (glGetError()) {}
                 if (*ok) { free(data); fclose(f); g_shd_loaded++; return q; }
-                glDeleteProgram(q);
+                gl_delete_program(q);
                 g_shd_refused++;
             }
             free(data);
@@ -2834,7 +2872,7 @@ static GLuint pw_load(int stage, uint64_t th, size_t tl, const char *src) {
                 glProgramParameteri(q, 0x8258 /* PROGRAM_SEPARABLE */, 1);
                 glProgramBinary(q, head[0], data, (GLsizei)head[1]);
                 glGetProgramiv(q, 0x8B82, &ok);
-                if (!ok) { glDeleteProgram(q); q = 0; }
+                if (!ok) { gl_delete_program(q); q = 0; }
             }
             free(data);
         }
@@ -2844,7 +2882,7 @@ static GLuint pw_load(int stage, uint64_t th, size_t tl, const char *src) {
         int saved = 0;
         LONG64 t0 = pf_now();
         q = shd_compile_save(stage == 0 ? 0x8B31 : 0x8B30, src, path, &ok, &saved);
-        if (q && !ok) { glDeleteProgram(q); q = 0; }
+        if (q && !ok) { gl_delete_program(q); q = 0; }
         if (saved) { InterlockedIncrement64(&g_shw_compiled); InterlockedIncrement64(&g_pw_compiled); }
         pw_cold_mark(t0);
     }
@@ -2966,7 +3004,7 @@ static int pw_job_inner(ShJob *j, GLuint pipe, GLuint empty_fs) {      /* 1 = th
         cold = dt * 50 > freq;
             if (g_fdlog) printf("fd-warm: %016llx %x %016llx %x mask %x kind %d %.1f ms frame %lld%c", (unsigned long long)vh, vl, 0ull, 0u, mask, j->stage, (double)dt * 1000.0 / (double)freq, (long long)g_st.frames, 10);
             glUseProgramStages(pipe, 0x20, 0);
-            glDeleteProgram(cs);
+            gl_delete_program(cs);
         } else InterlockedIncrement64(&g_pw_missing);
         while (glGetError()) {}
         return cold;
@@ -3000,8 +3038,8 @@ static int pw_job_inner(ShJob *j, GLuint pipe, GLuint empty_fs) {      /* 1 = th
             pw_prog_known(j);
         }
     } else InterlockedIncrement64(&g_pw_missing);
-    if (vs) glDeleteProgram(vs);
-    if (fs && fs != empty_fs) glDeleteProgram(fs);
+    if (vs) gl_delete_program(vs);
+    if (fs && fs != empty_fs) gl_delete_program(fs);
     while (glGetError()) {}
     return cold;
 }
@@ -3135,7 +3173,7 @@ static DWORD WINAPI shd_worker(LPVOID arg) {
                     GLint ok = 0;
                     int saved = 0;
                     GLuint q = shd_compile_save(0x91B9 /* COMPUTE_SHADER */, out.glsl, path, &ok, &saved);
-                    if (q) glDeleteProgram(q);
+                    if (q) gl_delete_program(q);
                     if (saved) InterlockedIncrement64(&g_pw_compiled);
                     while (glGetError()) {}
                 }
@@ -3166,7 +3204,7 @@ static DWORD WINAPI shd_worker(LPVOID arg) {
                 GLint ok = 0;
                 int saved = 0;
                 GLuint q = shd_compile_save(j->stage == 0 ? 0x8B31 : 0x8B30, out.glsl, path, &ok, &saved);
-                if (q) glDeleteProgram(q);
+                if (q) gl_delete_program(q);
                 InterlockedExchange(&g_pw_cold, 1);            /* a compile: presents wait for the workers (pw_gate) */
                 if (saved) InterlockedIncrement64(&g_shw_compiled); else InterlockedIncrement64(&g_shw_failed);
                 while (glGetError()) {}
@@ -3497,7 +3535,7 @@ static GLuint pair_link(const char *vs, const char *fs, const char *path, int *s
         char log[600] = "";
         glGetProgramInfoLog(q, sizeof log - 1, NULL, log);
         logf_limited(&nlog, 6, "nvn_gl: pair program not linked (the pipeline is used for this pair): %s\n", log);
-        glDeleteProgram(q);
+        gl_delete_program(q);
         return 0;
     }
     glGetProgramiv(q, 0x8741 /* PROGRAM_BINARY_LENGTH */, &n);
@@ -3552,7 +3590,7 @@ static GLuint pair_get(GLuint vs, GLuint fs, const char *fs_text_fixed) {
                 glGetProgramiv(q, 0x8B82, &ok);
                 HS_OUT();
                 while (glGetError()) {}
-                if (ok) { e->prog = q; e->state = 1; g_pair_loaded++; } else { glDeleteProgram(q); g_pair_refused++; }
+                if (ok) { e->prog = q; e->state = 1; g_pair_loaded++; } else { gl_delete_program(q); g_pair_refused++; }
             }
             free(data);
         }
@@ -3710,7 +3748,7 @@ static void pre_idle(void) {                       /* render thread, no job queu
                 if (q < 65536) g_prog_src[q] = e;
                 g_pre_n++; g_shd_loaded++;
                 if (g_gl_thr_on) chk[nchk++] = e;
-            } else glDeleteProgram(q);
+            } else gl_delete_program(q);
         }
         free(b);
         if (!g_gl_thr_on) nchk = 0;
@@ -3723,7 +3761,7 @@ static void pre_idle(void) {                       /* render thread, no job queu
         while (*pp && *pp != e) pp = &(*pp)->next;
         if (*pp) *pp = e->next;
         if (e->prog < 65536 && g_prog_src[e->prog] == e) g_prog_src[e->prog] = NULL;
-        glDeleteProgram(e->prog); free(e);
+        gl_delete_program(e->prog); free(e);
         g_pre_n--; g_shd_loaded--;
     }
     g_pre_ticks += pf_now() - t0;
@@ -3787,7 +3825,7 @@ static int stage_glsl(Prog *p, int s, const uint32_t *key) {
     if (st->glsl_state == 1 && ((key[0] ^ st->glsl_key[0]) & dep_a) == 0 && ((key[1] ^ st->glsl_key[1]) & dep_a) == 0 &&
         ((key[2] ^ st->glsl_key[2]) & st->glsl_tex) == 0 && ((key[3] ^ st->glsl_key[3]) & st->glsl_tex) == 0) return 1;
     if (g_shc_off < 0) g_shc_off = getenv("SSBU_NO_SHADERCACHE") != NULL;
-    if (st->glsl && g_shc_off) glDeleteProgram(st->glsl);
+    if (st->glsl && g_shc_off) gl_delete_program(st->glsl);
     st->glsl = 0;
     memset(&in, 0, sizeof in);
     in.stage = s; in.code = st->code; in.code_len = st->code_len;
@@ -3855,7 +3893,7 @@ static int stage_glsl(Prog *p, int s, const uint32_t *key) {
                 g_xm_hit++;
                 return 1;
             }
-            if (q && !hit) glDeleteProgram(q);
+            if (q && !hit) gl_delete_program(q);
         }
     }
     LONG64 pf0 = pf_now();
@@ -3942,7 +3980,7 @@ static int stage_glsl(Prog *p, int s, const uint32_t *key) {
             if (f) { fputs(src, f); fclose(f); }
         }
         logf_limited(&nlink, 20, "nvn_gl: program #%d %s stage: the driver refuses the translated GLSL:\n%s\n", p->serial, k_stage_name[s], log);
-        glDeleteProgram(st->glsl);
+        gl_delete_program(st->glsl);
         st->glsl = 0; st->glsl_state = 2;
         g_st.glsl_fail++;
         free(src);
@@ -3991,7 +4029,7 @@ static void gl_housekeeping(void) {
         if (g_dead[i].kind == K_TEX) tex_free_gl(g_dead[i].p);
         else if (g_dead[i].kind == K_PROG) {
             Prog *p = g_dead[i].p;
-            for (int s = 0; s < 6; s++) { if (p->st[s].gl) glDeleteProgramsARB(1, &p->st[s].gl); if (p->st[s].glsl && (s > 1 || g_shc_off > 0)) glDeleteProgram(p->st[s].glsl); free(p->st[s].text); memset(&p->st[s], 0, sizeof p->st[s]); }
+            for (int s = 0; s < 6; s++) { if (p->st[s].gl) glDeleteProgramsARB(1, &p->st[s].gl); if (p->st[s].glsl && (s > 1 || g_shc_off > 0)) gl_delete_program(p->st[s].glsl); free(p->st[s].text); memset(&p->st[s], 0, sizeof p->st[s]); }
         }
     }
     g_dead_n = kept;
@@ -5274,10 +5312,10 @@ static int draw_prepare(void) {
             int ss = depth_only ? 0 : S.prog[1]->sample_shading;
             if (ss != S.sample_shading) { S.sample_shading = ss; if (ss == 1 && gl_has(glMinSampleShading, "glMinSampleShading")) { glEnable(0x8C36 /* SAMPLE_SHADING */); glMinSampleShading(1.0f); } else glDisable(0x8C36); }
         }
-        if (!depth_only && S.prog[1]->st[1].glsl_alpha) { uint32_t ref; memcpy(&ref, &S.alpha_ref, 4); glProgramUniform2ui(pair ? pair : S.prog[1]->st[1].glsl, 0, (GLuint)S.alpha_func, ref); }
+        if (!depth_only && S.prog[1]->st[1].glsl_alpha) { uint32_t ref; memcpy(&ref, &S.alpha_ref, 4); gl_program_uniform2ui_cached(pair ? pair : S.prog[1]->st[1].glsl, 0, (GLuint)S.alpha_func, ref); }
         if (!depth_only && S.prog[1]->st[1].glsl_fcs) {
-            if (wide_k() != 1.0f) glProgramUniform2f(pair ? pair : S.prog[1]->st[1].glsl, 1, S.prs ? 1.0f / S.prs : 1.0f, S.prsy ? 1.0f / S.prsy : 1.0f);
-            else glProgramUniform1f(pair ? pair : S.prog[1]->st[1].glsl, 1, S.prs ? 1.0f / S.prs : 1.0f);
+            if (wide_k() != 1.0f) gl_program_uniform2f_cached(pair ? pair : S.prog[1]->st[1].glsl, 1, S.prs ? 1.0f / S.prs : 1.0f, S.prsy ? 1.0f / S.prsy : 1.0f);
+            else gl_program_uniform1f_cached(pair ? pair : S.prog[1]->st[1].glsl, 1, S.prs ? 1.0f / S.prs : 1.0f);
         }
         if (wide_k() != 1.0f) {     /* widescreen: the vertex stage's clip-space x shrinks by 1/k on a widened target, else 1 */
             static int nosq = -1; if (nosq < 0) nosq = getenv("TOMO_WIDE_NOSQUEEZE") != NULL;      /* TEST ONLY: the picture stretched instead */
@@ -5298,9 +5336,9 @@ static int draw_prepare(void) {
                  * off screen showed at the sides); a fill or a captured backdrop reaching the edge covers the sides instead. */
                 static int menu = -1; if (menu < 0) menu = !(getenv("TOMO_WIDE_MENU") && getenv("TOMO_WIDE_MENU")[0] == '0');
                 if (menu && !S.depth_tex) { if (screen) fill = fabsf(q); else clip = 1; }
-                glProgramUniform1f(pair ? pair : S.prog[0]->st[0].glsl, 3, fill);
+                gl_program_uniform1f_cached(pair ? pair : S.prog[0]->st[0].glsl, 3, fill);
             }
-            glProgramUniform1f(pair ? pair : S.prog[0]->st[0].glsl, 2, q);
+            gl_program_uniform1f_cached(pair ? pair : S.prog[0]->st[0].glsl, 2, q);
             wide_menu_scissor(clip);
         }      /* resolution scale: game pixels per real one */
         for (int s = 0; s < (depth_only ? 1 : 2); s++) {
@@ -5782,7 +5820,7 @@ static int stage_glsl_compute(Prog *p) {
         for (int k = 0; k < 8; k++) if ((st->glsl_images >> k & 1) && st->glsl_img_key[k] != ifmt[k]) same = 0;
         if (same) return 1;
     }
-    if (st->glsl) { glDeleteProgram(st->glsl); st->glsl = 0; }
+    if (st->glsl) { gl_delete_program(st->glsl); st->glsl = 0; }
     memset(&in, 0, sizeof in);
     in.stage = MX_COMPUTE; in.code = st->code; in.code_len = st->code_len;
     if (st->cdata_copy) { in.cdata = st->cdata_copy; in.cdata_size = st->ctl[3]; }
@@ -5825,7 +5863,7 @@ static int stage_glsl_compute(Prog *p) {
             if (f) { fputs(out.glsl, f); fclose(f); }
         }
         logf_limited(&nlink, 20, "nvn_gl: program #%d compute stage: the driver refuses the translated GLSL:\n%s\n", p->serial, log);
-        glDeleteProgram(st->glsl);
+        gl_delete_program(st->glsl);
         st->glsl = 0; st->glsl_state = 2;
         g_st.glsl_fail++;
         free(out.glsl);
@@ -7738,16 +7776,18 @@ static void pf_frame_mark(LONG64 frame) {
     b0[0] = g_pf_arena_bytes; b0[1] = g_pf_cflush_bytes; b0[2] = g_pf_hash_bytes;
     {
         static int on = -1;
-        static LONG64 z[17];
+        static LONG64 z[19];
         if (on < 0) on = getenv("SSBU_GLSTATS") != NULL;
         if (on) {
-            LONG64 v[17] = {g_gs_draws, g_gs_prog_same, g_gs_attr_set, g_gs_attr_same, g_gs_vbuf_bind, g_gs_buf_bind, g_st.tex_created, g_st.tex_uploads, g_st.fbo_made, g_st.views,
-                            g_st.handles, g_shc_compiled, g_shd_loaded, g_shc_hit, g_pfn[PF_CFLUSH], g_pfn[PF_WAIT_SUBMIT] + g_pfn[PF_WAIT_PRESENT] + g_pfn[PF_WAIT_OTHER], g_gs_gl_binds};
-            double d[17];
-            for (int k = 0; k < 17; k++) { d[k] = (double)(v[k] - z[k]) / 300.0; z[k] = v[k]; }
+            LONG64 v[19] = {g_gs_draws, g_gs_prog_same, g_gs_attr_set, g_gs_attr_same, g_gs_vbuf_bind, g_gs_buf_bind, g_st.tex_created, g_st.tex_uploads, g_st.fbo_made, g_st.views,
+                            g_st.handles, g_shc_compiled, g_shd_loaded, g_shc_hit, g_pfn[PF_CFLUSH], g_pfn[PF_WAIT_SUBMIT] + g_pfn[PF_WAIT_PRESENT] + g_pfn[PF_WAIT_OTHER], g_gs_gl_binds,
+                            g_gl_uniform_checks, g_gl_uniform_skips};
+            double d[19];
+            for (int k = 0; k < 19; k++) { d[k] = (double)(v[k] - z[k]) / 300.0; z[k] = v[k]; }
             printf("nvn_glstats: per frame: guest waits for the render thread %.1f | compute read-backs (glGetNamedBufferSubData) %.1f | created: textures %.3f, uploads %.3f, framebuffers %.3f, views %.3f, bindless handles %.3f | "
-                   "shader stages: built %.3f (from disk %.3f), reused %.3f | draws %.1f: same two programs as the previous draw %.1f; vertex attribute formats set %.1f, unchanged since last set %.1f; vertex buffer binds %.1f; uniform/constant buffer binds %.1f (glBindBufferRange calls %.1f)\n",
-                   d[15], d[14], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[0], d[1], d[2], d[3], d[4], d[5], d[16]);
+                   "shader stages: built %.3f (from disk %.3f), reused %.3f | draws %.1f: same two programs as the previous draw %.1f; vertex attribute formats set %.1f, unchanged since last set %.1f; vertex buffer binds %.1f; uniform/constant buffer binds %.1f (glBindBufferRange calls %.1f) | "
+                   "translated uniform updates checked %.1f, redundant GL uniform calls skipped %.1f\n",
+                   d[15], d[14], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[0], d[1], d[2], d[3], d[4], d[5], d[16], d[17], d[18]);
         }
     }
     {   /* P3 round 2: the snapshot of all threads (CreateToolhelp32Snapshot) took 30-70 ms on the render thread: one long
@@ -8434,6 +8474,8 @@ void nvn_gl_report(FILE *out) {
             (long long)g_st.prog_fail, (long long)g_st.gl_errors, (long long)(g_st.arena_bytes >> 20));
     fprintf(out, "nvn_gl: shader cache: %lld stages compiled by the driver, %lld taken from the cache by machine code, %lld by identical GLSL text; texture memory checks: %lld unwritten (write watch), %lld written and hashed, %lld not watched (hashed)\n",
             (long long)g_shc_compiled, (long long)g_shc_hit, (long long)g_shc_src_hit, (long long)g_ww_clean, (long long)g_ww_dirty, (long long)g_ww_unwatched);
+    fprintf(out, "nvn_gl: translated uniform cache: %lld updates checked, %lld redundant GL uniform calls skipped%s\n",
+            (long long)g_gl_uniform_checks, (long long)g_gl_uniform_skips, g_gl_uniform_cache_on == 0 ? " (disabled)" : "");
     fprintf(out, "nvn_gl: shader binaries on disk: %lld loaded, %lld compiled and saved by the render thread, %lld refused by the driver (compiled again)\n", (long long)g_shd_loaded, (long long)g_shd_saved, (long long)g_shd_refused);
     for (int i = 0; g_fdlog && i < 64 && g_fd_ids[i].n; i++) fprintf(out, "fdlog-id: %u type %x severity %x: %lld messages, first: %s\n", g_fd_ids[i].id, g_fd_ids[i].type, g_fd_ids[i].sev, (long long)g_fd_ids[i].n, g_fd_ids[i].text);
     { LARGE_INTEGER f; QueryPerformanceFrequency(&f);
