@@ -8568,7 +8568,9 @@ static int pw_queue_prog(Prog *p) {
     LeaveCriticalSection(&g_shw_lock);
     if (seen) free(j); else { InterlockedIncrement64(&g_pw_progs); pw_enqueue(j); }
     static int nowait = -1;
-    if (nowait < 0) nowait = getenv("SSBU_SHADER_NOWAIT") != NULL;
+    /* Asynchronous shader compilation already defers missing stages and skips their draws until
+     * the worker has produced the binary. Waiting here defeats that policy during scene loads. */
+    if (nowait < 0) nowait = shader_async() || getenv("SSBU_SHADER_NOWAIT") != NULL;
     if (!nowait && g_st.frames >= 300 && g_shw_queued != g_shw_done) {
         LONG64 t0 = pf_now(), freq = 0;
         { LARGE_INTEGER q; QueryPerformanceFrequency(&q); freq = q.QuadPart; }
