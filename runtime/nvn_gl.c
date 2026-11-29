@@ -191,6 +191,8 @@ GLF(X)
     X(void, GetProgramBinary, (GLuint, GLsizei, GLsizei *, GLenum *, void *)) \
     X(void, ProgramBinary, (GLuint, GLenum, const void *, GLsizei)) \
     X(void, UseProgram, (GLuint)) \
+    X(void, BindBuffersRange, (GLenum, GLuint, GLsizei, const GLuint *, const ptrdiff_t *, const ptrdiff_t *)) \
+    X(void, BindVertexBuffers, (GLuint, GLsizei, const GLuint *, const ptrdiff_t *, const GLsizei *)) \
     X(void, DepthBoundsEXT, (GLdouble, GLdouble)) \
     X(void, ConservativeRasterParameterfNV, (GLenum, GLfloat)) \
     X(void, SubpixelPrecisionBiasNV, (GLuint, GLuint)) \
@@ -405,7 +407,8 @@ static volatile LONG64 g_pf[PF_N], g_pfn[PF_N];
 static LONG64 g_pf_arena_bytes, g_pf_cflush_bytes, g_pf_hash_bytes;
 /* SSBU_GLSTATS=1: one more line every 300 frames with per-frame counts (render-thread waits of guest threads, compute
  * read-backs, objects created, shader work, and how many per-draw GL settings repeat the value of the previous draw). */
-static LONG64 g_gs_draws, g_gs_prog_same, g_gs_attr_set, g_gs_attr_same, g_gs_vbuf_bind, g_gs_buf_bind, g_gs_gl_binds;      /* (gl_binds: glBindBufferRange calls made) */
+static LONG64 g_gs_draws, g_gs_prog_same, g_gs_attr_set, g_gs_attr_same, g_gs_vbuf_bind, g_gs_vb_calls, g_gs_vb_multi_calls, g_gs_buf_bind;
+static LONG64 g_gs_gl_ranges, g_gs_gl_calls, g_gs_multi_calls;
 static GLuint g_gs_last_prog[2];
 static uint32_t g_gs_last_attr[16];
 
@@ -2026,15 +2029,74 @@ static uint32_t g_arena_tag;               /* and what it is in: a store serial,
 static int arena_tag_ok(uint32_t tag) { return tag & 0x80000000u ? (tag & 0xffffffu) == (g_ring_gen[(tag >> 24) & 0x7f] & 0xffffffu) : tag == g_arena_serial; }
 static GLuint arena_tag_buf(uint32_t tag) { return tag & 0x80000000u ? g_ring : g_arena; }
 static uint32_t g_arena_gen = 1;      /* (declared above ww_note) */
-/* Redundant state calls skipped: on the island (2760 draws a frame) most of the 80 000 GL calls a frame repeated the draw
- * before. These remember what the render context has bound: every storage buffer range goes through gs_ssbo, and the code
- * that binds pipeline 0 or deletes buffers calls gs_invalidate. TOMO_GSCACHE=0: every call made, as before. */
-static struct { GLuint buf; ptrdiff_t off, size; } g_gs_ssbo[96], g_gs_ubo[40];
+/* Redundant state calls skipped, then adjacent changed ranges are issued with GL_ARB_multi_bind in one driver call.
+ * The single-bind fallback is used for isolated ranges or a driver without multi-bind. */
+typedef struct { GLuint buf; ptrdiff_t off, size; } GsRange;
+static GsRange g_gs_ssbo[96], g_gs_ubo[40];
+static uint8_t g_gs_ssbo_dirty[96], g_gs_ubo_dirty[40];
 static struct { GLuint buf; ptrdiff_t off; GLsizei stride; GLuint div; } g_gs_vb[16];
+static uint8_t g_gs_vb_dirty[16];
 static uint32_t g_gs_attr[16];
 static GLuint g_gs_vs, g_gs_fs;
 static int g_gs_pipe, g_gs_arb_on = 1, g_gs_alpha_on = 1, g_gs_on = -1;
+static int g_gs_bind_batch;
+static void gs_bind_dirty(GLenum target, GsRange *state, uint8_t *dirty, int n) {
+    GLuint buffers[96];
+    ptrdiff_t offsets[96], sizes[96];
+    for (int i = 0; i < n;) {
+        if (!dirty[i]) { i++; continue; }
+        int end = i + 1;
+        while (end < n && dirty[end]) end++;
+        int count = end - i;
+        if (count > 1 && glBindBuffersRange) {
+            for (int k = 0; k < count; k++) { buffers[k] = state[i + k].buf; offsets[k] = state[i + k].off; sizes[k] = state[i + k].size; }
+            glBindBuffersRange(target, (GLuint)i, count, buffers, offsets, sizes);
+            g_gs_gl_ranges += count; g_gs_gl_calls++; g_gs_multi_calls++;
+        } else {
+            for (int k = i; k < end; k++) {
+                glBindBufferRange(target, (GLuint)k, state[k].buf, state[k].off, state[k].size);
+                g_gs_gl_ranges++; g_gs_gl_calls++;
+            }
+        }
+        memset(dirty + i, 0, (size_t)count);
+        i = end;
+    }
+}
+static void gs_bind_batch_begin(void) {
+    if (g_gs_bind_batch) return;
+    memset(g_gs_ssbo_dirty, 0, sizeof g_gs_ssbo_dirty);
+    memset(g_gs_ubo_dirty, 0, sizeof g_gs_ubo_dirty);
+    g_gs_bind_batch = 1;
+}
+static void gs_bind_batch_flush(void) {
+    if (!g_gs_bind_batch) return;
+    g_gs_bind_batch = 0;
+    gs_bind_dirty(GL_SHADER_STORAGE_BUFFER_, g_gs_ssbo, g_gs_ssbo_dirty, 96);
+    gs_bind_dirty(GL_UNIFORM_BUFFER_, g_gs_ubo, g_gs_ubo_dirty, 40);
+}
+static void gs_vb_flush(void) {
+    GLuint buffers[16];
+    ptrdiff_t offsets[16];
+    GLsizei strides[16];
+    for (int i = 0; i < 16;) {
+        if (!g_gs_vb_dirty[i]) { i++; continue; }
+        int end = i + 1;
+        while (end < 16 && g_gs_vb_dirty[end]) end++;
+        int count = end - i;
+        if (count > 1 && glBindVertexBuffers) {
+            for (int k = 0; k < count; k++) { buffers[k] = g_gs_vb[i + k].buf; offsets[k] = g_gs_vb[i + k].off; strides[k] = g_gs_vb[i + k].stride; }
+            glBindVertexBuffers((GLuint)i, count, buffers, offsets, strides);
+            g_gs_vb_calls++; g_gs_vb_multi_calls++;
+        } else {
+            for (int k = i; k < end; k++) { glBindVertexBuffer((GLuint)k, g_gs_vb[k].buf, g_gs_vb[k].off, g_gs_vb[k].stride); g_gs_vb_calls++; }
+        }
+        memset(g_gs_vb_dirty + i, 0, (size_t)count);
+        i = end;
+    }
+}
 static void gs_invalidate(void) {
+    gs_bind_batch_flush();
+    gs_vb_flush();
     memset(g_gs_ssbo, 0, sizeof g_gs_ssbo); memset(g_gs_ubo, 0, sizeof g_gs_ubo); memset(g_gs_vb, 0, sizeof g_gs_vb); memset(g_gs_attr, 0, sizeof g_gs_attr);
     g_gs_pipe = 0; g_gs_vs = g_gs_fs = 0; g_gs_arb_on = g_gs_alpha_on = 1;
 }
@@ -2042,14 +2104,20 @@ static void gs_mode(void) { if (g_gs_on < 0) g_gs_on = getenv("TOMO_GSCACHE") ? 
 static void gs_ssbo(GLuint i, GLuint buf, ptrdiff_t off, ptrdiff_t size) {
     gs_mode();
     if ((g_gs_on & 1) && i < 96 && g_gs_ssbo[i].buf == buf && g_gs_ssbo[i].off == off && g_gs_ssbo[i].size == size) return;
-    glBindBufferRange(GL_SHADER_STORAGE_BUFFER_, i, buf, off, size); g_gs_gl_binds++;
-    if (i < 96) { g_gs_ssbo[i].buf = buf; g_gs_ssbo[i].off = off; g_gs_ssbo[i].size = size; }
+    if (i < 96) {
+        g_gs_ssbo[i].buf = buf; g_gs_ssbo[i].off = off; g_gs_ssbo[i].size = size;
+        if (g_gs_bind_batch) { g_gs_ssbo_dirty[i] = 1; return; }
+    }
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER_, i, buf, off, size); g_gs_gl_ranges++; g_gs_gl_calls++;
 }
 static void gs_ubo(GLuint i, GLuint buf, ptrdiff_t off, ptrdiff_t size) {
     if (size > 65536) size = 65536;                  /* GL_MAX_UNIFORM_BLOCK_SIZE; the hardware's constant buffers are no larger */
     if (g_gs_on && i < 40 && g_gs_ubo[i].buf == buf && g_gs_ubo[i].off == off && g_gs_ubo[i].size == size) return;
-    glBindBufferRange(GL_UNIFORM_BUFFER_, i, buf, off, size); g_gs_gl_binds++;
-    if (i < 40) { g_gs_ubo[i].buf = buf; g_gs_ubo[i].off = off; g_gs_ubo[i].size = size; }
+    if (i < 40) {
+        g_gs_ubo[i].buf = buf; g_gs_ubo[i].off = off; g_gs_ubo[i].size = size;
+        if (g_gs_bind_batch) { g_gs_ubo_dirty[i] = 1; return; }
+    }
+    glBindBufferRange(GL_UNIFORM_BUFFER_, i, buf, off, size); g_gs_gl_ranges++; g_gs_gl_calls++;
 }
 /* TOMO_UBO=0: the graphics stages read their constant buffers from storage buffers, as before (mx_translate.h MxIn.ubo) */
 static int ubo_on(void) { static int on = -1; if (on < 0) on = !(getenv("TOMO_UBO") && getenv("TOMO_UBO")[0] == '0'); return on; }
@@ -5051,17 +5119,6 @@ static int vb_direct_on(void) { static int on = -1; if (on < 0) on = !(getenv("T
  * ones and the highest slot used answer most of them at once.) */
 static uint64_t g_cbuf_lo = ~0ull, g_cbuf_hi;
 static int g_cbuf_top;
-/* Draw setup repeatedly searches these live ranges for vertex streams and storage-buffer bindings. Cache positive matches
- * until the live set changes; generation tags make invalidation constant time. */
-#define CBUF_RANGE_CACHE_N 1024
-typedef struct { uint64_t addr, size; uint32_t gen; CBuf *buf; uint8_t exact; } CBufRangeEnt;
-static CBufRangeEnt g_cbuf_range_cache[CBUF_RANGE_CACHE_N];
-static uint32_t g_cbuf_range_gen = 1;
-static int g_cbuf_range_stats = -1;
-static LONG64 g_cbuf_range_queries[2], g_cbuf_range_hits[2], g_cbuf_range_scanned[2];
-static void cbuf_range_invalidate(void) {
-    if (++g_cbuf_range_gen == 0) { memset(g_cbuf_range_cache, 0, sizeof g_cbuf_range_cache); g_cbuf_range_gen = 1; }
-}
 /* The pages of the live ones, hashed: whether a draw's ranges can touch one at all. With 70 Miis a batch holds ~100 (a
  * 16-byte visibility flag per object the occlusion pass tests) and every draw compared each of its ranges with each of them:
  * 1.2 ms a frame. A live buffer over 256 pages, or too many pages, turns it off until the batch ends (g_cbp_all). */
@@ -5087,29 +5144,12 @@ static int cbp_maybe(Range r) {                       /* 0: no live buffer share
             if (g_cbp[h].page == pg) return 1;
     return 0;
 }
-static void cbuf_none(void) { g_cbuf_live = 0; g_cbuf_lo = ~0ull; g_cbuf_hi = 0; g_cbuf_top = 0; g_cbp_gen++; g_cbp_used = 0; g_cbp_all = 0; cbuf_range_invalidate(); }
-static CBuf *cbuf_range_lookup(uint64_t addr, uint64_t size, int exact) {
-    if (g_cbuf_range_stats < 0) g_cbuf_range_stats = getenv("TOMO_CBUF_CACHE_STATS") != NULL;
-    if (g_cbuf_range_stats) g_cbuf_range_queries[exact != 0]++;
+static void cbuf_none(void) { g_cbuf_live = 0; g_cbuf_lo = ~0ull; g_cbuf_hi = 0; g_cbuf_top = 0; g_cbp_gen++; g_cbp_used = 0; g_cbp_all = 0; }
+static CBuf *cbuf_holding(uint64_t addr, uint64_t size) {
     if (addr < g_cbuf_lo || addr + size > g_cbuf_hi) return NULL;
-    uint64_t h = addr * 0x9E3779B97F4A7C15ULL ^ size * 0xD6E8FEB86659FD93ULL;
-    h ^= h >> 32; h ^= (uint64_t)(exact != 0) * 0xA0761D6478BD642FULL;
-    CBufRangeEnt *e = &g_cbuf_range_cache[(unsigned)h & (CBUF_RANGE_CACHE_N - 1)];
-    if (e->gen == g_cbuf_range_gen && e->addr == addr && e->size == size && e->exact == (uint8_t)(exact != 0)) {
-        if (g_cbuf_range_stats) g_cbuf_range_hits[exact != 0]++;
-        return e->buf;
-    }
-    CBuf *found = NULL;
-    for (int k = 0; k < g_cbuf_top; k++) {
-        if (g_cbuf_range_stats) g_cbuf_range_scanned[exact != 0]++;
-        if (g_cbuf[k].live && (exact ? (addr == g_cbuf[k].addr && size == g_cbuf[k].size)
-                                    : (addr >= g_cbuf[k].addr && addr + size <= g_cbuf[k].addr + g_cbuf[k].size))) { found = &g_cbuf[k]; break; }
-    }
-    /* Only cache positive matches; cbuf_get() invalidates on insertion because fragment-stage ranges can overlap. */
-    if (found) { e->addr = addr; e->size = size; e->buf = found; e->exact = (uint8_t)(exact != 0); e->gen = g_cbuf_range_gen; }
-    return found;
+    for (int k = 0; k < g_cbuf_top; k++) if (g_cbuf[k].live && addr >= g_cbuf[k].addr && addr + size <= g_cbuf[k].addr + g_cbuf[k].size) return &g_cbuf[k];
+    return NULL;
 }
-static CBuf *cbuf_holding(uint64_t addr, uint64_t size) { return cbuf_range_lookup(addr, size, 0); }
 static int g_dbg_noscissor, g_dbg_skipdraw = -1, g_frame_draw_index;
 static void snaplog_where(char *buf, size_t n) { snprintf(buf, n, "draw %d fbo %u (%dx%d)", g_frame_draw_index, S.fbo, S.fbo_w, S.fbo_h); }      /* debug aids: SSBU_NOSCISSOR=1, SSBU_SKIPDRAW=<n-th draw of every frame> */
 /* Audit measurement (fake audit, row "unbound or dead texture slots sample a 1x1 dummy texture"): draws whose bound
@@ -5369,6 +5409,7 @@ static int draw_prepare(void) {
             gl_program_uniform1f_cached(pair ? pair : S.prog[0]->st[0].glsl, 2, q);
             wide_menu_scissor(clip);
         }      /* resolution scale: game pixels per real one */
+        gs_bind_batch_begin();
         for (int s = 0; s < (depth_only ? 1 : 2); s++) {
             Stage *st = &S.prog[s]->st[s];
             for (unsigned n = 0; n < 16; n++)
@@ -5412,6 +5453,7 @@ static int draw_prepare(void) {
             }
         }
         g_st.glsl_draws++;
+        gs_bind_batch_flush();
         PP(4);
     } else {
     pair_off();
@@ -5450,8 +5492,11 @@ static int draw_prepare(void) {
         uint32_t a = i < S.nattr ? S.vattr[i] : 0;
         int fmt = (int)(a & 0xff), stream = (int)((a >> 8) & 31), size, norm, integer, on = 0;
         GLenum type;
-        if (fmt && S.vbuf[stream].addr && S.vbuf[stream].size && vfmt_get(fmt, &size, &type, &norm, &integer)) {
-            if (g_gs_attr[i] != a || !(g_gs_on & 4)) {
+        /* vfmt_get only decodes this format key. If the cached key still matches, its result is already known valid and the
+         * repeated per-draw format switch can be skipped (most active attributes keep the same key across adjacent draws). */
+        int cached = fmt && S.vbuf[stream].addr && S.vbuf[stream].size && (g_gs_on & 4) && g_gs_attr[i] == a;
+        if (fmt && S.vbuf[stream].addr && S.vbuf[stream].size && (cached || vfmt_get(fmt, &size, &type, &norm, &integer))) {
+            if (!cached) {
                 if (integer) glVertexAttribIFormat((GLuint)i, size, type, a >> 14);
                 else glVertexAttribFormat((GLuint)i, size, type, (GLboolean)norm, a >> 14);
                 glVertexAttribBinding((GLuint)i, (GLuint)stream);
@@ -5478,12 +5523,13 @@ static int draw_prepare(void) {
             if (cb) { vbo = cb->buf; off = (size_t)(S.vbuf[i].addr - cb->addr); if (cb->frag && cb->dirty) glMemoryBarrier(0x1 /* VERTEX_ATTRIB_ARRAY */); }
             else { off = arena_put(S.vbuf[i].addr, S.vbuf[i].size); vbo = g_arena_buf; }
             if (g_gs_vb[i].buf != vbo || g_gs_vb[i].off != (ptrdiff_t)off || g_gs_vb[i].stride != (GLsizei)S.vstream[i].stride || !(g_gs_on & 8)) {
-                glBindVertexBuffer((GLuint)i, vbo, (ptrdiff_t)off, (GLsizei)S.vstream[i].stride);
                 g_gs_vb[i].buf = vbo; g_gs_vb[i].off = (ptrdiff_t)off; g_gs_vb[i].stride = (GLsizei)S.vstream[i].stride;
+                g_gs_vb_dirty[i] = 1;
                 g_gs_vbuf_bind++;
             }
             if (g_gs_vb[i].div != S.vstream[i].divisor + 1 || !(g_gs_on & 8)) { glVertexBindingDivisor((GLuint)i, S.vstream[i].divisor); g_gs_vb[i].div = S.vstream[i].divisor + 1; }
         }
+    gs_vb_flush();
     PP(6);
     apply_stencil();
     if (g_ncrange) {
@@ -5711,7 +5757,9 @@ static struct { int serial; LONG64 calls, run, groups; } g_chist[64];
  * command that reads guest memory (a draw, a copy, the end of the batch): compute_flush() then copies the written ones back to
  * guest memory, once, however many dispatches wrote into them (a fighter's meshes are skinned by ~10 dispatches into one buffer). */
 static CBuf *cbuf_find(uint64_t addr, uint64_t size) {
-    return cbuf_range_lookup(addr, size, 1);
+    if (addr < g_cbuf_lo || addr + size > g_cbuf_hi) return NULL;
+    for (int k = 0; k < g_cbuf_top; k++) if (g_cbuf[k].live && g_cbuf[k].addr == addr && g_cbuf[k].size == size) return &g_cbuf[k];
+    return NULL;
 }
 static int cbuf_conflict(uint64_t addr, uint64_t size) {      /* overlaps a buffer held in GL without being that buffer */
     if (addr >= g_cbuf_hi || addr + size <= g_cbuf_lo) return 0;
@@ -5798,7 +5846,6 @@ static CBuf *cbuf_get(uint64_t addr, uint64_t size) {
     b->snap = realloc(b->snap, (size_t)size); if (b->snap) memcpy(b->snap, P(addr), (size_t)size);
     b->addr = addr; b->size = size; b->live = 1; b->dirty = 0; b->frag = 0;
     g_cbuf_live++;
-    cbuf_range_invalidate();
     cbp_add(addr, size);
     if (addr < g_cbuf_lo) g_cbuf_lo = addr;
     if (addr + size > g_cbuf_hi) g_cbuf_hi = addr + size;
@@ -7803,18 +7850,18 @@ static void pf_frame_mark(LONG64 frame) {
     b0[0] = g_pf_arena_bytes; b0[1] = g_pf_cflush_bytes; b0[2] = g_pf_hash_bytes;
     {
         static int on = -1;
-        static LONG64 z[19];
+        static LONG64 z[23];
         if (on < 0) on = getenv("SSBU_GLSTATS") != NULL;
         if (on) {
-            LONG64 v[19] = {g_gs_draws, g_gs_prog_same, g_gs_attr_set, g_gs_attr_same, g_gs_vbuf_bind, g_gs_buf_bind, g_st.tex_created, g_st.tex_uploads, g_st.fbo_made, g_st.views,
-                            g_st.handles, g_shc_compiled, g_shd_loaded, g_shc_hit, g_pfn[PF_CFLUSH], g_pfn[PF_WAIT_SUBMIT] + g_pfn[PF_WAIT_PRESENT] + g_pfn[PF_WAIT_OTHER], g_gs_gl_binds,
-                            g_gl_uniform_checks, g_gl_uniform_skips};
-            double d[19];
-            for (int k = 0; k < 19; k++) { d[k] = (double)(v[k] - z[k]) / 300.0; z[k] = v[k]; }
+            LONG64 v[23] = {g_gs_draws, g_gs_prog_same, g_gs_attr_set, g_gs_attr_same, g_gs_vbuf_bind, g_gs_vb_calls, g_gs_vb_multi_calls, g_gs_buf_bind,
+                            g_st.tex_created, g_st.tex_uploads, g_st.fbo_made, g_st.views, g_st.handles, g_shc_compiled, g_shd_loaded, g_shc_hit, g_pfn[PF_CFLUSH],
+                            g_pfn[PF_WAIT_SUBMIT] + g_pfn[PF_WAIT_PRESENT] + g_pfn[PF_WAIT_OTHER], g_gs_gl_ranges, g_gs_gl_calls, g_gs_multi_calls, g_gl_uniform_checks, g_gl_uniform_skips};
+            double d[23];
+            for (int k = 0; k < 23; k++) { d[k] = (double)(v[k] - z[k]) / 300.0; z[k] = v[k]; }
             printf("nvn_glstats: per frame: guest waits for the render thread %.1f | compute read-backs (glGetNamedBufferSubData) %.1f | created: textures %.3f, uploads %.3f, framebuffers %.3f, views %.3f, bindless handles %.3f | "
-                   "shader stages: built %.3f (from disk %.3f), reused %.3f | draws %.1f: same two programs as the previous draw %.1f; vertex attribute formats set %.1f, unchanged since last set %.1f; vertex buffer binds %.1f; uniform/constant buffer binds %.1f (glBindBufferRange calls %.1f) | "
+                   "shader stages: built %.3f (from disk %.3f), reused %.3f | draws %.1f: same two programs as the previous draw %.1f; vertex attribute formats set %.1f, unchanged since last set %.1f; vertex buffer bindings %.1f (GL calls %.1f, multi-bind %.1f); uniform/constant buffer binds %.1f; buffer ranges %.1f (GL calls %.1f, multi-bind %.1f) | "
                    "translated uniform updates checked %.1f, redundant GL uniform calls skipped %.1f\n",
-                   d[15], d[14], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[0], d[1], d[2], d[3], d[4], d[5], d[16], d[17], d[18]);
+                   d[17], d[16], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[18], d[19], d[20], d[21], d[22]);
         }
     }
     {   /* P3 round 2: the snapshot of all threads (CreateToolhelp32Snapshot) took 30-70 ms on the render thread: one long
@@ -8503,9 +8550,6 @@ void nvn_gl_report(FILE *out) {
             (long long)g_shc_compiled, (long long)g_shc_hit, (long long)g_shc_src_hit, (long long)g_ww_clean, (long long)g_ww_dirty, (long long)g_ww_unwatched);
     fprintf(out, "nvn_gl: translated uniform cache: %lld updates checked, %lld redundant GL uniform calls skipped%s\n",
             (long long)g_gl_uniform_checks, (long long)g_gl_uniform_skips, g_gl_uniform_cache_on == 0 ? " (disabled)" : "");
-    if (g_cbuf_range_stats > 0) fprintf(out, "nvn_gl: compute-buffer range cache: vertex %lld lookups / %lld hits / %lld live entries scanned; exact %lld / %lld / %lld\n",
-                                        (long long)g_cbuf_range_queries[0], (long long)g_cbuf_range_hits[0], (long long)g_cbuf_range_scanned[0],
-                                        (long long)g_cbuf_range_queries[1], (long long)g_cbuf_range_hits[1], (long long)g_cbuf_range_scanned[1]);
     fprintf(out, "nvn_gl: shader binaries on disk: %lld loaded, %lld compiled and saved by the render thread, %lld refused by the driver (compiled again)\n", (long long)g_shd_loaded, (long long)g_shd_saved, (long long)g_shd_refused);
     for (int i = 0; g_fdlog && i < 64 && g_fd_ids[i].n; i++) fprintf(out, "fdlog-id: %u type %x severity %x: %lld messages, first: %s\n", g_fd_ids[i].id, g_fd_ids[i].type, g_fd_ids[i].sev, (long long)g_fd_ids[i].n, g_fd_ids[i].text);
     { LARGE_INTEGER f; QueryPerformanceFrequency(&f);
