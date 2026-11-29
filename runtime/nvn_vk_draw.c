@@ -393,15 +393,16 @@ static void slot_wait(Slot *s) {
     if (s->serial > R.done) R.done = s->serial;
 }
 static void garbage_collect(void);
-static uint32_t g_tset_gen = 1;                   /* texture descriptor sets live as long as the command buffer whose pools they come from */
-static int g_tset_used, g_tset_list_used;
+/* A slot's descriptor sets remain valid until that slot's fence is waited and its pools reset. */
+static uint64_t g_tset_gen[NSLOT] = {1, 1, 1, 1, 1, 1, 1, 1};
+static int g_tset_used[NSLOT], g_tset_list_used[NSLOT];
 static void cmd_begin(void) {
     if (R.recording) return;
-    g_tset_gen++; g_tset_used = 0; g_tset_list_used = 0;
     R.cur = (R.cur + 1) % NSLOT;
     Slot *s = &R.slot[R.cur];
     slot_wait(s);
     for (int i = 0; i < s->npool; i++) VKC(vkResetDescriptorPool(V.device, s->pool[i], 0));
+    g_tset_gen[R.cur]++; g_tset_used[R.cur] = 0; g_tset_list_used[R.cur] = 0;
     s->ipool = 0; s->pool_bytes = 0;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -627,7 +628,8 @@ static VkFormat vertex_vkfmt(int nf) {
 }
 
 /* ---------------------------------------------------------------- images */
-typedef struct VView { EView e; int vtype, attach; VkImageView view; struct VView *next; } VView;
+typedef struct VView { EView e; int vtype, attach; VkImageView view; uint64_t id; struct VView *next; } VView;
+static uint64_t g_view_id;
 struct VTex {
     uint32_t magic; Tex *t; VkImage img; VMem mem; VkFormat fmt; VkImageLayout layout; VkFlags aspect;
     int w, h, d, levels, layers, samples, expand, decode, is3d, feedback, bpb, bw, bh;
@@ -1425,11 +1427,11 @@ enum { DIM_1D, DIM_2D, DIM_3D, DIM_CUBE, DIM_1DA, DIM_2DA, DIM_CUBEA };
 static const VkImageViewType k_vtype[7] = {VK_IMAGE_VIEW_TYPE_1D, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_3D, VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_1D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY};
 static int target_dim(int target) { static const int m[10] = {DIM_1D, DIM_2D, DIM_3D, DIM_1DA, DIM_2DA, DIM_2D, DIM_2DA, DIM_2D, DIM_CUBE, DIM_CUBEA}; return target >= 0 && target < 10 ? m[target] : DIM_2D; }
 /* dim < 0: an attachment view (one level, one layer, both aspects, no swizzle). */
-static VkImageView vt_view(VTex *vt, const EView *e, int dim, int attach) {
+static VView *vt_view(VTex *vt, const EView *e, int dim, int attach) {
     for (VView **pn = &vt->views, *n; (n = *pn) != NULL; pn = &n->next)
         if (n->vtype == dim && n->attach == attach && !memcmp(&n->e, e, sizeof *e)) {
             if (pn != &vt->views) { *pn = n->next; n->next = vt->views; vt->views = n; }      /* the latest first: draws ask for the same few (10 % of the render thread on the 70-Mii island) */
-            return n->view;
+            return n;
         }
     VView *n = calloc(1, sizeof *n);
     VkImageViewCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -1451,8 +1453,9 @@ static VkImageView vt_view(VTex *vt, const EView *e, int dim, int attach) {
     }
     VkResult r = vkCreateImageView(V.device, &ci, NULL, &n->view);
     if (r != VK_SUCCESS) vkd_fail("vkCreateImageView (type %d, format %d of image format %d, levels %d+%d, layers %d+%d of %d, attach %d): %s", (int)ci.viewType, (int)ci.format, (int)vt->fmt, e->lvl0, e->nlvl, e->lay0, e->nlay, vt->layers, attach, vk_result_name(r));
+    n->id = ++g_view_id; if (!n->id) n->id = ++g_view_id;
     n->next = vt->views; vt->views = n; R.views++;
-    return n->view;
+    return n;
 }
 
 /* ---------------------------------------------------------------- samplers (shared by value, never deleted before shutdown) */
@@ -1935,7 +1938,7 @@ static VkImageView target_view(const TargetRef *r, VTex *vt) {
     eview_of(r->tex, vt, &r->view, &e);
     memset(e.swz, 0, 4); e.nlvl = 1; e.nlay = 1; e.format = r->tex->b.format; e.target = 1; e.dsmode = 0;
     if ((r->view.set & 0x84) == 0x84 && r->view.format) e.format = r->view.format;
-    return vt_view(vt, &e, -1, 1);
+    return vt_view(vt, &e, -1, 1)->view;
 }
 /* A block-compressed texture drawn through an uncompressed view of the block's size (BC3 as RGBA32UI: the game compresses
  * its Mii faces on the GPU, one fragment = one 4x4 block). Vulkan has no such attachment: the image cannot be a colour
@@ -2138,9 +2141,16 @@ static VkDescriptorSet set_alloc(VkDescriptorSetLayout layout) {
         VKC(vkCreateDescriptorPool(V.device, &pi, NULL, &s->pool[s->npool++]));
     }
 }
-static struct { uint64_t key; VkDescriptorSet set; uint32_t gen; VkDescriptorSetLayout dl; int n, off; } g_tset[4096];      /* texture sets of the command buffer being recorded */
+static struct { uint64_t key; VkDescriptorSet set; uint64_t gen; VkDescriptorSetLayout dl; int n, off; } g_tset[NSLOT][4096]; /* texture sets per live descriptor-pool slot */
 static struct { VTex *d2, *d1, *d3; VkImageView v[7]; } g_dummy;
-static struct { VkImageView view; VkSampler smp; VkImageLayout layout; } g_dtex[640], g_tset_list[32768];      /* g_tset_list: the lists of the cached sets, for the full comparison */
+typedef struct { VkImageView view; VkSampler smp; VkImageLayout layout; uint64_t id; } TexDesc;
+static TexDesc g_dtex[640], g_fd_list[640];
+static TexDesc g_tset_list[NSLOT][32768]; /* full-list checks; entries survive command-buffer changes until their slot resets */
+static int tex_desc_list_equal(const TexDesc *a, const TexDesc *b, int n) {
+    for (int i = 0; i < n; i++)
+        if (a[i].view != b[i].view || a[i].smp != b[i].smp || a[i].layout != b[i].layout || a[i].id != b[i].id) return 0;
+    return 1;
+}
 static int g_ndtex;
 /* ---- PR #32: the device loss report. vk_fatal (nvn_vk.c) calls vkd_lost_report once on VK_ERROR_DEVICE_LOST, before the
  * process ends with code 5. What it can say:
@@ -2398,7 +2408,7 @@ static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindl
  * while its image is in the same layout and is no target of the pass (resolve_sampler: a look in the pool under its lock, the
  * texture's checks, its view list, the sampler's hash, for every sampler of every draw: 13 % of the render thread with 70 Miis).
  * SSBU_VK_RESMEMO=0 off, 2 in-run A/B (off in the odd 300-frame windows); also bx_scan's memo. */
-typedef struct { uint64_t nh; const void *tp, *sp; Tex *t; VTex *vt; VkImageView view; VkSampler smp; VkImageLayout layout; uint32_t gen; int dim; } RsMemo;
+typedef struct { uint64_t nh; const void *tp, *sp; Tex *t; VTex *vt; VkImageView view; VkSampler smp; VkImageLayout layout; uint64_t view_id; uint32_t gen; int dim; } RsMemo;
 static RsMemo g_rsm[4096];
 static int resmemo_on(void) {
     static int mode = -1;
@@ -2417,14 +2427,14 @@ static void resolve_sampler(int s, VStage *v, int i) {
         if (rm->gen == R.gen && rm->nh == rm_nh && rm->dim == (int)v->smp[i].dim && rm->tp == R.tpool && rm->sp == R.spool && rm->vt->layout == rm->layout && !rm->t->alias_from && R.depth.tex != rm->t) {
             int at = 0;
             for (int k = 0; k < R.ncol; k++) at |= R.col[k].tex == rm->t;
-            if (!at) { g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_ndtex++; return; }
+            if (!at) { g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_dtex[g_ndtex].id = rm->view_id; g_ndtex++; return; }
         }
     }
     int r = u >= 128 ? (g_bx_force != 0xffffffffu ? nvn_front_handle(R.tpool, R.spool, g_bx_force, &t, &view, &sp) : 0)      /* TEX.B array slot (resolve_stage) */
           : u < 32 ? nvn_front_handle(R.tpool, R.spool, R.nvn_tex[s][u], &t, &view, &sp) : 0;
     DTexInfo *di = D.has_ckpt ? &g_dtex_info[g_ndtex] : NULL;      /* PR #32: for the device loss report, only with the markers on */
     if (di) { memset(di, 0, sizeof *di); di->dim = v->smp[i].dim; di->unit = (uint8_t)u; di->stage = (uint8_t)s; di->dummy = 1; }
-    g_dtex[g_ndtex].view = g_dummy.v[v->smp[i].dim]; g_dtex[g_ndtex].smp = g_smp_default; g_dtex[g_ndtex].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    g_dtex[g_ndtex].view = g_dummy.v[v->smp[i].dim]; g_dtex[g_ndtex].smp = g_smp_default; g_dtex[g_ndtex].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; g_dtex[g_ndtex].id = 0; /* dummy views live until device shutdown */
     {   static int uil = -2; if (uil == -2) uil = getenv("SSBU_VK_UILOG") ? atoi(getenv("SSBU_VK_UILOG")) : -1;      /* TEST: what the window texture's draws sample */
         Tex *c0 = R.ncol ? R.col[0].tex : NULL;
         if (uil > 0 && g_battle_frames == uil && c0 && wintex_is(c0))
@@ -2445,12 +2455,12 @@ static void resolve_sampler(int s, VStage *v, int i) {
                  ((dim == DIM_CUBE || dim == DIM_CUBEA) && (have == DIM_2DA) && e.nlay >= 6 && vt->w == vt->h);
         if (ok && vt->samples == 1 && attached && R.depth.tex == t && vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT && !vt->is3d && have_targets_live() && depth_copy_on()) {
             VTex *sh = depth_shadow(vt);              /* (AMD render bugs) the copy, not the bound image */
-            g_dtex[g_ndtex].view = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0;
+            { VView *vv = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0;
         } else if (ok && vt->samples == 1 && attached && vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !vt->is3d && have_targets_live() && colour_copy_on() && bound_at_level0(t)) {
             if (R.ncol == 1) vt->shadow_ok = 0;
             VTex *sh = depth_shadow(vt);
             g_cc_used = 1;
-            g_dtex[g_ndtex].view = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0;
+            { VView *vv = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0;
         } else if (ok && vt->samples == 1) {
             if (attached && have_targets_live()) { if (!vt->feedback) { vt->feedback = 1; R.feedback++; pass_end();
                     {   /* 2026-10-20 (render bugs V): the first feedback passes in the log: which shader samples which bound target */
@@ -2461,10 +2471,10 @@ static void resolve_sampler(int s, VStage *v, int i) {
                     } }
                 vt_layout(vt, VK_IMAGE_LAYOUT_GENERAL); }
             else vt_layout(vt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            g_dtex[g_ndtex].view = vt_view(vt, &e, dim, 0); g_dtex[g_ndtex].layout = vt->layout; if (di) di->dummy = 0;
+            { VView *vv = vt_view(vt, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = vt->layout; if (di) di->dummy = 0;
             if (rm && !attached && !t->alias_from) {
                 if (r & 2) g_dtex[g_ndtex].smp = sampler_get(&sp);
-                rm->nh = rm_nh; rm->tp = R.tpool; rm->sp = R.spool; rm->t = t; rm->vt = vt; rm->view = g_dtex[g_ndtex].view; rm->smp = g_dtex[g_ndtex].smp; rm->layout = vt->layout; rm->gen = R.gen; rm->dim = dim;
+                rm->nh = rm_nh; rm->tp = R.tpool; rm->sp = R.spool; rm->t = t; rm->vt = vt; rm->view = g_dtex[g_ndtex].view; rm->smp = g_dtex[g_ndtex].smp; rm->layout = vt->layout; rm->view_id = g_dtex[g_ndtex].id; rm->gen = R.gen; rm->dim = dim;
                 g_ndtex++;
                 return;
             }
@@ -3457,9 +3467,9 @@ static VkDescriptorSet g_fd_set;
 static VkDescriptorSetLayout g_fd_dl;
 static VkPipelineLayout g_fd_layout;
 static VkCommandBuffer g_fd_cmd;                   /* the command buffer g_fd_set is bound in as set 1 (NULL: not known to be) */
-static uint32_t g_fd_gen;
+static uint64_t g_fd_gen;
+static int g_fd_slot = -1;
 static VStage *g_fd_vs, *g_fd_fs;
-static uint8_t g_fd_list[sizeof g_dtex];
 /* F12 (vk_present2): one line a draw: its target, programs and the fragment stage's bound textures (memory addresses: what stays the same between frames) */
 static int g_flk_log;
 static void flk_log_draw(void) {
@@ -3674,22 +3684,22 @@ static int draw_prepare(unsigned prim) {
         }
         if (p->push0) { if (nw) vkCmdPushDescriptorSetKHR(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, (uint32_t)nw, w); }
         else if (sets[0]) { vkUpdateDescriptorSets(V.device, (uint32_t)nw, w, 0, NULL); vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL); }
-        if (p->nb[1] && fast && g_fd_set && g_fd_gen == g_tset_gen && g_fd_dl == p->dl[1] && g_fd_vs == vs && g_fd_fs == fs && g_fd_n == g_ndtex &&
-            !memcmp(g_fd_list, g_dtex, sizeof g_dtex[0] * (size_t)g_ndtex)) {      /* the texture list of the draw before */
+        if (p->nb[1] && fast && g_fd_set && g_fd_slot == R.cur && g_fd_gen == g_tset_gen[R.cur] && g_fd_dl == p->dl[1] && g_fd_vs == vs && g_fd_fs == fs && g_fd_n == g_ndtex &&
+            tex_desc_list_equal(g_fd_list, g_dtex, g_ndtex)) {      /* the texture list of the draw before */
             if (g_fd_cmd != R.cmd) { vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 1, 1, &g_fd_set, 0, NULL); g_fd_cmd = R.cmd; g_fd_layout = p->layout; }
             R.sets_reused++;
         } else if (p->nb[1]) {
             uint64_t key = fnv(0xcbf29ce484222325ULL, &p->dl[1], sizeof p->dl[1]);
             unsigned slot;
             if (p->dl[1] == g_udl[1]) for (int s = 0; s < (fs ? 2 : 1); s++) { VStage *v = s ? fs : vs; for (int i = 0; i < v->nsmp; i++) key = fnv(key, &v->smp[i].binding, sizeof v->smp[i].binding); }      /* session 9: one layout for every pipeline: the binding numbers tell the lists apart */
-            for (int i = 0; i < g_ndtex; i++) { key = fnv(key, &g_dtex[i].view, sizeof g_dtex[i].view); key = fnv(key, &g_dtex[i].smp, sizeof g_dtex[i].smp); key = fnv(key, &g_dtex[i].layout, sizeof g_dtex[i].layout); }
+            for (int i = 0; i < g_ndtex; i++) { key = fnv(key, &g_dtex[i].view, sizeof g_dtex[i].view); key = fnv(key, &g_dtex[i].smp, sizeof g_dtex[i].smp); key = fnv(key, &g_dtex[i].layout, sizeof g_dtex[i].layout); key = fnv(key, &g_dtex[i].id, sizeof g_dtex[i].id); }
             if (!key) key = 1;
-            for (slot = (unsigned)key & 4095; g_tset[slot].gen == g_tset_gen && g_tset[slot].key != key; slot = (slot + 1) & 4095) {}
+            for (slot = (unsigned)key & 4095; g_tset[R.cur][slot].gen == g_tset_gen[R.cur] && g_tset[R.cur][slot].key != key; slot = (slot + 1) & 4095) {}
             /* session 4: a hash hit is confirmed by comparing the whole list (layout, views, samplers, image layouts); a
              * different list with the same hash gets a set of its own and is counted */
-            int hit = g_tset[slot].gen == g_tset_gen && g_tset[slot].key == key;
-            if (hit && (g_tset[slot].dl != p->dl[1] || g_tset[slot].n != g_ndtex || memcmp(&g_tset_list[g_tset[slot].off], g_dtex, sizeof g_dtex[0] * (size_t)g_ndtex))) { hit = 0; R.tset_collisions++; slot = 4096; }
-            if (hit) { sets[1] = g_tset[slot].set; R.sets_reused++; }
+            int hit = g_tset[R.cur][slot].gen == g_tset_gen[R.cur] && g_tset[R.cur][slot].key == key;
+            if (hit && (g_tset[R.cur][slot].dl != p->dl[1] || g_tset[R.cur][slot].n != g_ndtex || !tex_desc_list_equal(&g_tset_list[R.cur][g_tset[R.cur][slot].off], g_dtex, g_ndtex))) { hit = 0; R.tset_collisions++; slot = 4096; }
+            if (hit) { sets[1] = g_tset[R.cur][slot].set; R.sets_reused++; }
             else {
                 int n1 = 0;
                 sets[1] = set_alloc(p->dl[1]);
@@ -3705,14 +3715,14 @@ static int draw_prepare(unsigned prim) {
                     }
                 }
                 vkUpdateDescriptorSets(V.device, (uint32_t)n1, w, 0, NULL);
-                if (slot < 4096 && g_tset_used < 3000 && g_tset_list_used + g_ndtex <= (int)(sizeof g_tset_list / sizeof g_tset_list[0])) {
-                    g_tset[slot].key = key; g_tset[slot].set = sets[1]; g_tset[slot].gen = g_tset_gen; g_tset[slot].dl = p->dl[1]; g_tset[slot].n = g_ndtex; g_tset[slot].off = g_tset_list_used;
-                    memcpy(&g_tset_list[g_tset_list_used], g_dtex, sizeof g_dtex[0] * (size_t)g_ndtex);
-                    g_tset_list_used += g_ndtex; g_tset_used++;
+                if (slot < 4096 && g_tset_used[R.cur] < 3000 && g_tset_list_used[R.cur] + g_ndtex <= (int)(sizeof g_tset_list[R.cur] / sizeof g_tset_list[R.cur][0])) {
+                    g_tset[R.cur][slot].key = key; g_tset[R.cur][slot].set = sets[1]; g_tset[R.cur][slot].gen = g_tset_gen[R.cur]; g_tset[R.cur][slot].dl = p->dl[1]; g_tset[R.cur][slot].n = g_ndtex; g_tset[R.cur][slot].off = g_tset_list_used[R.cur];
+                    memcpy(&g_tset_list[R.cur][g_tset_list_used[R.cur]], g_dtex, sizeof g_dtex[0] * (size_t)g_ndtex);
+                    g_tset_list_used[R.cur] += g_ndtex; g_tset_used[R.cur]++;
                 }
             }
             vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 1, 1, &sets[1], 0, NULL);
-            g_fd_set = sets[1]; g_fd_gen = g_tset_gen; g_fd_dl = p->dl[1]; g_fd_vs = vs; g_fd_fs = fs; g_fd_n = g_ndtex; g_fd_cmd = R.cmd; g_fd_layout = p->layout;
+            g_fd_set = sets[1]; g_fd_slot = R.cur; g_fd_gen = g_tset_gen[R.cur]; g_fd_dl = p->dl[1]; g_fd_vs = vs; g_fd_fs = fs; g_fd_n = g_ndtex; g_fd_cmd = R.cmd; g_fd_layout = p->layout;
             memcpy(g_fd_list, g_dtex, sizeof g_dtex[0] * (size_t)g_ndtex);
         }
     }
