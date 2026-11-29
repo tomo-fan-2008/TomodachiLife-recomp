@@ -5137,6 +5137,8 @@ static void cbp_add(uint64_t addr, uint64_t size) {
 }
 static int cbp_maybe(Range r) {                       /* 0: no live buffer shares a page with the range */
     if (!r.addr || !r.size) return 0;
+    /* The batch's min/max span is a conservative superset of every live buffer. Most draw ranges are outside it. */
+    if (r.addr >= g_cbuf_hi || r.addr + r.size <= g_cbuf_lo) return 0;
     uint64_t first = r.addr >> 12, last = (r.addr + r.size - 1) >> 12;
     if (g_cbp_all || last - first > 64) return 1;
     for (uint64_t pg = first; pg <= last; pg++)

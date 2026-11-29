@@ -3,9 +3,15 @@ setlocal
 
 set "SSBU_RENDERER=vk"
 set "SSBU_GLSTATS=1"
-rem Detailed draw timing calls QueryPerformanceCounter eight times per draw.
-rem Opt in only when collecting a profile: Profile Vulkan.bat profile
-if /i "%~1"=="profile" set "TOMO_PREPPROF=1"
+rem The white-flash detector adds a blit/readback every frame. Enable it only for flicker diagnosis.
+set "SSBU_VK_FLASHLOG=0"
+if /i "%~1"=="flash" set "SSBU_VK_FLASHLOG=1"
+rem These Vulkan profilers add timing overhead; use only for diagnosis, not FPS comparisons.
+if /i "%~1"=="profile" (
+    set "SSBU_VK_GPUTIME=1"
+    set "SSBU_VK_PASSTIME=1"
+    set "SSBU_VK_DRAWPROF=1"
+)
 set "SSBU_ERROR_DIALOG=0"
 set "SSBU_ROMFS=%~dp0build\dump\romfs"
 set "SSBU_USERDATA=%~dp0build\userdata"
