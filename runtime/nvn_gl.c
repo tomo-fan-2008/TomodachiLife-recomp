@@ -5051,6 +5051,17 @@ static int vb_direct_on(void) { static int on = -1; if (on < 0) on = !(getenv("T
  * ones and the highest slot used answer most of them at once.) */
 static uint64_t g_cbuf_lo = ~0ull, g_cbuf_hi;
 static int g_cbuf_top;
+/* Draw setup repeatedly searches these live ranges for vertex streams and storage-buffer bindings. Cache positive matches
+ * until the live set changes; generation tags make invalidation constant time. */
+#define CBUF_RANGE_CACHE_N 1024
+typedef struct { uint64_t addr, size; uint32_t gen; CBuf *buf; uint8_t exact; } CBufRangeEnt;
+static CBufRangeEnt g_cbuf_range_cache[CBUF_RANGE_CACHE_N];
+static uint32_t g_cbuf_range_gen = 1;
+static int g_cbuf_range_stats = -1;
+static LONG64 g_cbuf_range_queries[2], g_cbuf_range_hits[2], g_cbuf_range_scanned[2];
+static void cbuf_range_invalidate(void) {
+    if (++g_cbuf_range_gen == 0) { memset(g_cbuf_range_cache, 0, sizeof g_cbuf_range_cache); g_cbuf_range_gen = 1; }
+}
 /* The pages of the live ones, hashed: whether a draw's ranges can touch one at all. With 70 Miis a batch holds ~100 (a
  * 16-byte visibility flag per object the occlusion pass tests) and every draw compared each of its ranges with each of them:
  * 1.2 ms a frame. A live buffer over 256 pages, or too many pages, turns it off until the batch ends (g_cbp_all). */
@@ -5076,12 +5087,29 @@ static int cbp_maybe(Range r) {                       /* 0: no live buffer share
             if (g_cbp[h].page == pg) return 1;
     return 0;
 }
-static void cbuf_none(void) { g_cbuf_live = 0; g_cbuf_lo = ~0ull; g_cbuf_hi = 0; g_cbuf_top = 0; g_cbp_gen++; g_cbp_used = 0; g_cbp_all = 0; }
-static CBuf *cbuf_holding(uint64_t addr, uint64_t size) {
+static void cbuf_none(void) { g_cbuf_live = 0; g_cbuf_lo = ~0ull; g_cbuf_hi = 0; g_cbuf_top = 0; g_cbp_gen++; g_cbp_used = 0; g_cbp_all = 0; cbuf_range_invalidate(); }
+static CBuf *cbuf_range_lookup(uint64_t addr, uint64_t size, int exact) {
+    if (g_cbuf_range_stats < 0) g_cbuf_range_stats = getenv("TOMO_CBUF_CACHE_STATS") != NULL;
+    if (g_cbuf_range_stats) g_cbuf_range_queries[exact != 0]++;
     if (addr < g_cbuf_lo || addr + size > g_cbuf_hi) return NULL;
-    for (int k = 0; k < g_cbuf_top; k++) if (g_cbuf[k].live && addr >= g_cbuf[k].addr && addr + size <= g_cbuf[k].addr + g_cbuf[k].size) return &g_cbuf[k];
-    return NULL;
+    uint64_t h = addr * 0x9E3779B97F4A7C15ULL ^ size * 0xD6E8FEB86659FD93ULL;
+    h ^= h >> 32; h ^= (uint64_t)(exact != 0) * 0xA0761D6478BD642FULL;
+    CBufRangeEnt *e = &g_cbuf_range_cache[(unsigned)h & (CBUF_RANGE_CACHE_N - 1)];
+    if (e->gen == g_cbuf_range_gen && e->addr == addr && e->size == size && e->exact == (uint8_t)(exact != 0)) {
+        if (g_cbuf_range_stats) g_cbuf_range_hits[exact != 0]++;
+        return e->buf;
+    }
+    CBuf *found = NULL;
+    for (int k = 0; k < g_cbuf_top; k++) {
+        if (g_cbuf_range_stats) g_cbuf_range_scanned[exact != 0]++;
+        if (g_cbuf[k].live && (exact ? (addr == g_cbuf[k].addr && size == g_cbuf[k].size)
+                                    : (addr >= g_cbuf[k].addr && addr + size <= g_cbuf[k].addr + g_cbuf[k].size))) { found = &g_cbuf[k]; break; }
+    }
+    /* Only cache positive matches; cbuf_get() invalidates on insertion because fragment-stage ranges can overlap. */
+    if (found) { e->addr = addr; e->size = size; e->buf = found; e->exact = (uint8_t)(exact != 0); e->gen = g_cbuf_range_gen; }
+    return found;
 }
+static CBuf *cbuf_holding(uint64_t addr, uint64_t size) { return cbuf_range_lookup(addr, size, 0); }
 static int g_dbg_noscissor, g_dbg_skipdraw = -1, g_frame_draw_index;
 static void snaplog_where(char *buf, size_t n) { snprintf(buf, n, "draw %d fbo %u (%dx%d)", g_frame_draw_index, S.fbo, S.fbo_w, S.fbo_h); }      /* debug aids: SSBU_NOSCISSOR=1, SSBU_SKIPDRAW=<n-th draw of every frame> */
 /* Audit measurement (fake audit, row "unbound or dead texture slots sample a 1x1 dummy texture"): draws whose bound
@@ -5683,9 +5711,7 @@ static struct { int serial; LONG64 calls, run, groups; } g_chist[64];
  * command that reads guest memory (a draw, a copy, the end of the batch): compute_flush() then copies the written ones back to
  * guest memory, once, however many dispatches wrote into them (a fighter's meshes are skinned by ~10 dispatches into one buffer). */
 static CBuf *cbuf_find(uint64_t addr, uint64_t size) {
-    if (addr < g_cbuf_lo || addr + size > g_cbuf_hi) return NULL;
-    for (int k = 0; k < g_cbuf_top; k++) if (g_cbuf[k].live && g_cbuf[k].addr == addr && g_cbuf[k].size == size) return &g_cbuf[k];
-    return NULL;
+    return cbuf_range_lookup(addr, size, 1);
 }
 static int cbuf_conflict(uint64_t addr, uint64_t size) {      /* overlaps a buffer held in GL without being that buffer */
     if (addr >= g_cbuf_hi || addr + size <= g_cbuf_lo) return 0;
@@ -5772,6 +5798,7 @@ static CBuf *cbuf_get(uint64_t addr, uint64_t size) {
     b->snap = realloc(b->snap, (size_t)size); if (b->snap) memcpy(b->snap, P(addr), (size_t)size);
     b->addr = addr; b->size = size; b->live = 1; b->dirty = 0; b->frag = 0;
     g_cbuf_live++;
+    cbuf_range_invalidate();
     cbp_add(addr, size);
     if (addr < g_cbuf_lo) g_cbuf_lo = addr;
     if (addr + size > g_cbuf_hi) g_cbuf_hi = addr + size;
@@ -8476,6 +8503,9 @@ void nvn_gl_report(FILE *out) {
             (long long)g_shc_compiled, (long long)g_shc_hit, (long long)g_shc_src_hit, (long long)g_ww_clean, (long long)g_ww_dirty, (long long)g_ww_unwatched);
     fprintf(out, "nvn_gl: translated uniform cache: %lld updates checked, %lld redundant GL uniform calls skipped%s\n",
             (long long)g_gl_uniform_checks, (long long)g_gl_uniform_skips, g_gl_uniform_cache_on == 0 ? " (disabled)" : "");
+    if (g_cbuf_range_stats > 0) fprintf(out, "nvn_gl: compute-buffer range cache: vertex %lld lookups / %lld hits / %lld live entries scanned; exact %lld / %lld / %lld\n",
+                                        (long long)g_cbuf_range_queries[0], (long long)g_cbuf_range_hits[0], (long long)g_cbuf_range_scanned[0],
+                                        (long long)g_cbuf_range_queries[1], (long long)g_cbuf_range_hits[1], (long long)g_cbuf_range_scanned[1]);
     fprintf(out, "nvn_gl: shader binaries on disk: %lld loaded, %lld compiled and saved by the render thread, %lld refused by the driver (compiled again)\n", (long long)g_shd_loaded, (long long)g_shd_saved, (long long)g_shd_refused);
     for (int i = 0; g_fdlog && i < 64 && g_fd_ids[i].n; i++) fprintf(out, "fdlog-id: %u type %x severity %x: %lld messages, first: %s\n", g_fd_ids[i].id, g_fd_ids[i].type, g_fd_ids[i].sev, (long long)g_fd_ids[i].n, g_fd_ids[i].text);
     { LARGE_INTEGER f; QueryPerformanceFrequency(&f);
