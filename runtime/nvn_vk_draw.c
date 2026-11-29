@@ -3943,9 +3943,15 @@ static LONG64 g_copybacks;
 static int copyback_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("TOMO_COPYBACK"); on = !(e && e[0] == '0'); } return on; }
 static void vk_copy_back(Tex *t, int level) {
     VTex *vt = t && !t->dead ? t->vk : NULL;
+    if (!copyback_on() || !vt || !t->mem || t->b.packaged || level < 0 || level >= vt->levels) return;
+    /* Only compute writes overlapping this texture need to be landed. The old full cb_sync
+     * made every texture readback wait for unrelated compute buffers too (the island does
+     * these reads repeatedly for cursor picking). */
+    CB_WHY(CBW_TEX, (uint64_t)(uintptr_t)t->mem, t->storage);
+    cb_cpu_access((uint64_t)(uintptr_t)t->mem, t->storage, 1, CBW_TEX);
     if (vt && vt->decode == 2) {                   /* no BC textures on the GPU: the blocks the GPU wrote, kept in bk */
         uint64_t n, off;
-        if (!copyback_on() || !t->mem || t->b.packaged || level < 0 || level >= vt->levels || !(vt->bk_ok >> level & 1)) {
+        if (!(vt->bk_ok >> level & 1)) {
             static int nlog; if (nlog++ < 5) printf("nvn_vk: texture %dx%d format 0x%x level %d (memory the CPU reads): no blocks the GPU wrote are kept; not written back\n", t->b.width, t->b.height, t->b.format, level);
             return;
         }
@@ -3954,7 +3960,7 @@ static void vk_copy_back(Tex *t, int level) {
         if (nvn_front_tex_land(t, level, 0, (const uint8_t *)vt->bk_mem.map + off)) g_copybacks++;
         return;
     }
-    if (!copyback_on() || !vt || !t->mem || t->b.packaged || vt->decode || vt->expand || vt->samples > 1 || (t->b.flags & 0x10) || level < 0 || level >= vt->levels) return;
+    if (vt->decode || vt->expand || vt->samples > 1 || (t->b.flags & 0x10)) return;
     int w = lvl_(t->b.width, level), h = lvl_(t->b.height, level), d = vt->is3d ? lvl_(t->b.depth > 0 ? t->b.depth : 1, level) : 1;
     size_t cap = (size_t)w * h * d * 16 + 4096;      /* at most 16 bytes a texel (RGBA32F; a 4x4 block of 16 bytes is less) */
     uint8_t *buf = malloc(cap);
@@ -3981,9 +3987,42 @@ static void rt_note_cpu_read_vk(Tex *t, int level) {     /* a colour target of t
 static void vk_read_texels(void *arg) {
     ReadJob *j = arg;
     if (!V.alive || !j->tex || j->tex->dead) return;
-    if (j->to_pool) { nvn_vk_missing("nvnTextureInvalidateTexels (rendered texels written back into the texture's pool memory)"); return; }
+    if (j->to_pool) {
+        if (j->tex->gpu_written) {
+            int level = j->has_view && (j->view.set & 0x81) == 0x81 ? j->view.lvl0 : 0;
+            vk_copy_back(j->tex, level);
+        }
+        return;
+    }
     CB_WHY(CBW_TEX, 0, 0); cb_sync();
     read_region(j->tex, j->has_view ? &j->view : NULL, j->region, j->out, j->row_stride, j->image_stride);
+}
+void nvn_vk_memory_invalidate(void *arg) {
+    const Range *range = arg;
+    if (!V.alive || !range || !range->addr || !range->size) return;
+    cb_cpu_access(range->addr, range->size, 1, CBW_TEX);
+    size_t n = 0;
+    Tex **overlap = nvn_front_tex_overlaps(range->addr, range->size, &n);
+    if (n == SIZE_MAX) {                         /* the small overlap-list allocation failed: preserve correctness with the slow walk */
+        uint64_t end = range->size > UINT64_MAX - range->addr ? UINT64_MAX : range->addr + range->size;
+        for (Tex *t = nvn_front_tex_first(); t; t = t->all_next) {
+            uint64_t begin = (uint64_t)(uintptr_t)t->mem;
+            if (!t->mem || !t->storage || begin >= end || begin + t->storage <= range->addr) continue;
+            if (!t->dead && t->gpu_written && t->vk && !t->b.packaged) {
+                vk_copy_back(t, 0);
+                if (range->addr <= begin && begin + t->storage <= end) t->game_inval = 1;
+            }
+        }
+        return;
+    }
+    uint64_t end = range->size > UINT64_MAX - range->addr ? UINT64_MAX : range->addr + range->size;
+    for (size_t i = 0; i < n; i++) {
+        Tex *t = overlap[i];
+        uint64_t begin = (uint64_t)(uintptr_t)t->mem;
+        if (t->dead || !t->gpu_written || t->b.packaged || !t->vk) continue;
+        vk_copy_back(t, 0);
+        if (range->addr <= begin && begin + t->storage <= end) t->game_inval = 1;
+    }
 }
 int album_movie_push_frame(const uint8_t *rgba, int w, int h, int stride, int bottom_up);      /* nnalbum.c, as nvn_gl.c job_present_movie */
 static void vk_present_movie(void *arg) {

@@ -69,6 +69,7 @@ typedef struct Tex {
     int up_y, up_h;                        /* ... the rows to upload (up_h 0: all of it) */
 } Tex;
 Tex *nvn_front_tex_first(void);            /* the newest texture record; ->all_next = the one made before it (records are never freed) */
+Tex **nvn_front_tex_overlaps(uint64_t addr, uint64_t size, size_t *count); /* live texture records whose pool ranges overlap; render thread only */
 typedef struct { Tex *tex; View view; } TexPoolEnt;
 typedef struct { int count; TexPoolEnt *e; uint64_t mempool, offset; } TexPool;
 typedef struct { int count; SamplerParams *e; uint8_t *used; uint64_t mempool, offset; } SamplerPool;
@@ -134,6 +135,8 @@ typedef struct RBackend {
 extern const RBackend rb_gl, rb_vk;
 extern const RBackend *g_rb;
 void nvn_vk_memory_retire(void *arg);        /* PR #41: Range, render thread: drain compute copies before guest storage is freed or reused */
+void nvn_vk_memory_invalidate(void *arg);    /* render thread: land GPU-written textures and compute ranges before the CPU reads them */
+void nvn_front_memory_invalidate(uint64_t addr, uint64_t size); /* route mapped-memory invalidation to the active renderer */
 void nvn_vk_container_seen(uint64_t control, uint64_t prog);      /* Vulkan, GUEST thread, from nvnProgramSetShaders: the "BNSH" container around this control section / variation program is scanned when new (nvn_vk_m4.c) */
 /* Session 8: where one nvnProgramSetShaders call spent its time, in performance-counter ticks, per calling thread:
  * 0 gl_barrier, 1 container_seen (all), 2 container search, 3 container copy / walk, 4 program_set (all), 5 hashing + job copy,

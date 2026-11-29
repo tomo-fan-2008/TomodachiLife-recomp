@@ -1641,7 +1641,8 @@ void display_refresh_info(double *hz, int *lock_k) {
 void display_title_note(const char *note) {
     la_note(note);                                         /* U3: the line beside the loading animation */
 #ifdef _WIN32
-    if (!g_hwnd) return;
+    /* The installer's prepare-only run is hidden; title updates are unnecessary. */
+    if (!g_hwnd || getenv("TOMO_PREPARE_ONLY")) return;
     char t[400];
     if (note && note[0]) snprintf(t, sizeof t, "%s - %s", g_title, note); else snprintf(t, sizeof t, "%s", g_title);
     SetWindowTextA(g_hwnd, t);

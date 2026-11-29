@@ -10610,6 +10610,44 @@ void nvn_front_prepare_end(void) { if (g_vk) vk_shutdown_at_exit(); }      /* bo
 
 /* nvnBufferFlushMappedRange / nvnMemoryPoolFlushMappedRange (nvn_stub.c): the CPU wrote this memory. Textures stored there are read again. */
 Tex *nvn_front_tex_first(void) { return g_all_tex; }
+static Tex **g_tex_overlap_list;
+static size_t g_tex_overlap_cap;
+Tex **nvn_front_tex_overlaps(uint64_t addr, uint64_t size, size_t *count) {
+    uint64_t end = tex_range_end(addr, size);
+    size_t n = 0;
+    if (count) *count = 0;
+    if (!addr || !size || !count) return NULL;
+    AcquireSRWLockShared(&g_tex_range_lock);
+    if (g_tex_range_fallback) {
+        for (Tex *t = g_all_tex; t; t = t->all_next) {
+            uint64_t begin = (uint64_t)(uintptr_t)t->mem;
+            if (!t->mem || !t->storage || begin >= end || tex_range_end(begin, t->storage) <= addr) continue;
+            if (n == g_tex_overlap_cap) {
+                size_t cap = g_tex_overlap_cap ? g_tex_overlap_cap * 2 : 64;
+                Tex **p = realloc(g_tex_overlap_list, cap * sizeof *p);
+                if (!p) { *count = SIZE_MAX; ReleaseSRWLockShared(&g_tex_range_lock); return NULL; }
+                g_tex_overlap_list = p; g_tex_overlap_cap = cap;
+            }
+            g_tex_overlap_list[n++] = t;
+        }
+    } else {
+        size_t lo = 0, hi = g_tex_range_count;
+        while (lo < hi) { size_t mid = lo + (hi - lo) / 2; if (g_tex_ranges[mid].prefix_end <= addr) lo = mid + 1; else hi = mid; }
+        for (size_t i = lo; i < g_tex_range_count && g_tex_ranges[i].begin < end; i++) {
+            if (g_tex_ranges[i].end <= addr) continue;
+            if (n == g_tex_overlap_cap) {
+                size_t cap = g_tex_overlap_cap ? g_tex_overlap_cap * 2 : 64;
+                Tex **p = realloc(g_tex_overlap_list, cap * sizeof *p);
+                if (!p) { *count = SIZE_MAX; ReleaseSRWLockShared(&g_tex_range_lock); return NULL; }
+                g_tex_overlap_list = p; g_tex_overlap_cap = cap;
+            }
+            g_tex_overlap_list[n++] = g_tex_ranges[i].tex;
+        }
+    }
+    ReleaseSRWLockShared(&g_tex_range_lock);
+    *count = n;
+    return g_tex_overlap_list;
+}
 void nvn_gl_memory_written(uint64_t addr, uint64_t size) {
     if (!size) return;
     uint64_t end = tex_range_end(addr, size);
@@ -10630,7 +10668,7 @@ void nvn_gl_memory_written(uint64_t addr, uint64_t size) {
  * wrote there. Pool memory is host memory, but what was rendered into textures stored there lives in GL: it is written back
  * into the pool (as InvalidateTexels does), and storage buffers the GPU wrote go back too. The cursor's GPU pick reads its
  * result this way: as a no-op, nothing on the island map was ever under the cursor (A over a building did nothing). */
-typedef struct { uint64_t addr, size; } InvalJob;
+typedef Range InvalJob;
 static void job_invalidate(void *arg) {
     InvalJob *j = arg;
     uint64_t end = j->addr + j->size;
@@ -10673,7 +10711,12 @@ static void job_invalidate(void *arg) {
 static void obj_invalidate_range(Ctx *c) {
     uint64_t nvn_obj_memory(uint64_t obj), m = A0 ? nvn_obj_memory(A0) : 0;
     if (!m || !A2) return;
-    InvalJob j = {m + A1, A2};
+    nvn_front_memory_invalidate(m + A1, A2);
+}
+void nvn_front_memory_invalidate(uint64_t addr, uint64_t size) {
+    if (!addr || !size || !g_render_tid) return;
+    InvalJob j = {addr, size};
+    if (g_rb == &rb_vk) { gl_run(nvn_vk_memory_invalidate, &j); return; }
     int hit = 0;                                     /* only a range with a rendered texture needs the render thread (buffers land at the batch end) */
     uint64_t end = tex_range_end(j.addr, j.size);
     AcquireSRWLockShared(&g_tex_range_lock);
