@@ -343,6 +343,15 @@ static int gl_async_on(void) {
     if (g_sync_submit < 0) g_sync_submit = getenv("SSBU_SYNC_SUBMIT") != NULL;
     return !g_sync_submit;
 }
+/* Vulkan replays resolve texture handles and pool entries when a batch runs, not when it was recorded. Texture finalize and
+ * pool registration therefore used to drain the whole queue with gl_barrier(), so a batch recorded before the call could not
+ * replay after the mutation. SSBU_VK_DEFER_MUT=0 restores that (the A/B control): otherwise the mutation is posted as a job
+ * in the same FIFO, so earlier batches still see the old state and later ones see the new state without the guest waiting. */
+static int vk_defer_mut_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_VK_DEFER_MUT"); on = !(e && e[0] == '0'); }
+    return on;
+}
 static void gl_post(void (*fn)(void *), const void *arg, size_t size) {       /* run fn(copy of arg) on the render thread, in order, without waiting */
     if (GetCurrentThreadId() == g_render_tid) { fn((void *)arg); return; }
     if (g_joblog_frame > 0 && g_joblog_cur >= g_joblog_frame && g_joblog_cur < g_joblog_frame + 3) joblog(fn, pf_now());      /* (posted, not waited for) */
@@ -8859,15 +8868,27 @@ static void spool_initialize(Ctx *c) {                 /* (pool, memoryPool, off
     sp->used = calloc((size_t)sp->count + 1, 1);
     RET(1);
 }
-static void spool_register(Ctx *c) {                   /* (pool, id, sampler) or (pool, id, samplerBuilder): same contents */
-    InterlockedIncrement(&g_pool_gen); g_sgen[A1 & 0xfff]++;
-    if (g_rb == &rb_vk) gl_barrier();                    /* OpenGL: the table is read under its lock when a command runs, as the GPU reads it on the console */
-    SamplerPool *sp = hobj(A0, K_SPOOL);
-    if (!sp || (uint32_t)A1 >= (uint32_t)sp->count || !A2) return;
+typedef struct { SamplerPool *sp; uint32_t id; SamplerParams p; int valid; } SpoolRegJob;
+static void job_spool_register(void *arg) {             /* ordered with the submits: earlier batches see the old entry */
+    SpoolRegJob *j = arg;
+    InterlockedIncrement(&g_pool_gen); g_sgen[j->id & 0xfff]++;
+    if (!j->valid || !j->sp || j->id >= (uint32_t)j->sp->count) return;
     AcquireSRWLockExclusive(&g_pool_lock);
-    memcpy(&sp->e[(uint32_t)A1], P(A2), sizeof(SamplerParams));
-    sp->used[(uint32_t)A1] = 1;
+    j->sp->e[j->id] = j->p;
+    j->sp->used[j->id] = 1;
     ReleaseSRWLockExclusive(&g_pool_lock);
+}
+static void spool_register(Ctx *c) {                   /* (pool, id, sampler) or (pool, id, samplerBuilder): same contents */
+    SamplerPool *sp = hobj(A0, K_SPOOL);
+    uint32_t id = (uint32_t)A1;
+    int ok = sp && id < (uint32_t)sp->count && A2;
+    SpoolRegJob j;
+    memset(&j, 0, sizeof j);
+    j.sp = sp; j.id = id; j.valid = ok;
+    if (ok) memcpy(&j.p, P(A2), sizeof j.p);
+    if (g_rb == &rb_vk && gl_async_on() && vk_defer_mut_on()) { gl_post(job_spool_register, &j, sizeof j); return; }
+    if (g_rb == &rb_vk) gl_barrier();                    /* OpenGL: the table is read under its lock when a command runs, as the GPU reads it on the console */
+    job_spool_register(&j);
 }
 
 /* ---- textures */
@@ -8980,16 +9001,30 @@ static void tex_initialize(Ctx *c) {                   /* (texture, builder) */
     do { t->all_next = g_all_tex; } while (InterlockedCompareExchangePointer((void *volatile *)&g_all_tex, t, t->all_next) != t->all_next);
     RET(1);
 }
+typedef struct { Tex *t; long long frame; } TexRetireJob;
+static void job_tex_retire(void *arg) {                  /* ordered with the submits: earlier batches still see the live texture */
+    TexRetireJob *j = arg;
+    Tex *t = j->t;
+    if (!t || t->dead) return;
+    tex_range_remove(t);
+    t->dead_frame = j->frame;
+    InterlockedExchange(&t->dead, 1);
+    defer_free(K_TEX, t);
+}
 static void tex_finalize(Ctx *c) {
-    if (g_rb == &rb_vk) gl_barrier();                    /* OpenGL: the deferred free after the queued commands is enough (see gl_housekeeping) */
     Tex *t = hobj(A0, K_TEX);
     if (!t) return;
-    if (!t->dead) tex_range_remove(t);
-    t->dead_frame = g_st.frames;
-    InterlockedExchange(&t->dead, 1);
+    TexRetireJob j = { t, g_st.frames };
+    if (g_rb == &rb_vk && gl_async_on() && vk_defer_mut_on()) {
+        wr32(A0 + 8, 0);                                 /* the guest handle is released now, as it was after the barrier */
+        nvn_label_drop(A0);
+        gl_post(job_tex_retire, &j, sizeof j);
+        return;
+    }
+    if (g_rb == &rb_vk) gl_barrier();                    /* OpenGL: the deferred free after the queued commands is enough (see gl_housekeeping) */
     wr32(A0 + 8, 0);
     nvn_label_drop(A0);
-    defer_free(K_TEX, t);
+    job_tex_retire(&j);
 }
 #define TEXGET(name, expr) static void name(Ctx *c) { Tex *t = hobj(A0, K_TEX); RET(t ? (expr) : 0); }
 TEXGET(tex_get_flags, t->b.flags)
@@ -9077,20 +9112,36 @@ static void tpool_initialize(Ctx *c) {                 /* (pool, memoryPool, off
     tp->e = calloc((size_t)tp->count + 1, sizeof *tp->e);
     RET(1);
 }
-static void tpool_register(Ctx *c) {                   /* (pool, id, texture, view) */
-    InterlockedIncrement(&g_pool_gen); g_tgen[A1 & 0xfffff]++;
-    if (g_rb == &rb_vk) gl_barrier();
-    TexPool *tp = hobj(A0, K_TPOOL);
+typedef struct { TexPool *tp; uint32_t id; Tex *tex; View view; } TPoolRegJob;
+static void job_tpool_register(void *arg) {             /* ordered with the submits: earlier batches see the old entry */
+    TPoolRegJob *j = arg;
+    InterlockedIncrement(&g_pool_gen); g_tgen[j->id & 0xfffff]++;
+    TexPool *tp = j->tp;
+    if (!tp || j->id >= (uint32_t)tp->count) return;
     TexPoolEnt e;
-    if (!tp || (uint32_t)A1 >= (uint32_t)tp->count) return;
     memset(&e, 0, sizeof e);
-    e.tex = hobj(A2, K_TEX);
-    if (A3) memcpy(&e.view, P(A3), sizeof e.view);
+    e.tex = j->tex;
+    e.view = j->view;
     AcquireSRWLockExclusive(&g_pool_lock);
-    Tex *old = tp->e[(uint32_t)A1].tex;
+    Tex *old = tp->e[j->id].tex;
     if (old != e.tex) { if (e.tex) InterlockedIncrement(&e.tex->pool_refs); if (old) InterlockedDecrement(&old->pool_refs); }
-    tp->e[(uint32_t)A1] = e;
+    tp->e[j->id] = e;
     ReleaseSRWLockExclusive(&g_pool_lock);
+}
+static void tpool_register(Ctx *c) {                   /* (pool, id, texture, view) */
+    TexPool *tp = hobj(A0, K_TPOOL);
+    uint32_t id = (uint32_t)A1;
+    int ok = tp && id < (uint32_t)tp->count;
+    TPoolRegJob j;
+    memset(&j, 0, sizeof j);
+    j.tp = tp; j.id = id;
+    if (ok) {
+        j.tex = hobj(A2, K_TEX);
+        if (A3) memcpy(&j.view, P(A3), sizeof j.view);
+    }
+    if (g_rb == &rb_vk && gl_async_on() && vk_defer_mut_on()) { gl_post(job_tpool_register, &j, sizeof j); return; }
+    if (g_rb == &rb_vk) gl_barrier();
+    job_tpool_register(&j);
 }
 
 /* ---- small state objects: contents live in the guest object */

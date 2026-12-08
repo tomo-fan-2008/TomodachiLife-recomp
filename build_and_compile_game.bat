@@ -27,6 +27,11 @@ set "PYTHON=%REPO%deps\python\python.exe"
 if not exist "%PYTHON%" set "PYTHON=C:\Games\TomodachiLife\deps\python\python.exe"
 if not exist "%PYTHON%" set "PYTHON=python"
 
+rem Remove stale installer state before rebuilding.
+echo Cleaning old build state...
+del /f /q "%BUILD_DIR%\install_state.json" 2>nul
+del /f /q "%BUILD_DIR%\state.json" 2>nul
+
 echo Building Tomodachi Life (1.0.4)...
 echo Keys: %KEYS_FILE%
 echo Build folder: %BUILD_DIR%
