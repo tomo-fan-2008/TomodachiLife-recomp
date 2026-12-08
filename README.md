@@ -1,3 +1,4 @@
+
 # Tomodachi Life: Living the Dream — native PC port
 
 A static recompilation of *Tomodachi Life: Living the Dream* (Nintendo Switch, title `010051F0207B2000`) into a native
