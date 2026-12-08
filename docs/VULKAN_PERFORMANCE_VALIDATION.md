@@ -122,6 +122,8 @@ Keep this run separate from the uninstrumented baseline. The instrumentation add
 
 From the session log, collect these lines.
 
+Before comparing two runs, check that their windows contain the same scene. `nvn_vk: frames A..B: ... draws per frame` must match within a few percent. The same frame range in two runs can hold different island events; a window with 4,800 draws is not comparable to one with 3,800 draws.
+
 ### Frame time
 
 ```text
@@ -227,6 +229,24 @@ $env:SSBU_VK_DEFER_MUT = "1"   # or "0"
 Do not compare a profiler run's FPS with an uninstrumented run's FPS.
 
 Run each configuration at least twice. The island is dynamic; a single run is not enough to call a difference real.
+
+### Restore an identical save for every A/B run
+
+The game auto-saves on exit, so a run changes the state the next run loads. A raw "run 1 vs run 2" comparison is not valid: in one measured pair the first run drew 8.1 M draws and the second 11.6 M because the island state had advanced.
+
+Snapshot the save folder once, then give each run its own pristine copy:
+
+```powershell
+$root = "$env:TEMP\opencode"
+Remove-Item -Recurse -Force "$root\ud_old","$root\ud_new" -ErrorAction SilentlyContinue
+Copy-Item -Recurse build\userdata "$root\ud_old"
+Copy-Item -Recurse build\userdata "$root\ud_new"
+
+.\deps\python\python.exe .\scripts\run.py --direct --seconds 300 --userdata "$root\ud_old" --env SSBU_RENDERER=vk --env SSBU_VK_DEFER_MUT=0
+.\deps\python\python.exe .\scripts\run.py --direct --seconds 300 --userdata "$root\ud_new" --env SSBU_RENDERER=vk --env SSBU_VK_DEFER_MUT=1
+```
+
+Run the old configuration first so the second run's warmer file cache works against the change, not for it. Do not run anything else on the machine during a timed run.
 
 ## 8. Correctness and regression checks
 
