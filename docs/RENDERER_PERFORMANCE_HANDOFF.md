@@ -2,7 +2,9 @@
 
 Last reviewed: 2026-11-29 · Repository: [tomo-fan-2008/TomodachiLife-recomp](https://github.com/tomo-fan-2008/TomodachiLife-recomp)
 
-This document records the current renderer status, evidence from the local logs, prior fixes, and a practical order of work for the next agent. Treat the performance numbers as scene-specific observations, not as a controlled benchmark.
+This document records the renderer status, evidence from the local logs, prior fixes, and a practical order of work for the next agent. Treat the performance numbers as scene-specific observations, not as a controlled benchmark.
+
+> **Current work:** the actionable plan is in [`VULKAN_PERFORMANCE_PLAN.md`](VULKAN_PERFORMANCE_PLAN.md). Use [`VULKAN_PERFORMANCE_VALIDATION.md`](VULKAN_PERFORMANCE_VALIDATION.md) for measurement and [`AGENT_HANDOFF.md`](AGENT_HANDOFF.md) for a quick start. This document remains the historical evidence summary; its source snapshot predates the current tree.
 
 ## Current status
 
