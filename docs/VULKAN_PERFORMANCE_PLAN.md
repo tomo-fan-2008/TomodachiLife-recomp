@@ -1,6 +1,6 @@
 # Vulkan performance plan
 
-Status: proposed, not implemented  
+Status: Phase 1 implemented and smoke-tested; busy-scene A/B pending  
 Last updated: 2026-12-08  
 Audience: the next implementation agent, and anyone reviewing renderer performance work
 
@@ -26,6 +26,8 @@ The busiest captured Vulkan window is not GPU-bound as far as the logs can prove
 - In the busiest window, `tex_finalize` alone accounts for **28.31 ms/frame** of guest-thread wait. Total frame time is **61.98 ms**. Batch replay is **44.24 ms**.
 
 Removing the queue drain without breaking replay-time texture and pool resolution is Phase 1. It is the largest measured win and the clearest correctness story.
+
+Phase 1 is in the tree now: `tex_finalize()`, `tpool_register()` and `spool_register()` post ordered jobs instead of draining the queue, behind `SSBU_VK_DEFER_MUT` (default on). See [Implementation record](#implementation-record-phase-1).
 
 ## Evidence
 
@@ -272,6 +274,27 @@ The guest-thread stalls should mostly disappear:
 - **Double finalize.** Return early if `t->dead` is already set.
 - **Render-thread reentrancy.** `gl_post()` runs the function immediately when called on the render thread. Keep the job idempotent.
 
+### 1.8 Implementation record (Phase 1)
+
+All of this is in `runtime/nvn_gl.c`, Vulkan-only. OpenGL keeps its existing path.
+
+| Function | Change |
+|---|---|
+| `vk_defer_mut_on()` (new, after `gl_async_on()`) | Reads `SSBU_VK_DEFER_MUT` once; on by default, `0` restores the old barrier path. |
+| `spool_register()` | Validates the pool and id synchronously, copies `SamplerParams`, then posts `job_spool_register`. The job bumps `g_pool_gen` / `g_sgen[]` and writes the entry under `g_pool_lock`. |
+| `tex_finalize()` | Clears the guest tag (`A0 + 8`) and drops the label synchronously, then posts `job_tex_retire`. The job removes the range, sets `dead_frame` and `dead`, and calls `defer_free`. |
+| `tpool_register()` | Validates the pool and id synchronously, resolves `Tex *` and copies `View`, then posts `job_tpool_register`. The job bumps `g_pool_gen` / `g_tgen[]` and updates the entry and `pool_refs` under `g_pool_lock`. |
+
+Deliberate differences from the first draft above:
+
+- `TexRetireJob` carries only `{ Tex *t, long long frame }`; the guest address is not needed in the job because the tag is cleared synchronously.
+- The jobs early-return on an already-dead texture or an out-of-range entry, so `gl_post()` running a job immediately on the render thread stays idempotent.
+- The registration jobs resolve the `Tex *` and copy the `View` / `SamplerParams` on the guest thread, before posting, because guest memory can be rewritten before replay.
+- Generation counters are bumped **inside** the jobs, never synchronously.
+- `tpool_finalize()` and `spool_finalize()` still use `gl_barrier()` (Phase 1b, see 1.4).
+
+Why the ordering is safe: `gl_post()` appends to the same FIFO the render thread replays. A batch recorded before the call still replays before the job, so it resolves the live texture or the old pool entry. A batch recorded after the call replays after the job, so it sees `dead` / the new entry. `nvn_front_handle()` reads `Tex::dead` and the pool entry under `g_pool_lock` at replay time, which is exactly what the job updates.
+
 ## Phase 2 — Cut render-thread draw preparation
 
 After Phase 1, draw preparation is the largest measured render-thread cost: 28.40 ms/frame at 4,238 draws, about 6.7 µs/draw.
@@ -347,10 +370,10 @@ Line numbers are approximate; use the function names.
 | `runtime/nvn_gl.c` | `gl_run()` | queues a job and waits for it |
 | `runtime/nvn_gl.c` | `gl_post()` | queues a job without waiting, in FIFO order |
 | `runtime/nvn_gl.c` | `gl_barrier_from()` | posts a no-op and waits; drains the queue |
-| `runtime/nvn_gl.c` | `tex_finalize()` | Vulkan-only barrier today |
-| `runtime/nvn_gl.c` | `tpool_register()` | Vulkan-only barrier today |
-| `runtime/nvn_gl.c` | `spool_register()` | Vulkan-only barrier today |
-| `runtime/nvn_gl.c` | `tpool_finalize()`, `spool_finalize()` | same barrier pattern, lower priority |
+| `runtime/nvn_gl.c` | `tex_finalize()`, `job_tex_retire()` | ordered retire job; `gl_barrier()` only with `SSBU_VK_DEFER_MUT=0` |
+| `runtime/nvn_gl.c` | `tpool_register()`, `job_tpool_register()` | ordered pool write; `gl_barrier()` only with `SSBU_VK_DEFER_MUT=0` |
+| `runtime/nvn_gl.c` | `spool_register()`, `job_spool_register()` | ordered sampler write; `gl_barrier()` only with `SSBU_VK_DEFER_MUT=0` |
+| `runtime/nvn_gl.c` | `tpool_finalize()`, `spool_finalize()` | still `gl_barrier()`: Phase 1b, lower priority |
 | `runtime/nvn_gl.c` | `defer_free()`, `gl_housekeeping()` | deferred renderer-side deletion |
 | `runtime/nvn_gl.c` | `hobj()`, `hnew()` | guest object to host struct mapping |
 | `runtime/nvn_gl.c` | `nvn_front_handle()` | replay-time texture/sampler resolution; checks `dead` |

@@ -21,19 +21,36 @@ The current tree is newer than the 2026-11-29 captures in `build/logs`. Always r
 
 ## 2. Build
 
-Use the repository's normal build flow. On this machine that is typically:
+Use the repository's normal build flow. On this machine the host build needs the Visual Studio developer environment for the Windows SDK headers (`stdio.h` and friends). `build.py host` alone fails without `INCLUDE`/`LIB`.
+
+The verified recipe after editing `runtime/*.c` is:
 
 ```powershell
-.\compile_game.bat
+# 1. Stage the runtime sources into build/work (only what changed is copied)
+.\deps\python\python.exe .\scripts\stage.py
+
+# 2. Build the host exe inside a VS developer prompt, with the dependency paths set
+cmd /c "call \"E:\Visual Studio\IDE\Common7\Tools\VsDevCmd.bat\" -arch=amd64 -host_arch=amd64 && cd /d <repo>\build\work && set RECOMP_CLANG=<repo>\deps\llvm\bin\clang.exe && set SDL3_ROOT=<repo>\deps\SDL3 && set VULKAN_HEADERS=<repo>\deps\Vulkan-Headers && set IMGUI_ROOT=<repo>\deps\imgui && set FFMPEG_ROOT=<repo>\deps\ffmpeg && <repo>\deps\python\python.exe build.py host"
 ```
 
-or the development build script:
+`build\work\build.py host` recompiles only the staged translation units and relinks `tomodachi_native.exe`. A successful run ends with `linked ...tomodachi_native.exe: 3.2 MB in ...`.
 
-```powershell
-bash scripts/dev_build.sh
-```
+Do not run `scripts/dev_build.sh` unmodified unless `SSBU_DEPS` is set to `<repo>/deps`; it defaults to `../ssbu-recomp/deps`, which does not exist here.
+
+`scripts/run.py --direct` copies `tomodachi_native.exe` to `tomodachi_play.exe` before launching, so the launcher-prepared shader cache for `tomodachi_play.exe` is still used.
 
 Do not benchmark a build that failed or a stale `tomodachi_play.exe`. The launcher and `Profile *.bat` scripts run `build/work/tomodachi_play.exe`, so make sure the build actually replaced it.
+
+### 2.1 Headless test runs
+
+`scripts/run.py --direct --seconds N` passes N to the game, which stops itself cleanly and writes a normal log. This is the reproducible way to run without the launcher:
+
+```powershell
+.\deps\python\python.exe .\scripts\run.py --direct --seconds 260 --env SSBU_RENDERER=vk --env SSBU_VK_DEFER_MUT=1
+.\deps\python\python.exe .\scripts\run.py --direct --seconds 260 --env SSBU_RENDERER=vk --env SSBU_VK_DEFER_MUT=0
+```
+
+The game reaches the island without input; the opening cinematic takes about 70 s, so allow at least 240 s for a window that contains gameplay. Every session also writes `build/logs/play_<stamp>.rec`, a pad recording that `SSBU_PLAY=<file>` replays for a repeatable route (anchor-relative, so it tolerates different loading times).
 
 A renderer change should be built and checked once before any performance comparison. If the build fails, stop and fix that first.
 

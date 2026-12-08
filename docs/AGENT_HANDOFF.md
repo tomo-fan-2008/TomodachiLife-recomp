@@ -1,6 +1,6 @@
 # Agent handoff: Vulkan performance
 
-Status: ready for implementation  
+Status: Phase 1 implemented; measurement and Phase 2 next  
 Last updated: 2026-12-08
 
 Read these in order:
@@ -11,24 +11,25 @@ Read these in order:
 
 ## Current state
 
-- The source tree has no renderer changes from this planning task.
-- Current `HEAD` when this was written: `fc362bf`.
-- The performance captures in `build/logs` are from 2026-11-29 and predate the current tree.
-- Vulkan is slower than OpenGL mainly because the guest thread drains the entire async render queue in Vulkan-only barriers.
-- The largest measured stall is `tex_finalize`: 28.31 ms/frame in the busiest captured window, out of 61.98 ms/frame total.
-- `tpool_register` and `spool_register` use the same barrier pattern.
-- OpenGL is the protected baseline.
+- Phase 1 is implemented in `runtime/nvn_gl.c` (uncommitted at the time of writing).
+- `HEAD` when Phase 1 started: `4ec465a`.
+- The performance captures in `build/logs/play_20261129_*` are the old baseline and predate the current tree.
+- Vulkan is slower than OpenGL mainly because the guest thread drained the entire async render queue in Vulkan-only barriers.
+- The largest measured stall was `tex_finalize`: 28.31 ms/frame in the busiest captured window, out of 61.98 ms/frame total.
+- `tpool_register` (2.39 ms/frame) and `spool_register` used the same barrier pattern.
+- Phase 1 replaces all three with ordered `gl_post()` jobs; `SSBU_VK_DEFER_MUT=0` restores the old barriers.
+- A 131 s uninstrumented Vulkan smoke run (2,542 frames, 0 Vulkan failures, 0 validation messages, clean shutdown) exercised the new path without a crash.
+- OpenGL is the protected baseline and is unchanged.
 
 ## First task
 
-Implement Phase 1 in `runtime/nvn_gl.c`:
+Measure Phase 1, then start Phase 2:
 
-- Replace the Vulkan-only `gl_barrier()` in `tex_finalize()` with a synchronous guest-handle release plus an ordered `gl_post()` job that marks the texture dead, removes its range, and schedules deferred deletion.
-- Do the same for `tpool_register()` and `spool_register()`, but move the pool-generation bumps **into** the posted job.
-- Keep the old barrier path behind a new flag, for example `SSBU_VK_DEFER_MUT=0`.
-- Do not touch `runtime/nvn_vk_draw.c` in Phase 1 unless a measured issue requires it.
+1. A/B the *same* route with `SSBU_VK_DEFER_MUT=1` and `=0`, and compare the busy 300-frame window: barrier lines, frame time, replay, draw preparation, `wait-other`.
+2. Run the same route on OpenGL to confirm no shared-code regression.
+3. Run `Profile Vulkan.bat profile` (`SSBU_VK_GPUTIME`, `SSBU_VK_PASSTIME`, `SSBU_VK_DRAWPROF`) and attack the largest draw-preparation bucket.
 
-Read the Phase 1 section of the plan before writing code. The ordering details matter more than the amount of code.
+The implementation record is in the plan, section 1.8. The remaining barriers are in `tpool_finalize()` / `spool_finalize()` (Phase 1b), not in the three functions above.
 
 ## Why the barrier cannot simply be deleted
 
@@ -57,17 +58,20 @@ The replacement must preserve:
 
 ## Commands
 
-Build:
+Build the host (needs the VS developer environment; see the validation runbook, section 2):
 
 ```powershell
-.\compile_game.bat
+.\deps\python\python.exe .\scripts\stage.py
+cmd /c "build_host.bat"    # VsDevCmd + RECOMP_CLANG/SDL3_ROOT/VULKAN_HEADERS/IMGUI_ROOT/FFMPEG_ROOT + build.py host
 ```
 
-or:
+Run a fixed-length test without the launcher:
 
 ```powershell
-bash scripts/dev_build.sh
+.\deps\python\python.exe .\scripts\run.py --direct --seconds 260 --env SSBU_RENDERER=vk --env SSBU_VK_DEFER_MUT=1
 ```
+
+`--seconds 260` covers the ~70 s opening cinematic plus a gameplay window. Replace `vk` with `gl` for the OpenGL baseline. `SSBU_PLAY=build\logs\play_<stamp>.rec` replays a recorded route.
 
 Run Vulkan:
 
@@ -102,7 +106,7 @@ Get-Item build\work\tomodachi_play.exe | Select-Object Length,LastWriteTime
 | `SSBU_VK_GPUTIME=1` | GPU command-buffer timestamps |
 | `SSBU_VK_PASSTIME=1` | Per-pass GPU timestamps |
 | `SSBU_VK_DRAWPROF=1` | Draw-preparation breakdown every 20,000 prepared draws |
-| `SSBU_VK_DEFER_MUT=0` | Planned A/B switch: old Vulkan barrier path |
+| `SSBU_VK_DEFER_MUT=0` | A/B switch and rollback: old Vulkan barrier path for finalize/register |
 | `SSBU_SYNC_SUBMIT=1` | Makes submit/fence/flush wait, restoring the old serialized behavior |
 | `SSBU_VK_FASTDRAW=0` | Disables the per-draw fast-repeat path |
 | `SSBU_VK_RESMEMO=0` | Disables the texture-resolution memo |
@@ -128,14 +132,14 @@ Profiler runs add overhead. Keep a separate uninstrumented run for FPS.
 
 ## Phase 1 checklist
 
-- [ ] `tex_finalize`: clear the guest handle and label synchronously.
-- [ ] `tex_finalize`: post a job that removes the range, sets `dead`, sets `dead_frame`, and calls `defer_free`.
-- [ ] `tpool_register`: copy the view and host pointers synchronously.
-- [ ] `tpool_register`: bump `g_pool_gen` and `g_tgen[]` inside the job, then write the entry under `g_pool_lock`.
-- [ ] `spool_register`: same pattern with `SamplerParams`.
-- [ ] Add `SSBU_VK_DEFER_MUT` with the old path as the off state.
-- [ ] Keep `gl_post()` usage ordered and idempotent.
-- [ ] Build.
+- [x] `tex_finalize`: clear the guest handle and label synchronously.
+- [x] `tex_finalize`: post a job that removes the range, sets `dead`, sets `dead_frame`, and calls `defer_free`.
+- [x] `tpool_register`: copy the view and host pointers synchronously.
+- [x] `tpool_register`: bump `g_pool_gen` and `g_tgen[]` inside the job, then write the entry under `g_pool_lock`.
+- [x] `spool_register`: same pattern with `SamplerParams`.
+- [x] Add `SSBU_VK_DEFER_MUT` with the old path as the off state.
+- [x] Keep `gl_post()` usage ordered and idempotent.
+- [x] Build.
 - [ ] Capture uninstrumented Vulkan A/B (`1` vs `0`).
 - [ ] Capture uninstrumented OpenGL before/after.
 - [ ] Check the house texture-streaming case.
