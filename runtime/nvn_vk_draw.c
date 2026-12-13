@@ -483,6 +483,14 @@ static uint64_t c2_ring(int s) {
 }
 static int g_dprof;                                /* SSBU_VK_DRAWPROF (draw_prepare): also the stream ring's part of it */
 static LONG64 g_dprof_snap, g_dprof_copy, g_dprof_bytes, g_dprof_hits, g_dprof_puts, g_dprof_fast;
+/* SSBU_VK_DRAWPROF's second line: sub-parts inside draw_prepare's parts (same 20000-draw window). The timers are nested
+ * inside the parts' own marks, so they do not double count; a sub-part reads 0 only when its part is 0 too. */
+enum { DPP_TEXT_BX, DPP_TEXT_RES, DPP_BUF_REF, DPP_RING_PUT, DPP_CB_ASM, DPP_PASS_TGT, DPP_PASS_GET, DPP_PASS_BEGIN,
+       DPP_DESC_S0ALLOC, DPP_DESC_S0WRITE, DPP_DESC_S0SEND, DPP_DESC_S1LOOK, DPP_DESC_S1SEND, DPP_VBUF, DPP_N };
+static LONG64 g_dpp[DPP_N], g_dpp_t0;
+static LONG64 g_dprof_set0, g_dprof_push, g_dprof_nb0[4], g_dprof_smp, g_dprof_smp_hit, g_dprof_bx_cand, g_dprof_bx_scans, g_dprof_bx_skips;
+#define DPP_BEG() do { if (g_dprof > 0) g_dpp_t0 = tk(); } while (0)
+#define DPP_ADD(i) do { if (g_dprof > 0) { LONG64 _t = tk(); g_dpp[i] += _t - g_dpp_t0; g_dpp_t0 = _t; } } while (0)
 /* Kept across batches, as OpenGL's arena_put keeps them: a range stays in the ring, until it wraps, while write watch says no
  * page of it was written since it was copied (the scan at each submission stamps what the game wrote, nvn_front_ww_note what
  * this thread wrote). Without it every batch copied every range: ~20 MB a frame on the 70-Mii title. Memory that is not
@@ -2334,10 +2342,15 @@ static uint32_t g_bx[6][MX_BX];                     /* TEX.B on Vulkan: the cand
 static uint32_t g_bx_force;                         /* resolve_sampler of a TEX.B array slot: the candidate's handle */
 static void resolve_sampler(int s, VStage *v, int i);
 static int g_bx_n[6] = {MX_BX, MX_BX, MX_BX, MX_BX, MX_BX, MX_BX};      /* candidates bx_scan found per stage (MX_BX: not known) */
+static int stage_texb(const VStage *v) {           /* the stage declares a TEX.B sampler (unit 128 +): only then are the candidates read */
+    for (int i = 0; i < v->nsmp; i++) if (v->smp[i].unit >= 128) return 1;
+    return 0;
+}
 static void resolve_stage(int s, VStage *v) {     /* every sampler of the stage; a TEX.B array (unit 128 +) takes MX_BX slots, one per candidate */
     for (int i = 0; i < v->nsmp; i++)
         if (v->smp[i].unit >= 128) {
             int k = 0;
+            if (g_dprof > 0) g_dprof_bx_cand += g_bx_n[s] < MX_BX ? g_bx_n[s] : 0;
             for (; k < MX_BX && k <= g_bx_n[s]; k++) { g_bx_force = g_bx[s][k]; resolve_sampler(s, v, i); }
             /* the empty slots (handle 0xffffffff) after the first all hold its dummy: copied, not resolved again (128
              * resolutions per TEX.B draw were most of the render thread with 70 Miis, 2026-11-03) */
@@ -2416,6 +2429,7 @@ static int resmemo_on(void) {
     return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
 }
 static void resolve_sampler(int s, VStage *v, int i) {
+    if (g_dprof > 0) g_dprof_smp++;
     unsigned u = v->smp[i].unit;
     Tex *t = NULL;
     View view;
@@ -2427,7 +2441,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
         if (rm->gen == R.gen && rm->nh == rm_nh && rm->dim == (int)v->smp[i].dim && rm->tp == R.tpool && rm->sp == R.spool && rm->vt->layout == rm->layout && !rm->t->alias_from && R.depth.tex != rm->t) {
             int at = 0;
             for (int k = 0; k < R.ncol; k++) at |= R.col[k].tex == rm->t;
-            if (!at) { g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_dtex[g_ndtex].id = rm->view_id; g_ndtex++; return; }
+            if (!at) { g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_dtex[g_ndtex].id = rm->view_id; g_ndtex++; if (g_dprof > 0) g_dprof_smp_hit++; return; }
         }
     }
     int r = u >= 128 ? (g_bx_force != 0xffffffffu ? nvn_front_handle(R.tpool, R.spool, g_bx_force, &t, &view, &sp) : 0)      /* TEX.B array slot (resolve_stage) */
@@ -2741,6 +2755,20 @@ static void cb_masks(void) {                       /* every recorded dispatch ha
     g_ncdisp = 0;
 }
 static uint32_t g_cb_epoch;
+/* The live compute buffers (state 1) in index order. cb_inside and cb_overlap used to walk every entry below g_cb_hi for
+ * each buffer a draw names (the walk's own note below: 2.5 million entries a frame with four players, 1.9 ms of the render
+ * thread); the live entries alone answer the same question, and in the same index order. The list is cleared when the batch
+ * ends (cb_batch_end, cb_land) and kept ordered by insertion. SSBU_VK_LIVEIDX=0: the walk as before (A/B control). */
+static int g_live_idx[256], g_live_n;
+static int g_liveidx = -1;
+static int cb_liveidx_on(void) { if (g_liveidx < 0) g_liveidx = !(getenv("SSBU_VK_LIVEIDX") && !atoi(getenv("SSBU_VK_LIVEIDX"))); return g_liveidx; }
+static void cb_live_add(int i) {
+    if (!cb_liveidx_on() || g_live_n >= 256) return;
+    int k = g_live_n;
+    while (k > 0 && g_live_idx[k - 1] > i) { g_live_idx[k] = g_live_idx[k - 1]; k--; }
+    g_live_idx[k] = i; g_live_n++;
+}
+static LONG64 g_dprof_cbq, g_dprof_cbit, g_dprof_cbold;      /* SSBU_VK_DRAWPROF: cb_inside/cb_overlap queries, entries walked, entries the old walk would have looked at */
 /* midbatch: the command being prepared may still name a freed CB's buffer (it is recorded into the next submission), so
  * that buffer is not given out again before that submission has finished. */
 static void cb_land(int midbatch) {                /* the GPU has finished everything that wrote a CB */
@@ -2782,7 +2810,7 @@ static void cb_land(int midbatch) {                /* the GPU has finished every
         c->state = c->dirty = 0; c->mid_stg = 0;
         c->busy = midbatch ? R.serial + 1 : 0;
     }
-    g_cb_live = g_cb_pending = 0; g_live_lo = ~0ull; g_live_hi = 0;
+    g_cb_live = g_cb_pending = 0; g_live_lo = ~0ull; g_live_hi = 0; g_live_n = 0;
     nvn_front_ccmp_landed();                       /* SSBU_COMPUTE_CMP: what the dispatches wrote is in guest memory now */
     g_cb_epoch++;
     g_tm[1] += tk() - t0;
@@ -3065,16 +3093,29 @@ static void cb_batch_end(void) {
     if (!g_cb_live) return;
     g_cb_serial = cmd_submit(NULL, NULL);
     for (int i = 0; i < 256; i++) if (g_cb[i].state == 1) { g_cb[i].state = 2; g_cb[i].kserial = g_cb_serial; g_cb[i].touch = 0; }
-    g_cb_pending = g_cb_live; g_cb_live = 0; g_live_lo = ~0ull; g_live_hi = 0;
+    g_cb_pending = g_cb_live; g_cb_live = 0; g_live_lo = ~0ull; g_live_hi = 0; g_live_n = 0;
 }
 /* Round "four players" (P3): both searches are made for every buffer a draw names (about 2.5 million entries looked at per
  * frame with four fighters: 1.9 ms of the render thread). g_cb_hi = one past the highest entry cb_new has ever handed out
  * (it never goes down): entries above it have state 0, so stopping there finds exactly what the walk over all 256 found,
- * in the same order. SSBU_VK_CBSCAN=0 = the walk over all 256 as before. */
+ * in the same order. SSBU_VK_CBSCAN=0 = the walk over all 256 as before. The live entries (state 1) are kept in index order
+ * in g_live_idx: walking those alone finds the same first entry, without the entries that are not live (SSBU_VK_LIVEIDX=0:
+ * the walk below, as before). */
 static int g_cb_hi, g_cb_scan = -1, g_cb_bound = -1;
 static CB *cb_inside(uint64_t addr, uint64_t size) {
+    if (g_cb_scan && cb_liveidx_on()) {
+        if (g_dprof > 0) g_dprof_cbq++;
+        for (int k = 0; k < g_live_n; k++) {
+            CB *c = &g_cb[g_live_idx[k]];
+            if (g_dprof > 0) g_dprof_cbit++;
+            if (c->state == 1 && addr >= c->addr && addr + size <= c->addr + c->size) return c;
+        }
+        if (g_dprof > 0) g_dprof_cbold += g_cb_hi;
+        return NULL;
+    }
     int n = g_cb_scan ? g_cb_hi : 256;
-    for (int i = 0; i < n; i++) if (g_cb[i].state == 1 && addr >= g_cb[i].addr && addr + size <= g_cb[i].addr + g_cb[i].size) return &g_cb[i];
+    for (int i = 0; i < n; i++) if (g_cb[i].state == 1 && addr >= g_cb[i].addr && addr + size <= g_cb[i].addr + g_cb[i].size) { if (g_dprof > 0) { g_dprof_cbq++; g_dprof_cbit += (LONG64)i + 1; g_dprof_cbold += n; } return &g_cb[i]; }
+    if (g_dprof > 0) { g_dprof_cbq++; g_dprof_cbit += n; g_dprof_cbold += n; }
     return NULL;
 }
 static int cb_touches(uint64_t addr, uint64_t size) {     /* a live, pending or landing CB over the range: a guest-memory command there waits for it (cb_sync) */
@@ -3084,8 +3125,19 @@ static int cb_touches(uint64_t addr, uint64_t size) {     /* a live, pending or 
     return 0;
 }
 static int cb_overlap(uint64_t addr, uint64_t size) {
+    if (g_cb_scan && cb_liveidx_on()) {
+        if (g_dprof > 0) g_dprof_cbq++;
+        for (int k = 0; k < g_live_n; k++) {
+            CB *c = &g_cb[g_live_idx[k]];
+            if (g_dprof > 0) g_dprof_cbit++;
+            if (c->state == 1 && addr < c->addr + c->size && c->addr < addr + size) return 1;
+        }
+        if (g_dprof > 0) g_dprof_cbold += g_cb_hi;
+        return 0;
+    }
     int n = g_cb_scan ? g_cb_hi : 256;
-    for (int i = 0; i < n; i++) if (g_cb[i].state == 1 && addr < g_cb[i].addr + g_cb[i].size && g_cb[i].addr < addr + size) return 1;
+    for (int i = 0; i < n; i++) if (g_cb[i].state == 1 && addr < g_cb[i].addr + g_cb[i].size && g_cb[i].addr < addr + size) { if (g_dprof > 0) { g_dprof_cbq++; g_dprof_cbit += (LONG64)i + 1; g_dprof_cbold += n; } return 1; }
+    if (g_dprof > 0) { g_dprof_cbq++; g_dprof_cbit += n; g_dprof_cbold += n; }
     return 0;
 }
 /* CPU-side commands that read or overwrite guest memory must first observe any compute
@@ -3112,7 +3164,7 @@ static CB *cb_new(uint64_t addr, uint64_t size) {
             CB *k = &g_cb[i];
             if (k->state != 3 || k->addr != addr || k->size != size) continue;
             if (g_cb_ww && cb_guest_wrote(k)) { cb_kept_land(k, 4); break; }      /* the game wrote into the range: merged back, then filled again below */
-            k->state = 1; k->dirty = 0; g_cb_live++; g_ck_hits++;
+            k->state = 1; k->dirty = 0; g_cb_live++; g_ck_hits++; cb_live_add((int)(k - g_cb));
             if (--g_cb_nkept == 0) { g_kept_lo = ~0ull; g_kept_hi = 0; }
             if (addr < g_live_lo) g_live_lo = addr;
             if (addr + size > g_live_hi) g_live_hi = addr + size;
@@ -3156,6 +3208,7 @@ static CB *cb_new(uint64_t addr, uint64_t size) {
         R.cb_made++;
     }
     c->addr = addr; c->size = size; c->state = 1; c->dirty = 0;
+    cb_live_add((int)(c - g_cb));
     if (addr < g_live_lo) g_live_lo = addr;
     if (addr + size > g_live_hi) g_live_hi = addr + size;
     if (g_cb_scan < 0) g_cb_scan = !(getenv("SSBU_VK_CBSCAN") && !atoi(getenv("SSBU_VK_CBSCAN")));
@@ -3237,7 +3290,10 @@ static int buf_ref(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
         CB *c = cb_inside(addr, size);
         if (c && (addr - c->addr) % align == 0) { b->buf = c->buf; b->off = addr - c->addr; return 1; }
         if (cb_overlap(addr, size)) {
-            if (cb_assemble(addr, size, b)) return 1;
+            DPP_BEG();
+            int ok = cb_assemble(addr, size, b);
+            DPP_ADD(DPP_CB_ASM);
+            if (ok) return 1;
             CB_WHY(c ? CBW_ALIGN : CBW_READ, addr, size); cb_sync();
         }
     }
@@ -3259,7 +3315,9 @@ static int buf_ref(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
         if (on && cb_assemble(addr, size, b)) return 1;
         cb_kept_range(addr, size, 1);
     }
+    DPP_BEG();
     b->off = ring_put(addr, size); b->buf = R.ring;      /* in this order: a ring wrap submits */
+    DPP_ADD(DPP_RING_PUT);
     return 0;
 }
 static void compute_pipe_make(VStage *v);
@@ -3323,7 +3381,7 @@ static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uin
     pass_end();
     /* textures, then buffers (both may submit: upload, ring wrap, copy-back), then the mask word, then the commands */
     g_ndtex = 0;
-    bx_scan(5, v);
+    if (stage_texb(v)) bx_scan(5, v); else g_bx_n[5] = 0;
     resolve_stage(5, v);
     if (g_ncdisp == 2048 || g_cb_pending) { CB_WHY(g_ncdisp == 2048 ? CBW_FULL : CBW_OTHER, 0, 0); cb_sync(); }
     uint64_t wm_off = 0;
@@ -3449,9 +3507,23 @@ static void dprof_draw_done(void) {
     for (int i = 0; i < 7; i++) all += (double)g_dprof_t[i] * us;
     printf("nvn_vk_drawprof: us per draw over %lld draws: stages %.2f, textures %.2f, buffers %.2f, pass+pipeline %.2f, vertex input %.2f, descriptors %.2f, push constants %.2f; all %.2f\n",
            (long long)g_dprof_n, g_dprof_t[0] * us, g_dprof_t[1] * us, g_dprof_t[2] * us, g_dprof_t[3] * us, g_dprof_t[4] * us, g_dprof_t[5] * us, g_dprof_t[6] * us, all);
+    printf("nvn_vk_drawprof:   inside: tex bx_scan %.2f + resolve %.2f; buffers set-up %.2f (of it ring_put %.2f), cb_assemble %.2f, vertex streams %.2f; pass targets %.2f, pipeline look-up %.2f, pass begin %.2f; set 0 allocate %.2f, build %.2f, send %.2f; set 1 look-up %.2f, make %.2f\n",
+           g_dpp[DPP_TEXT_BX] * us, g_dpp[DPP_TEXT_RES] * us, g_dpp[DPP_BUF_REF] * us, g_dpp[DPP_RING_PUT] * us, g_dpp[DPP_CB_ASM] * us, g_dpp[DPP_VBUF] * us,
+           g_dpp[DPP_PASS_TGT] * us, g_dpp[DPP_PASS_GET] * us, g_dpp[DPP_PASS_BEGIN] * us,
+           g_dpp[DPP_DESC_S0ALLOC] * us, g_dpp[DPP_DESC_S0WRITE] * us, g_dpp[DPP_DESC_S0SEND] * us, g_dpp[DPP_DESC_S1LOOK] * us, g_dpp[DPP_DESC_S1SEND] * us);
+    printf("nvn_vk_drawprof:   per draw: %.1f samplers (%.1f from the batch memo), %.1f TEX.B candidates (bx_scan ran for %.1f stage(s), skipped for %.1f); set 0 pushed %.1f, allocated %.1f; buffer bindings 0 / 1-16 / 17-32 / more: %lld / %lld / %lld / %lld\n",
+           (double)g_dprof_smp / (double)g_dprof_n, (double)g_dprof_smp_hit / (double)g_dprof_n, (double)g_dprof_bx_cand / (double)g_dprof_n,
+           (double)g_dprof_bx_scans / (double)g_dprof_n, (double)g_dprof_bx_skips / (double)g_dprof_n,
+           (double)g_dprof_push / (double)g_dprof_n, (double)g_dprof_set0 / (double)g_dprof_n,
+           (long long)g_dprof_nb0[0], (long long)g_dprof_nb0[1], (long long)g_dprof_nb0[2], (long long)g_dprof_nb0[3]);
     printf("nvn_vk_drawprof:   stream ring per draw: %.1f ranges (%.1f found in this batch's cache, %.2f fast repeats, %.2f kept from an earlier batch), %.0f bytes copied; look-ups %.2f us, copies %.2f us (with any ring-wrap wait)\n",
            (double)g_dprof_puts / (double)g_dprof_n, (double)g_dprof_hits / (double)g_dprof_n, (double)g_dprof_fast / (double)g_dprof_n, (double)g_dprof_kept / (double)g_dprof_n, (double)g_dprof_bytes / (double)g_dprof_n, g_dprof_snap * us, g_dprof_copy * us);
+    printf("nvn_vk_drawprof:   compute-buffer searches per draw: %.1f, entries walked %.1f (the old walk over g_cb_hi would have walked %.1f)\n",
+           (double)g_dprof_cbq / (double)g_dprof_n, (double)g_dprof_cbit / (double)g_dprof_n, (double)g_dprof_cbold / (double)g_dprof_n);
     memset(g_dprof_t, 0, sizeof g_dprof_t); g_dprof_n = 0; g_dprof_snap = g_dprof_copy = g_dprof_bytes = g_dprof_hits = g_dprof_puts = g_dprof_kept = g_dprof_fast = 0;
+    g_dprof_cbq = g_dprof_cbit = g_dprof_cbold = 0;
+    memset(g_dpp, 0, sizeof g_dpp); g_dprof_set0 = g_dprof_push = g_dprof_smp = g_dprof_smp_hit = g_dprof_bx_cand = g_dprof_bx_scans = g_dprof_bx_skips = 0;
+    memset(g_dprof_nb0, 0, sizeof g_dprof_nb0);
 }
 /* At exit (vk_shutdown_at_exit): draws still queued are left out. On lavapipe a batch of new pipelines held the render
  * thread for minutes and the shutdown job behind it was never reached (every WSL run killed by its timeout, 2026-11-03). */
@@ -3537,9 +3609,19 @@ static int draw_prepare(unsigned prim) {
 
     /* 1. textures (may upload, change layouts, end the pass) */
     g_ndtex = 0;
-    bx_scan(0, vs); if (fs) bx_scan(1, fs);
+    DPP_BEG();
+    /* The TEX.B candidates are only read by a stage that declares a TEX.B sampler (unit 128 +): bx_scan walked up to 15
+     * constant buffers of a stage that could not use the result. SSBU_VK_BXSKIP=0: scan every stage, as before (A/B). */
+    static int bxskip = -1;
+    if (bxskip < 0) bxskip = !(getenv("SSBU_VK_BXSKIP") && !atoi(getenv("SSBU_VK_BXSKIP")));
+    int bxt0 = bxskip ? stage_texb(vs) : 1, bxt1 = fs && (bxskip ? stage_texb(fs) : 1);
+    if (bxt0) bx_scan(0, vs); else g_bx_n[0] = 0;
+    if (bxt1) bx_scan(1, fs); else g_bx_n[1] = 0;
+    if (g_dprof > 0) { g_dprof_bx_scans += (LONG64)bxt0 + bxt1; g_dprof_bx_skips += (LONG64)!bxt0 + (fs && !bxt1); }
+    DPP_ADD(DPP_TEXT_BX);
     resolve_stage(0, vs);
     if (fs) resolve_stage(1, fs);
+    DPP_ADD(DPP_TEXT_RES);
     if (g_ccopy > 0) {                             /* (colour_copy_on) this draw may write what the next one reads */
         if (!g_cc_used) for (int k = 0; k < R.ncol; k++) if (R.col[k].tex && R.col[k].tex->vk) ((VTex *)R.col[k].tex->vk)->shadow_ok = 0;
         g_cc_used = 0;
@@ -3549,6 +3631,7 @@ static int draw_prepare(unsigned prim) {
     static BufRef bufs[80];
     int nbuf = 0;
     uint64_t sal = V.props.limits.minStorageBufferOffsetAlignment ? V.props.limits.minStorageBufferOffsetAlignment : 1;
+    DPP_BEG();
     for (int s = 0; s < (fs ? 2 : 1); s++) {
         VStage *v = s ? fs : vs;
         Stage *st = &R.prog[s]->st[s];
@@ -3568,12 +3651,14 @@ static int draw_prepare(unsigned prim) {
             if (!b->zero) buf_ref(R.ssbo[s][k].addr, R.ssbo[s][k].size, sal, b);
         }
     }
+    DPP_ADD(DPP_BUF_REF);
     /* vertex streams: only the ones an attribute names (a stale binding of another mesh is not read, and is not copied) */
     uint64_t voff[16];
     VkBuffer vbufs[16];
     uint32_t streams = 0;
     int from_cb = 0;
     for (int i = 0; i < 16 && i < R.nattr; i++) if (R.vattr[i] & 0xff) streams |= 1u << ((R.vattr[i] >> 8) & 31);
+    DPP_BEG();
     for (int i = 0; i < 16; i++) {
         BufRef b;
         voff[i] = ~0ull; vbufs[i] = R.ring;
@@ -3581,11 +3666,14 @@ static int draw_prepare(unsigned prim) {
         from_cb |= buf_ref(R.vbuf[i].addr, R.vbuf[i].size, 1, &b);
         voff[i] = b.off; vbufs[i] = b.buf;
     }
+    DPP_ADD(DPP_VBUF);
     if (nvn_front_draw_tag()) { memcpy(g_dt_voff, voff, sizeof g_dt_voff); memcpy(g_dt_vb, vbufs, sizeof g_dt_vb); }      /* round 17, test (SSBU_DRAWTAG) */
     R.cb_draws += from_cb;
     DPROF(2);
     /* 3. pass and pipeline */
+    DPP_BEG();
     if (!pass_begin()) return 0;
+    DPP_ADD(DPP_PASS_BEGIN);
     PKey k;
     memset(&k, 0, sizeof k);
     k.vs = vs->id; k.fs = fs ? fs->id : 0; k.topo_class = tclass[prim]; k.logic = R.logic; k.sshade = fs ? (uint8_t)R.prog[1]->sample_shading : 0;
@@ -3595,11 +3683,15 @@ static int draw_prepare(unsigned prim) {
         memcpy(k.blend, R.blend, sizeof k.blend);
     }
     if (!D.has_vids) vi_key(&k, voff, ints, sints);      /* MAC2 / V_novids */
+    DPP_BEG();
     pkey_targets(&k);
+    DPP_ADD(DPP_PASS_TGT);
+    DPP_BEG();
     Pipe *p;
     if (fast && g_fd_p && !memcmp(&k, &g_fd_k, sizeof k)) p = g_fd_p;      /* (a Pipe lives until the device goes) */
     else { p = pipe_get(&k, vs, fs); if (p) { g_fd_k = k; g_fd_p = p; } }
     if (!p) return 0;                              /* shader_wait = skip: the pipeline is being made by a worker, the draw is left out (counted in pipe_get) */
+    DPP_ADD(DPP_PASS_GET);
     if (!R.pipe_bound) { R.dyn3_dirty = 1; g_dyn_ok = 0; g_topo_last = -1; g_pr_last = -1; g_fd_cmd = NULL; }      /* a new command buffer, or a pipeline of our own with static state was bound */
     if (R.pipe_bound != p) { vkCmdBindPipeline(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->p); R.pipe_bound = p; }
     if (R.dyn_dirty) { set_dynamic_state(); R.dyn_dirty = 0; }
@@ -3669,7 +3761,14 @@ static int draw_prepare(unsigned prim) {
         VkDescriptorSet sets[2] = {NULL, NULL};
         int nw = 0, ib = 0, it = 0;
         if (p->layout != g_fd_layout) g_fd_cmd = NULL;      /* set 0 is about to be given with another layout: set 1 may be disturbed */
+        if (g_dprof > 0) {
+            g_dprof_nb0[p->nb[0] == 0 ? 0 : p->nb[0] <= 16 ? 1 : p->nb[0] <= 32 ? 2 : 3]++;
+            if (p->push0) g_dprof_push++; else if (p->nb[0]) g_dprof_set0++;
+        }
+        DPP_BEG();
         if (!p->push0 && p->nb[0]) sets[0] = set_alloc(p->dl[0]);
+        DPP_ADD(DPP_DESC_S0ALLOC);
+        DPP_BEG();
         memset(w, 0, sizeof w[0] * (size_t)(p->nb[0] + p->nb[1]));
         for (int s = 0; s < (fs ? 2 : 1); s++) {
             VStage *v = s ? fs : vs;
@@ -3682,8 +3781,12 @@ static int draw_prepare(unsigned prim) {
                 w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[ib]; nw++; ib++;
             }
         }
+        DPP_ADD(DPP_DESC_S0WRITE);
+        DPP_BEG();
         if (p->push0) { if (nw) vkCmdPushDescriptorSetKHR(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, (uint32_t)nw, w); }
         else if (sets[0]) { vkUpdateDescriptorSets(V.device, (uint32_t)nw, w, 0, NULL); vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL); }
+        DPP_ADD(DPP_DESC_S0SEND);
+        DPP_BEG();
         if (p->nb[1] && fast && g_fd_set && g_fd_slot == R.cur && g_fd_gen == g_tset_gen[R.cur] && g_fd_dl == p->dl[1] && g_fd_vs == vs && g_fd_fs == fs && g_fd_n == g_ndtex &&
             tex_desc_list_equal(g_fd_list, g_dtex, g_ndtex)) {      /* the texture list of the draw before */
             if (g_fd_cmd != R.cmd) { vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 1, 1, &g_fd_set, 0, NULL); g_fd_cmd = R.cmd; g_fd_layout = p->layout; }
@@ -3699,6 +3802,8 @@ static int draw_prepare(unsigned prim) {
              * different list with the same hash gets a set of its own and is counted */
             int hit = g_tset[R.cur][slot].gen == g_tset_gen[R.cur] && g_tset[R.cur][slot].key == key;
             if (hit && (g_tset[R.cur][slot].dl != p->dl[1] || g_tset[R.cur][slot].n != g_ndtex || !tex_desc_list_equal(&g_tset_list[R.cur][g_tset[R.cur][slot].off], g_dtex, g_ndtex))) { hit = 0; R.tset_collisions++; slot = 4096; }
+            DPP_ADD(DPP_DESC_S1LOOK);
+            DPP_BEG();
             if (hit) { sets[1] = g_tset[R.cur][slot].set; R.sets_reused++; }
             else {
                 int n1 = 0;
@@ -3724,6 +3829,7 @@ static int draw_prepare(unsigned prim) {
             vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 1, 1, &sets[1], 0, NULL);
             g_fd_set = sets[1]; g_fd_slot = R.cur; g_fd_gen = g_tset_gen[R.cur]; g_fd_dl = p->dl[1]; g_fd_vs = vs; g_fd_fs = fs; g_fd_n = g_ndtex; g_fd_cmd = R.cmd; g_fd_layout = p->layout;
             memcpy(g_fd_list, g_dtex, sizeof g_dtex[0] * (size_t)g_ndtex);
+            DPP_ADD(DPP_DESC_S1SEND);
         }
     }
     DPROF(5);
@@ -5480,7 +5586,7 @@ static void vkd_shutdown(void) {
     if (g_bcd_pipe) { vkDestroyPipeline(V.device, g_bcd_pipe, NULL); vkDestroyPipelineLayout(V.device, g_bcd_pl, NULL); vkDestroyDescriptorSetLayout(V.device, g_bcd_dl, NULL); vkDestroyBuffer(V.device, g_bcd_buf, NULL); g_bcd_pipe = NULL; }
     if (g_ovl.made) { vkDestroyImage(V.device, g_ovl.img, NULL); g_ovl.made = 0; }      /* the progress bar's image; its memory goes with the blocks */
     for (int i = 0; i < 256; i++) if (g_cb[i].buf) { vkDestroyBuffer(V.device, g_cb[i].buf, NULL); g_cb[i].buf = NULL; g_cb[i].state = 0; }
-    g_cb_live = g_cb_pending = g_ncdisp = 0;
+    g_cb_live = g_cb_pending = g_ncdisp = 0; g_live_n = 0;
     for (int i = 0; i < 4096; i++) for (VStage *v = g_vstage[i], *n; v; v = n) {
         n = v->next;
         if (v->cp) { vkDestroyPipeline(V.device, v->cp, NULL); vkDestroyPipelineLayout(V.device, v->cl, NULL); vkDestroyDescriptorSetLayout(V.device, v->cdl[0], NULL); vkDestroyDescriptorSetLayout(V.device, v->cdl[1], NULL); }

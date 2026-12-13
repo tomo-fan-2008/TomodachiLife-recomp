@@ -13,27 +13,28 @@ dump, with your own console keys. Not affiliated with or endorsed by Nintendo.
 
 ## Current status
 
-The port boots, runs its intro, reaches the island, and runs gameplay. The two newest logged sessions completed without a
-crash. Performance is the main open work item, especially on Vulkan in busy scenes.
+The port boots, runs its intro, reaches the island, and runs gameplay. Performance is the main open work item,
+especially on Vulkan in busy scenes. The newest captures (2026-12-13/14, RTX 3070, 1280x720, vsync off) are
+summarized in [docs/RENDERER_PERFORMANCE_LOG.md](docs/RENDERER_PERFORMANCE_LOG.md):
 
-| Session | Renderer | Result | Log |
+| Renderer | Menus (~10 draws/frame) | Busy island (~3,800-4,500 draws/frame) | Log |
 |---|---|---|---|
-| 2026-11-29 03:03 | Vulkan | 1,675 frames; 60 fps in menus, 34.3 fps at 941 draws/frame, 16.1 fps at 4,238 draws/frame | `build/logs/play_20261129_030328.log` |
-| 2026-11-29 03:04 | OpenGL | 20,918 frames; mostly 30–52 fps in gameplay; 7 frames over 300 ms; no crash | `build/logs/play_20261129_030444.log` |
+| OpenGL | 59.8 fps | 53-58 fps (17-19 ms/frame) | `build/logs/game_20261213_234225.log` |
+| Vulkan | ~60 fps | 16-20 fps (50-62 ms/frame) | `build/logs/game_20261208_162025.log` |
 
-From the Vulkan capture (`always_vulkan`, 1280x720 windowed, vsync off, docked, resolution scale 1.00):
+- At matched draw counts OpenGL delivers roughly 3x Vulkan's busy-scene frame rate. The Vulkan gap is CPU
+  draw-preparation cost per draw (about 6-7 us/draw), not GPU throughput: the GPU itself needs only a few
+  milliseconds per busy frame.
+- Phase 1 of the Vulkan fix (deferred texture/pool mutation, `SSBU_VK_DEFER_MUT=1`) removed about
+  3.8 us/draw of barrier cost in a controlled A/B. Further per-draw cuts (live compute-buffer index,
+  `bx_scan` TEX.B-skip) are landing as Phase 2 - see the plan and log above.
+- Full per-window tables for both renderers, caveats, and how to reproduce a run:
+  [docs/RENDERER_PERFORMANCE_LOG.md](docs/RENDERER_PERFORMANCE_LOG.md),
+  [docs/VULKAN_PERFORMANCE_PLAN.md](docs/VULKAN_PERFORMANCE_PLAN.md),
+  [docs/VULKAN_PERFORMANCE_VALIDATION.md](docs/VULKAN_PERFORMANCE_VALIDATION.md).
 
-- Menus/loading: ~60 fps, 10 draws/frame, ~1.8 ms batch replay.
-- Busy gameplay: 16.1 fps, 4,238 draws/frame, 44.2 ms batch replay, 28.4 ms draw preparation, 9.0 ms GPU wait.
-- 506 gameplay frames exceeded 33.4 ms between presents; median 54.62 ms, p99 143.07 ms.
-- No Vulkan call failures, no validation messages (layer off), no unimplemented calls.
-
-The OpenGL capture shows the same scenes running mostly in the 30–52 fps range, with short 60 fps windows when the draw
-count drops. See [docs/RENDERER_PERFORMANCE_HANDOFF.md](docs/RENDERER_PERFORMANCE_HANDOFF.md) for the full analysis and
-[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the development log.
-
-**Still open:** Vulkan performance on large/busy islands, three-frame flicker on some GPUs, and the face-paint upscaler
-(see [Known issues](#known-issues)).
+**Still open:** Vulkan performance on large/busy islands (CPU draw preparation), three-frame flicker on some
+GPUs, and the face-paint upscaler (see [Known issues](#known-issues)).
 
 ---
 
