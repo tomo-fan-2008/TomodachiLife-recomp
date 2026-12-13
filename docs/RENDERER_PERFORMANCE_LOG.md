@@ -132,6 +132,74 @@ The README previously quoted 2026-11-29 numbers (Vulkan 16.1 fps at 4,238 draws/
   allocate/build/send, and pass-begin. Push descriptors stay blocked until descriptor sets are split
   by stage (see the plan doc).
 
+## 2026-12-14 — "Vulkan dropped to ~5 fps": diagnosis, window-FPS fix, set-0 cache
+
+### What actually happened to the Dec-14 runs
+
+Three separate artifacts, none of them a renderer regression in the shipped code:
+
+1. **A background `git pack-objects` (GitHub Desktop auto-gc/repack) ate ~5 cores from 00:18:40**
+   for ~18 minutes — exactly the window of both slow user runs and one controlled profile.
+   Every timed bucket was uniformly ~3× slower (15 µs/draw vs ~5), including trivial ones,
+   and the hitch lines themselves reported "system CPU 99% busy". It has finished; the machine
+   is clean now. **Check for stray background CPU before trusting any timed run.**
+2. **`Run Tomo.bat` switched diagnostics ON.** `SSBU_VK_IMGLOG`, `SSBU_GLSTATS` and
+   `TOMO_PREPPROF` were presence-based toggles (`getenv(...) != NULL`), so the bat's `=0`
+   settings enabled them: 14,241 `imglog:` lines in `last_run.log` plus per-draw prep
+   profiling. Fixed in code (atoi-based, `=0` is off) and in the bat (the three are now
+   unset, plus `SSBU_VK_NODRAW`).
+3. **Both user logs quit during the island load** (frames ~600–1,400, inside the
+   300 ms–3.2 s hitch storm), so their "5 fps" is a load-window average, not steady state.
+
+### Window FPS now shows what the player sees
+
+The title bar printed whole-second bucket counts: at low fps the bucket stretches past a
+second (reading too high), and during a hitch nothing updated it until the next frame
+arrived, so a stale number stayed up. `display.c` now keeps a ring of present timestamps;
+the title (and the F2 stats overlay in `menu.cpp`) show **presented frames in the trailing
+second**, repainted 4×/s by a small thread so the number falls during hitches instead of
+freezing. No pacing behaviour changed — only the display.
+
+### Renderer changes this round
+
+- **Set-0 descriptor cache** (`runtime/nvn_vk_draw.c`, `SSBU_VK_BSET0=0` rollback): mirrors
+  set 1's per-slot `g_tset` cache for buffer sets. Same layout + same buffer writes in the
+  same command buffer reuses the set (bind only) instead of allocate + build + driver update.
+  Full write-list compare; a cached set is never re-updated. Measured (DRAWPROF, same code,
+  cache on vs `SSBU_VK_BSET0=0`): set-0 alloc+build+send **0.60 → 0.51 µs/draw**, i.e. ~35%
+  of draws hit. `game_20261214_004205.log` (on) vs `game_20261214_004450.log` (off).
+- **Compute-buffer search cache** (`SSBU_VK_LIVEIDX=0` also disables it): `cb_inside` /
+  `cb_overlap` answers cached per live-set generation. Entries walked per draw fell from
+  ~149 to ~50 in the comparable windows. (`game_20261214_003654.log` vs Dec-13 baselines.)
+- **No memset of ~194 descriptor writes per draw** — each used entry is fully initialised.
+- Presence-toggle fixes above (`SSBU_VK_IMGLOG`, `SSBU_GLSTATS`, `TOMO_PREPPROF` honour `=0`).
+
+### Validation (150 s, pristine save, `SSBU_RENDERER=vk`, machine idle)
+
+- Clean exits (code 0) on every run; **zero** `imglog:` lines with the fixed toggles.
+- Uninstrumented matched windows (new config vs `DEFER_MUT=0/LIVEIDX=0/BXSKIP=0` control,
+  `game_20261214_003115.log` vs `game_20261214_003356.log`): within noise where the scenes
+  still matched (frames 900–1500: ~5.0 µs/draw prep both sides); beyond that the attract-mode
+  scenes diverge between runs, so those windows are not comparable — per-draw prep and the
+  DRAWPROF buckets are the usable signal.
+- DRAWPROF totals on current code: ~5.0–5.2 µs/draw steady (vs ~6.7–7.0 µs/draw in the
+  Dec-13 pre-optimization instrumented baseline; the instrumented total still overstates
+  the uninstrumented ~5 µs/draw). Largest remaining buckets: buffers (`ring_put` look-ups
+  ~0.4 + copies ~0.4 µs/draw, 8.7 ranges/draw), descriptors ~0.9, textures ~0.8, pass ~0.5.
+- Note: the `inside:` sub-bucket line suffers nested-timer attribution (e.g. it credits
+  `bx_scan` ~1.5 µs while bx_scan ran 0.0 stages/draw). Trust the part totals
+  (`us per draw: stages/textures/buffers/...`), not the sub-split.
+
+### Still open
+
+- Steady Vulkan is ~25–40 fps on the busy island vs OpenGL's 53–58 at the same draw counts;
+  the gap is CPU-in-preparation (~5 vs ~1.5–2.2 µs/draw). Next targets by bucket: `ring_put`
+  (fewer ranges per draw, or cheaper keep-validation — the write-watch logic itself is
+  correctness-sensitive, do not shortcut it), set-1 make cost, texture resolves.
+  Push descriptors remain blocked on splitting the universal layout (see plan doc).
+- A 60 fps cap means "tenfold" from a 5 fps load-window reading was never available;
+  steady-state gains must come from per-draw CPU cuts like the above.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS

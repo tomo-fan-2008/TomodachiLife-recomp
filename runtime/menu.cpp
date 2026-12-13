@@ -1404,6 +1404,8 @@ static void sec_log(void) {
     ImGui::EndChild();
 }
 
+extern "C" double display_seen_fps(void);   /* display.c: presented frames in the trailing second (what the player sees) */
+
 /* ------------------------------------------------------------------ the stats overlay (F2), top right */
 static void draw_stats(void) {
     float sum = 0;
@@ -1420,7 +1422,7 @@ static void draw_stats(void) {
     ImGui::SetNextWindowBgAlpha(0.6f);
     ImGui::Begin("##stats", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                  ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::Text("%.0f fps  %.2f ms", avg > 0 ? 1000.0f / avg : 0.0f, avg);
+    { double sfps = display_seen_fps(); ImGui::Text("%.0f fps  %.2f ms", (float)sfps, sfps > 0 ? (float)(1000.0 / sfps) : avg); }   /* trailing second, not the mean of the last 120 intervals (that lags a hitch or a new scene by seconds) */
     static const char *const st[] = {"Offline", "Connecting...", "Online - connected", "Disconnected"};
     ImVec4 col = ns.state == NET_CONNECTED ? ImVec4(0.45f, 0.9f, 0.45f, 1) : ns.state == NET_CONNECTING ? ImVec4(1, 0.8f, 0.2f, 1) : ns.state == NET_DISCONNECTED ? ImVec4(1, 0.4f, 0.4f, 1) : ImVec4(0.7f, 0.7f, 0.7f, 1);
     if (ns.state == NET_CONNECTED) ImGui::TextColored(col, "%s (%d players)", st[2], ns.players);
@@ -1583,7 +1585,7 @@ static void draw_overlay(void) {
     ImGui::SetNextWindowBgAlpha(0.55f);
     ImGui::Begin("##frametime", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                  ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::Text("%.2f ms  %.0f fps", avg, avg > 0 ? 1000.0f / avg : 0.0f);
+    { double sfps = display_seen_fps(); ImGui::Text("%.2f ms  %.0f fps", sfps > 0 ? (float)(1000.0 / sfps) : avg, (float)sfps); }   /* trailing second, as in draw_stats */
     ImGui::PlotLines("##ft", g_ft, 120, g_ft_pos, NULL, 0.0f, 33.4f, ImVec2(ImGui::GetFontSize() * 9, ImGui::GetFontSize() * 2.5f));
     ImGui::End();
 }

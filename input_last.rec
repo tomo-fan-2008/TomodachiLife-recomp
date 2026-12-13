@@ -1,0 +1,2 @@
+# a <anchor> <polls since the anchor> <buttons hex> <lx> <ly> <rx> <ry>   (see nnhid.c; replay with SSBU_PLAY=<this file>)
+a 0 0 0 0 0 0 0

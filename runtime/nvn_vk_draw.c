@@ -396,13 +396,14 @@ static void garbage_collect(void);
 /* A slot's descriptor sets remain valid until that slot's fence is waited and its pools reset. */
 static uint64_t g_tset_gen[NSLOT] = {1, 1, 1, 1, 1, 1, 1, 1};
 static int g_tset_used[NSLOT], g_tset_list_used[NSLOT];
+static int g_bset_used[NSLOT], g_bset_list_used[NSLOT];   /* set 0's cache (g_bset, below), reset with the pools in cmd_begin */
 static void cmd_begin(void) {
     if (R.recording) return;
     R.cur = (R.cur + 1) % NSLOT;
     Slot *s = &R.slot[R.cur];
     slot_wait(s);
     for (int i = 0; i < s->npool; i++) VKC(vkResetDescriptorPool(V.device, s->pool[i], 0));
-    g_tset_gen[R.cur]++; g_tset_used[R.cur] = 0; g_tset_list_used[R.cur] = 0;
+    g_tset_gen[R.cur]++; g_tset_used[R.cur] = 0; g_tset_list_used[R.cur] = 0; g_bset_used[R.cur] = 0; g_bset_list_used[R.cur] = 0;
     s->ipool = 0; s->pool_bytes = 0;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -1268,7 +1269,7 @@ static VTex *vt_get2(Tex *t, int sync) {
         R.images++; R.images_live++; nvn_front_count(5, 1);
         g_fmt_hist[b->format & 255]++;
         }
-        {   static int il = -1; if (il < 0) il = getenv("SSBU_VK_IMGLOG") != NULL;      /* TEST: every image made */
+        {   static int il = -1; if (il < 0) { const char *e = getenv("SSBU_VK_IMGLOG"); il = e ? atoi(e) : 0; }      /* TEST: every image made (value matters: =0 is off, as a launcher would expect) */
             if (il) printf("imglog: frame %lld fmt 0x%x target %d %dx%dx%d levels %d layers %d samples %d mem %p guest %llx rt_tick %lld alias %d\n", (long long)nvn_front_frame_next(), b->format, b->target, vt->w, vt->h, vt->d, vt->levels, vt->layers, vt->samples, (void *)t->mem, (unsigned long long)t->guest, t->rt_tick, t->alias_from != NULL); }
         if (td) { td->makes++; td->make_tk += tk() - tu0; }
         if (!same_mem && (can_color || vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT)) {      /* an image nothing was written to reads as zero (the OpenGL driver's behaviour, which the comparison saw) */
@@ -2154,6 +2155,13 @@ static struct { VTex *d2, *d1, *d3; VkImageView v[7]; } g_dummy;
 typedef struct { VkImageView view; VkSampler smp; VkImageLayout layout; uint64_t id; } TexDesc;
 static TexDesc g_dtex[640], g_fd_list[640];
 static TexDesc g_tset_list[NSLOT][32768]; /* full-list checks; entries survive command-buffer changes until their slot resets */
+typedef struct { VkBuffer buf; uint64_t off, range; uint32_t binding; } BufDesc;   /* one set-0 write (buffer, offset, range, binding) */
+static struct { uint64_t key; VkDescriptorSet set; uint64_t gen; VkDescriptorSetLayout dl; int n, off; } g_bset[NSLOT][2048]; /* buffer sets per slot, as g_tset for textures */
+static BufDesc g_bset_list[NSLOT][16384];
+static int buf_desc_list_equal(const BufDesc *a, const BufDesc *b, int n) {
+    for (int i = 0; i < n; i++) if (a[i].buf != b[i].buf || a[i].off != b[i].off || a[i].range != b[i].range || a[i].binding != b[i].binding) return 0;
+    return 1;
+}
 static int tex_desc_list_equal(const TexDesc *a, const TexDesc *b, int n) {
     for (int i = 0; i < n; i++)
         if (a[i].view != b[i].view || a[i].smp != b[i].smp || a[i].layout != b[i].layout || a[i].id != b[i].id) return 0;
@@ -2760,9 +2768,11 @@ static uint32_t g_cb_epoch;
  * thread); the live entries alone answer the same question, and in the same index order. The list is cleared when the batch
  * ends (cb_batch_end, cb_land) and kept ordered by insertion. SSBU_VK_LIVEIDX=0: the walk as before (A/B control). */
 static int g_live_idx[256], g_live_n;
+static uint32_t g_live_ver = 1;                    /* bumped whenever the live set changes (add or clear): validates the cb_inside/cb_overlap caches below */
 static int g_liveidx = -1;
 static int cb_liveidx_on(void) { if (g_liveidx < 0) g_liveidx = !(getenv("SSBU_VK_LIVEIDX") && !atoi(getenv("SSBU_VK_LIVEIDX"))); return g_liveidx; }
 static void cb_live_add(int i) {
+    g_live_ver++;
     if (!cb_liveidx_on() || g_live_n >= 256) return;
     int k = g_live_n;
     while (k > 0 && g_live_idx[k - 1] > i) { g_live_idx[k] = g_live_idx[k - 1]; k--; }
@@ -2810,7 +2820,7 @@ static void cb_land(int midbatch) {                /* the GPU has finished every
         c->state = c->dirty = 0; c->mid_stg = 0;
         c->busy = midbatch ? R.serial + 1 : 0;
     }
-    g_cb_live = g_cb_pending = 0; g_live_lo = ~0ull; g_live_hi = 0; g_live_n = 0;
+    g_cb_live = g_cb_pending = 0; g_live_lo = ~0ull; g_live_hi = 0; g_live_n = 0; g_live_ver++;
     nvn_front_ccmp_landed();                       /* SSBU_COMPUTE_CMP: what the dispatches wrote is in guest memory now */
     g_cb_epoch++;
     g_tm[1] += tk() - t0;
@@ -3093,7 +3103,7 @@ static void cb_batch_end(void) {
     if (!g_cb_live) return;
     g_cb_serial = cmd_submit(NULL, NULL);
     for (int i = 0; i < 256; i++) if (g_cb[i].state == 1) { g_cb[i].state = 2; g_cb[i].kserial = g_cb_serial; g_cb[i].touch = 0; }
-    g_cb_pending = g_cb_live; g_cb_live = 0; g_live_lo = ~0ull; g_live_hi = 0; g_live_n = 0;
+    g_cb_pending = g_cb_live; g_cb_live = 0; g_live_lo = ~0ull; g_live_hi = 0; g_live_n = 0; g_live_ver++;
 }
 /* Round "four players" (P3): both searches are made for every buffer a draw names (about 2.5 million entries looked at per
  * frame with four fighters: 1.9 ms of the render thread). g_cb_hi = one past the highest entry cb_new has ever handed out
@@ -3102,14 +3112,29 @@ static void cb_batch_end(void) {
  * in g_live_idx: walking those alone finds the same first entry, without the entries that are not live (SSBU_VK_LIVEIDX=0:
  * the walk below, as before). */
 static int g_cb_hi, g_cb_scan = -1, g_cb_bound = -1;
+/* cb_inside/cb_overlap answers cache (256 direct-mapped slots each): a draw's buffers repeat across draws, and the walk
+ * was ~150 entries a query. Exactness: an entry is used only at the live-set version it was filled at (g_live_ver, bumped
+ * on every add/clear, so the first-match order and the set are the same), and a hit pointer is revalidated (still state 1
+ * and still containing/overlapping), so a mutated entry falls back to the walk. A cached miss (c == NULL) is exact under
+ * the same version: only an addition could turn it into a hit, and additions bump the version. */
+typedef struct { uint64_t addr, size; uint32_t ver; CB *c; } CbCache;
+static CbCache g_cbin[256], g_cbov[256];
+static unsigned cb_cache_slot(uint64_t addr, uint64_t size) { return (unsigned)(((addr >> 4) ^ (addr >> 13) ^ (size * 0x9E3779B1u)) & 255); }
 static CB *cb_inside(uint64_t addr, uint64_t size) {
     if (g_cb_scan && cb_liveidx_on()) {
+        CbCache *e = &g_cbin[cb_cache_slot(addr, size)];
+        if (e->ver == g_live_ver && e->addr == addr && e->size == size) {
+            if (g_dprof > 0) g_dprof_cbq++;
+            if (!e->c) return NULL;
+            if (e->c->state == 1 && addr >= e->c->addr && addr + size <= e->c->addr + e->c->size) return e->c;
+        }
         if (g_dprof > 0) g_dprof_cbq++;
         for (int k = 0; k < g_live_n; k++) {
             CB *c = &g_cb[g_live_idx[k]];
             if (g_dprof > 0) g_dprof_cbit++;
-            if (c->state == 1 && addr >= c->addr && addr + size <= c->addr + c->size) return c;
+            if (c->state == 1 && addr >= c->addr && addr + size <= c->addr + c->size) { e->addr = addr; e->size = size; e->ver = g_live_ver; e->c = c; return c; }
         }
+        e->addr = addr; e->size = size; e->ver = g_live_ver; e->c = NULL;
         if (g_dprof > 0) g_dprof_cbold += g_cb_hi;
         return NULL;
     }
@@ -3126,12 +3151,19 @@ static int cb_touches(uint64_t addr, uint64_t size) {     /* a live, pending or 
 }
 static int cb_overlap(uint64_t addr, uint64_t size) {
     if (g_cb_scan && cb_liveidx_on()) {
+        CbCache *e = &g_cbov[cb_cache_slot(addr, size)];
+        if (e->ver == g_live_ver && e->addr == addr && e->size == size) {
+            if (g_dprof > 0) g_dprof_cbq++;
+            if (!e->c) return 0;
+            if (e->c->state == 1 && addr < e->c->addr + e->c->size && e->c->addr < addr + size) return 1;
+        }
         if (g_dprof > 0) g_dprof_cbq++;
         for (int k = 0; k < g_live_n; k++) {
             CB *c = &g_cb[g_live_idx[k]];
             if (g_dprof > 0) g_dprof_cbit++;
-            if (c->state == 1 && addr < c->addr + c->size && c->addr < addr + size) return 1;
+            if (c->state == 1 && addr < c->addr + c->size && c->addr < addr + size) { e->addr = addr; e->size = size; e->ver = g_live_ver; e->c = c; return 1; }
         }
+        e->addr = addr; e->size = size; e->ver = g_live_ver; e->c = NULL;
         if (g_dprof > 0) g_dprof_cbold += g_cb_hi;
         return 0;
     }
@@ -3766,10 +3798,54 @@ static int draw_prepare(unsigned prim) {
             if (p->push0) g_dprof_push++; else if (p->nb[0]) g_dprof_set0++;
         }
         DPP_BEG();
-        if (!p->push0 && p->nb[0]) sets[0] = set_alloc(p->dl[0]);
+        /* Set-0 cache, mirroring set 1's g_tset below: the same layout with the same buffer writes in this command
+         * buffer reuses the set it was already given (bound again) instead of allocating a set and updating it
+         * (~0.5 us a draw at stake; the writes repeat whenever a draw's buffers repeat, e.g. a shadow pass after
+         * its colour pass). The whole write list is compared, so a hash collision only costs a miss, and a cached
+         * set is never updated again. SSBU_VK_BSET0=0: allocate and update every draw, as before. */
+        static int bset0 = -1;
+        if (bset0 < 0) bset0 = !(getenv("SSBU_VK_BSET0") && !atoi(getenv("SSBU_VK_BSET0")));
+        BufDesc cur[80];
+        int ncur = 0, cached = 0;
+        unsigned bslot = 2048;
+        uint64_t bkey = 0xcbf29ce484222325ULL ^ (uint64_t)(uintptr_t)p->dl[0] * 0x9E3779B97F4A7C15ULL;
+        if (bset0 && !p->push0 && p->nb[0]) {
+            for (int s = 0; s < (fs ? 2 : 1); s++) {
+                VStage *v = s ? fs : vs;
+                for (unsigned n = 1; n < 34; n++) {
+                    unsigned bit = n < 18 ? v->cbufs >> n & 1 : v->ssbos >> (n - 18) & 1;
+                    if (!bit) continue;
+                    if (ncur < 80) {
+                        BufRef *b = &bufs[ncur];
+                        cur[ncur].buf = b->zero ? R.zero : b->buf; cur[ncur].off = b->zero ? 0 : b->off;
+                        cur[ncur].range = b->zero ? 65536 : b->size; cur[ncur].binding = 40u * (unsigned)s + (n < 18 ? n : 20 + n - 18);
+                        bkey ^= (uint64_t)cur[ncur].binding * 0x100000001B3ULL ^ (uint64_t)(uintptr_t)cur[ncur].buf * 0x9E3779B97F4A7C15ULL ^ cur[ncur].off * 0xC2B2AE3D27D4EB4FULL ^ cur[ncur].range * 0x165667B19E3779F9ULL;
+                        bkey *= 0x100000001B3ULL; bkey ^= bkey >> 29;
+                    }
+                    ncur++;
+                }
+            }
+            if (!bkey) bkey = 1;
+            if (ncur <= 80) {
+                for (bslot = (unsigned)bkey & 2047; g_bset[R.cur][bslot].gen == g_tset_gen[R.cur] && g_bset[R.cur][bslot].key != bkey; bslot = (bslot + 1) & 2047) {}
+                if (g_bset[R.cur][bslot].gen == g_tset_gen[R.cur] && g_bset[R.cur][bslot].key == bkey &&
+                    (g_bset[R.cur][bslot].dl != p->dl[0] || g_bset[R.cur][bslot].n != ncur || !buf_desc_list_equal(&g_bset_list[R.cur][g_bset[R.cur][bslot].off], cur, ncur)))
+                    bslot = 2048;      /* a collision: this draw gets a set of its own, uncached */
+                else if (g_bset[R.cur][bslot].gen == g_tset_gen[R.cur]) { sets[0] = g_bset[R.cur][bslot].set; cached = 1; }
+            }
+        }
+        if (!sets[0] && !p->push0 && p->nb[0]) sets[0] = set_alloc(p->dl[0]);
         DPP_ADD(DPP_DESC_S0ALLOC);
         DPP_BEG();
-        memset(w, 0, sizeof w[0] * (size_t)(p->nb[0] + p->nb[1]));
+        if (cached) {
+            DPP_ADD(DPP_DESC_S0WRITE);
+            DPP_BEG();
+            vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL);
+            R.sets_reused++;
+            DPP_ADD(DPP_DESC_S0SEND);
+        } else {
+        /* no memset of nb[0]+nb[1] writes (up to 194 entries under the universal layout, ~33 used): each entry is
+         * fully initialised in the loop below */
         for (int s = 0; s < (fs ? 2 : 1); s++) {
             VStage *v = s ? fs : vs;
             for (unsigned n = 1; n < 34; n++) {
@@ -3777,15 +3853,24 @@ static int draw_prepare(unsigned prim) {
                 if (!bit) continue;
                 BufRef *b = &bufs[ib];
                 bi[ib].buffer = b->zero ? R.zero : b->buf; bi[ib].offset = b->zero ? 0 : b->off; bi[ib].range = b->zero ? 65536 : b->size;
-                w[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[nw].dstSet = sets[0]; w[nw].dstBinding = 40u * (unsigned)s + (n < 18 ? n : 20 + n - 18); w[nw].descriptorCount = 1;
+                w[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[nw].pNext = NULL; w[nw].dstSet = sets[0]; w[nw].dstBinding = 40u * (unsigned)s + (n < 18 ? n : 20 + n - 18); w[nw].dstArrayElement = 0; w[nw].descriptorCount = 1;
+                w[nw].pImageInfo = NULL; w[nw].pTexelBufferView = NULL;
                 w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[ib]; nw++; ib++;
             }
         }
         DPP_ADD(DPP_DESC_S0WRITE);
         DPP_BEG();
         if (p->push0) { if (nw) vkCmdPushDescriptorSetKHR(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, (uint32_t)nw, w); }
-        else if (sets[0]) { vkUpdateDescriptorSets(V.device, (uint32_t)nw, w, 0, NULL); vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL); }
+        else if (sets[0]) {
+            vkUpdateDescriptorSets(V.device, (uint32_t)nw, w, 0, NULL); vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL);
+            if (bset0 && bslot < 2048 && ncur <= 80 && g_bset_used[R.cur] < 1500 && g_bset_list_used[R.cur] + ncur <= (int)(sizeof g_bset_list[R.cur] / sizeof g_bset_list[R.cur][0])) {
+                g_bset[R.cur][bslot].key = bkey; g_bset[R.cur][bslot].set = sets[0]; g_bset[R.cur][bslot].gen = g_tset_gen[R.cur]; g_bset[R.cur][bslot].dl = p->dl[0]; g_bset[R.cur][bslot].n = ncur; g_bset[R.cur][bslot].off = g_bset_list_used[R.cur];
+                memcpy(&g_bset_list[R.cur][g_bset_list_used[R.cur]], cur, sizeof cur[0] * (size_t)ncur);
+                g_bset_list_used[R.cur] += ncur; g_bset_used[R.cur]++;
+            }
+        }
         DPP_ADD(DPP_DESC_S0SEND);
+        }
         DPP_BEG();
         if (p->nb[1] && fast && g_fd_set && g_fd_slot == R.cur && g_fd_gen == g_tset_gen[R.cur] && g_fd_dl == p->dl[1] && g_fd_vs == vs && g_fd_fs == fs && g_fd_n == g_ndtex &&
             tex_desc_list_equal(g_fd_list, g_dtex, g_ndtex)) {      /* the texture list of the draw before */
@@ -5586,7 +5671,7 @@ static void vkd_shutdown(void) {
     if (g_bcd_pipe) { vkDestroyPipeline(V.device, g_bcd_pipe, NULL); vkDestroyPipelineLayout(V.device, g_bcd_pl, NULL); vkDestroyDescriptorSetLayout(V.device, g_bcd_dl, NULL); vkDestroyBuffer(V.device, g_bcd_buf, NULL); g_bcd_pipe = NULL; }
     if (g_ovl.made) { vkDestroyImage(V.device, g_ovl.img, NULL); g_ovl.made = 0; }      /* the progress bar's image; its memory goes with the blocks */
     for (int i = 0; i < 256; i++) if (g_cb[i].buf) { vkDestroyBuffer(V.device, g_cb[i].buf, NULL); g_cb[i].buf = NULL; g_cb[i].state = 0; }
-    g_cb_live = g_cb_pending = g_ncdisp = 0; g_live_n = 0;
+    g_cb_live = g_cb_pending = g_ncdisp = 0; g_live_n = 0; g_live_ver++;
     for (int i = 0; i < 4096; i++) for (VStage *v = g_vstage[i], *n; v; v = n) {
         n = v->next;
         if (v->cp) { vkDestroyPipeline(V.device, v->cp, NULL); vkDestroyPipelineLayout(V.device, v->cl, NULL); vkDestroyDescriptorSetLayout(V.device, v->cdl[0], NULL); vkDestroyDescriptorSetLayout(V.device, v->cdl[1], NULL); }

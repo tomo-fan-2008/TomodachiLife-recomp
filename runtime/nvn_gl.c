@@ -5279,7 +5279,7 @@ static int draw_prepare(void) {
     static int nlog;
     uint32_t ints = 0, sints = 0;
     LONG64 pp_t = 0;
-    if (g_pp_on < 0) g_pp_on = getenv("TOMO_PREPPROF") != NULL;
+    if (g_pp_on < 0) { const char *e = getenv("TOMO_PREPPROF"); g_pp_on = e ? atoi(e) : 0; }   /* =0 is off (a batch setting 0 must not switch it on) */
     if (g_pp_on > 0) pp_t = pf_now();
     GLuint pn_vs = 0, pn_fs = 0;                /* the pair of GLSL stage programs of this draw (prec_note) */
     int pn_empty = 0;
@@ -7862,7 +7862,7 @@ static void pf_frame_mark(LONG64 frame) {
     {
         static int on = -1;
         static LONG64 z[23];
-        if (on < 0) on = getenv("SSBU_GLSTATS") != NULL;
+        if (on < 0) { const char *e = getenv("SSBU_GLSTATS"); on = e ? atoi(e) : 0; }   /* =0 is off (presence alone used to switch it on) */
         if (on) {
             LONG64 v[23] = {g_gs_draws, g_gs_prog_same, g_gs_attr_set, g_gs_attr_same, g_gs_vbuf_bind, g_gs_vb_calls, g_gs_vb_multi_calls, g_gs_buf_bind,
                             g_st.tex_created, g_st.tex_uploads, g_st.fbo_made, g_st.views, g_st.handles, g_shc_compiled, g_shd_loaded, g_shc_hit, g_pfn[PF_CFLUSH],

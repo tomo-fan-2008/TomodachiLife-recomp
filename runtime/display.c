@@ -26,11 +26,44 @@ static HICON g_icon_small, g_icon_big;                /* the title bar's small i
 static volatile LONG g_ready;
 static volatile LONG64 g_frames;
 long long display_frame_count(void) { return g_frames; }   /* os_threads.c: the sampler's stall report */
+static LARGE_INTEGER g_freq;                          /* set in display_init, before the first present */
+/* What the player actually sees, as an fps: presented frames in the trailing second (ring of present
+ * timestamps, seen_stamp from frame_queued/display_pace). The title used to print the count of whole-second
+ * buckets, which reads too high at low fps (the bucket stretches past a second) and then freezes at the old
+ * number for the whole of a hitch, because nothing updates it until the next frame arrives. display_seen_fps
+ * is time-based, so it falls towards 0 while nothing is presented; seen_title_thread (below, started by the
+ * first stamp) repaints the title four times a second even then. menu.cpp's stats overlay reads the same. */
+static LONG64 g_seen[1024];
+static volatile LONG64 g_seen_n;
+static LONGLONG g_seen_first;
+static DWORD WINAPI seen_title_thread(LPVOID arg);
+static void seen_stamp(LONGLONG now) {
+    LONG64 i = InterlockedIncrement64(&g_seen_n) - 1;
+    if (!i) g_seen_first = now;
+    g_seen[(unsigned)i & 1023] = now;
+    static LONG once;
+    if (!InterlockedExchange(&once, 1)) CreateThread(NULL, 0, seen_title_thread, NULL, 0, NULL);
+}
+double display_seen_fps(void) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    LONG64 n = g_seen_n;
+    if (!n || !g_freq.QuadPart) return 0;
+    LONGLONG lo = now.QuadPart - g_freq.QuadPart;
+    if (lo < g_seen_first) lo = g_seen_first;
+    double win = (double)(now.QuadPart - lo) / (double)g_freq.QuadPart;
+    if (win <= 0) return 0;
+    LONG64 cnt = 0;
+    for (LONG64 i = n - 1; i >= 0; i--) {
+        if (g_seen[(unsigned)i & 1023] < lo) break;
+        if (++cnt >= n) break;
+    }
+    return (double)cnt / win;
+}
 volatile LONG64 g_prof15_frame;                       /* presented frames, read by prof15.c (SSBU_PROF15, test only; included by boot.c) */
 void nvn_gl_start(void *hwnd);                        /* nvn_gl.c */
 void nvn_gl_report(FILE *out);
 static uint64_t g_vsync_event;
-static LARGE_INTEGER g_freq;
 
 /* P3 round 3: ONE refresh clock. The game counts the signals of the vsync event on a thread of its own ("VSync Count
  * Thread", 0x7103810a40: window object + 0x138) and, at every present (0x710386fc30), advances its frame counter
@@ -1050,6 +1083,24 @@ static void clock_stat(LONG64 n, LARGE_INTEGER now) {
         (long long)(g_cs_hist[0] - h_last[0]), (long long)(g_cs_hist[1] - h_last[1]), (long long)(g_cs_hist[2] - h_last[2]), (long long)(g_cs_hist[3] - h_last[3]), (long long)(late - late_last), 10);
     t_last = now; sig_last = sig; late_last = late; steps_last = g_cs_steps; memcpy(h_last, g_cs_hist, sizeof h_last);
 }
+/* The window title's fps, from the trailing-second present stamps: repainted on the bucket boundary in
+ * frame_queued/display_pace and, between presents (a hitch would otherwise leave the old number up), by
+ * seen_title_thread every 250 ms. */
+static void seen_title(void) {
+    if (!g_hwnd || !g_seen_n) return;
+    char title[160];
+    double fps = display_seen_fps();
+    if (gfx_options()->overlay && fps > 0)
+        snprintf(title, sizeof title, "%s - frame %lld - %.1f fps - %.2f ms per frame", g_title, (long long)g_frames, fps, 1000.0 / fps);
+    else
+        snprintf(title, sizeof title, "%s - frame %lld - %.1f fps", g_title, (long long)g_frames, fps);
+    if (g_title_note[0]) { size_t k = strlen(title); snprintf(title + k, sizeof title - k, " - %s", g_title_note); }
+    SetWindowTextA(g_hwnd, title);
+}
+static DWORD WINAPI seen_title_thread(LPVOID arg) {
+    (void)arg;
+    for (;;) { Sleep(250); seen_title(); }
+}
 /* New pacing, part 1 (nvnQueuePresentTexture, after the frame is in the window): decides the refresh that shows it. */
 static void frame_queued(void) {
     static LARGE_INTEGER second_start;
@@ -1059,6 +1110,7 @@ static void frame_queued(void) {
     if (!second_start.QuadPart) second_start = now;
     LONG64 n = InterlockedIncrement64(&g_frames);
     second_frames++;
+    seen_stamp(now.QuadPart);
     if (n == 120) { void os_cc_relax(void); os_cc_relax(); }      /* os_threads.c: the game is running: its low-priority threads may leave their console cores */
     adapt_frame(now);
     { void display_l1_trace_frame(long long n); display_l1_trace_frame(n); }
@@ -1086,17 +1138,13 @@ static void frame_queued(void) {
         g_prof15_frame = n;                                                              /* prof15.c (SSBU_PROF15, test only): presented frames, to turn CPU time into ms per frame */
     }
     if ((now.QuadPart - second_start.QuadPart) >= g_freq.QuadPart) {
-        char title[160];
         if (g_lockstep) printf("speed: frame %lld, %lld frames presented in the last %.2f s (%.1f per second)%c", (long long)n, (long long)second_frames,
                                (double)(now.QuadPart - second_start.QuadPart) / (double)g_freq.QuadPart, (double)second_frames * (double)g_freq.QuadPart / (double)(now.QuadPart - second_start.QuadPart), 10);
         if (gfx_options()->overlay && second_frames) {       /* track O: frame_time_overlay = on */
             double ms = (double)(now.QuadPart - second_start.QuadPart) * 1000.0 / (double)g_freq.QuadPart / (double)second_frames;
             printf("frame-time: %.2f ms per frame over the last second (%lld frames)\n", ms, (long long)second_frames);
-            snprintf(title, sizeof title, "%s - frame %lld - %lld fps - %.2f ms per frame", g_title, (long long)n, (long long)second_frames, ms);
-        } else
-        snprintf(title, sizeof title, "%s - frame %lld - %lld fps", g_title, (long long)n, (long long)second_frames);
-        if (g_title_note[0]) { size_t k = strlen(title); snprintf(title + k, sizeof title - k, " - %s", g_title_note); }
-        SetWindowTextA(g_hwnd, title);
+        }
+        seen_title();                                        /* the title's fps is the trailing second's, not this bucket's count */
         second_frames = 0;
         second_start = now;
     }
@@ -1557,6 +1605,7 @@ void display_pace(void) {
     if (!next.QuadPart) { next = now; second_start = now; }
     LONG64 n = InterlockedIncrement64(&g_frames);
     second_frames++;
+    seen_stamp(now.QuadPart);
     clock_stat(n, now);
     next.QuadPart += g_freq.QuadPart * g_interval / 60;
     /* P3: wait until `next` exactly. Sleep(ms) cut the wait to whole milliseconds and, at the default 15.6 ms timer period,
@@ -1578,12 +1627,8 @@ void display_pace(void) {
         InterlockedExchangeAdd64(&g_held_qpc, after.QuadPart - now.QuadPart);
     } else if (-left > frame_ticks) next.QuadPart = now.QuadPart - frame_ticks;
     if ((now.QuadPart - second_start.QuadPart) >= g_freq.QuadPart) {
-        char title[160];
         if (gfx_options()->overlay && second_frames) printf("frame-time: %.2f ms per frame over the last second (%lld frames)\n", (double)(now.QuadPart - second_start.QuadPart) * 1000.0 / (double)g_freq.QuadPart / (double)second_frames, (long long)second_frames);
-        if (gfx_options()->overlay && second_frames) snprintf(title, sizeof title, "%s - frame %lld - %lld fps - %.2f ms per frame", g_title, (long long)n, (long long)second_frames, (double)(now.QuadPart - second_start.QuadPart) * 1000.0 / (double)g_freq.QuadPart / (double)second_frames);
-        else
-        snprintf(title, sizeof title, "%s - frame %lld - %lld fps", g_title, (long long)n, (long long)second_frames);
-        SetWindowTextA(g_hwnd, title);
+        seen_title();                                        /* the title's fps is the trailing second's, not this bucket's count */
         second_frames = 0;
         second_start = now;
     }
