@@ -265,6 +265,14 @@ static VkBuffer vbuf_new(uint64_t size, VkFlags usage, VMem *mem) {
 /* ---------------------------------------------------------------- command buffers in flight */
 #define NSLOT 8
 #define NPOOL 256                                  /* per command buffer. pass_begin hands the buffer to the GPU after 16, so only one pass can go beyond that */
+/* Universal-layout descriptor sets are recycled across frames instead of being allocated (and their pools reset) every
+ * frame. A slot's sets are reused only after slot_wait() has waited for that slot's fence, so no set can be rewritten
+ * while a submitted command buffer still reads it. Pools keep the old generous descriptor counts (the driver rejected
+ * exactly-sized small pools here), but after warm-up there is no per-draw vkAllocateDescriptorSets call at all. */
+#define UB_BATCH 1
+typedef struct { VkDescriptorPool pool[64]; int npool, ipool; VkDescriptorSet *set; int n, cap, head; } UBin;
+static UBin g_ub[NSLOT][2];                         /* [0] g_udl[0] (buffers), [1] g_udl[1] (textures) */
+static LONG64 g_ub_hit, g_ub_new;                   /* DRAWPROF: descriptor-set recycling */
 typedef struct { VkCommandBuffer cmd; VkFence fence; VkDescriptorPool pool[NPOOL]; int npool, ipool, pending; uint32_t pool_bytes; uint64_t serial; LONG64 ts_frame; } Slot;
 typedef struct VTex VTex;
 static LONG64 g_pool_peak, g_pool_splits;
@@ -408,6 +416,7 @@ static void cmd_begin(void) {
     R.cur = (R.cur + 1) % NSLOT;
     Slot *s = &R.slot[R.cur];
     slot_wait(s);
+    g_ub[R.cur][0].head = g_ub[R.cur][1].head = 0;   /* the fence above makes every set of this slot reusable */
     for (int i = 0; i < s->npool; i++) VKC(vkResetDescriptorPool(V.device, s->pool[i], 0));
     g_tset_gen[R.cur]++; g_tset_used[R.cur] = 0; g_tset_list_used[R.cur] = 0; g_bset_used[R.cur] = 0; g_bset_list_used[R.cur] = 0;
     s->ipool = 0; s->pool_bytes = 0;
@@ -2146,8 +2155,48 @@ static int pass_begin(void) {
 }
 
 /* ---------------------------------------------------------------- draws */
+static int set_recycle_on(void) { static int on = -1; if (on < 0) on = !(getenv("SSBU_VK_SETRECYCLE") && !atoi(getenv("SSBU_VK_SETRECYCLE"))); return on; }
+static void ub_pool_make(UBin *u, int which) {
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768}};
+    (void)which;
+    VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = 8192; pi.poolSizeCount = 2; pi.pPoolSizes = ps;
+    if (u->npool == (int)(sizeof u->pool / sizeof u->pool[0])) vkd_fail("more than %d recycled descriptor pools for one slot", (int)(sizeof u->pool / sizeof u->pool[0]));
+    VKC(vkCreateDescriptorPool(V.device, &pi, NULL, &u->pool[u->npool++]));
+}
+static VkDescriptorSet ub_set_alloc(UBin *u, int which, VkDescriptorSetLayout layout) {
+    if (u->head < u->n) { g_ub_hit++; R.sets_reused++; return u->set[u->head++]; }
+    if (u->ipool >= u->npool) ub_pool_make(u, which);
+    VkDescriptorSetLayout lays[UB_BATCH];
+    VkDescriptorSet batch[UB_BATCH];
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    for (int i = 0; i < UB_BATCH; i++) lays[i] = layout;
+    ai.descriptorPool = u->pool[u->ipool]; ai.descriptorSetCount = UB_BATCH; ai.pSetLayouts = lays;
+    VkResult r = vkAllocateDescriptorSets(V.device, &ai, batch);
+    if (r != VK_SUCCESS) {
+        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) vk_fatal("vkAllocateDescriptorSets (recycled)", r);
+        printf("nvn_vk: recycled set batch failed (which %d, pool %d, %d sets, %u descriptors, result %d); making another pool\n", which, u->ipool, UB_BATCH, which ? 132u * UB_BATCH : 66u * UB_BATCH, (int)r); fflush(stdout);
+        ub_pool_make(u, which); ai.descriptorPool = u->pool[u->ipool];
+        VKC(vkAllocateDescriptorSets(V.device, &ai, batch));
+    }
+    if (u->n + UB_BATCH > u->cap) {
+        int cap = u->cap ? u->cap * 2 : UB_BATCH;
+        while (cap < u->n + UB_BATCH) cap *= 2;
+        VkDescriptorSet *p = (VkDescriptorSet *)realloc(u->set, (size_t)cap * sizeof *p);
+        if (!p) vkd_fail("out of memory growing the recycled descriptor-set list");
+        u->set = p; u->cap = cap;
+    }
+    memcpy(u->set + u->n, batch, sizeof batch);
+    g_ub_new += UB_BATCH; R.sets += UB_BATCH;
+    u->head = u->n + 1; u->n += UB_BATCH;
+    return batch[0];
+}
 static VkDescriptorSet set_alloc(VkDescriptorSetLayout layout) {
     Slot *s = &R.slot[R.cur];
+    if (set_recycle_on() && g_udl[0]) {
+        int which = layout == g_udl[0] ? 0 : layout == g_udl[1] ? 1 : -1;
+        if (which >= 0) return ub_set_alloc(&g_ub[R.cur][which], which, layout);
+    }
     VkDescriptorSet set;
     /* TEST ONLY, SSBU_VK_TEST bit 2048: pools fill up by the bytes Mesa's RADV charges for the stage libraries' two layouts (bit 4096: pools a quarter of that size). NVIDIA's driver does not stop at a pool's sizes, so this is how the limit shows there (issue #45) */
     static int strict = -1;
@@ -3788,6 +3837,8 @@ static void dprof_draw_done(void) {
            (double)g_dprof_bx_scans / (double)g_dprof_n, (double)g_dprof_bx_skips / (double)g_dprof_n,
            (double)g_dprof_push / (double)g_dprof_n, (double)g_dprof_set0 / (double)g_dprof_n,
            (long long)g_dprof_nb0[0], (long long)g_dprof_nb0[1], (long long)g_dprof_nb0[2], (long long)g_dprof_nb0[3]);
+    printf("nvn_vk_drawprof:   recycled descriptor sets per draw: %.2f reused, %.2f allocated (batches of %d)\n",
+           (double)g_ub_hit / (double)g_dprof_n, (double)g_ub_new / (double)g_dprof_n, UB_BATCH);
     printf("nvn_vk_drawprof:   stream ring per draw: %.1f ranges (%.1f found in this batch's cache, %.2f fast repeats, %.2f kept from an earlier batch), %.0f bytes copied; look-ups %.2f us, copies %.2f us (with any ring-wrap wait), ring_put whole %.2f us\n",
            (double)g_dprof_puts / (double)g_dprof_n, (double)g_dprof_hits / (double)g_dprof_n, (double)g_dprof_fast / (double)g_dprof_n, (double)g_dprof_kept / (double)g_dprof_n, (double)g_dprof_bytes / (double)g_dprof_n, g_dprof_snap * us, g_dprof_copy * us, g_rp_total * us);
     g_rp_total = 0;
@@ -3826,6 +3877,7 @@ static void dprof_draw_done(void) {
     g_dprof_cbq = g_dprof_cbit = g_dprof_cbold = 0;
     memset(g_dpp, 0, sizeof g_dpp); g_dprof_set0 = g_dprof_push = g_dprof_smp = g_dprof_smp_hit = g_dprof_bx_cand = g_dprof_bx_scans = g_dprof_bx_skips = 0;
     memset(g_dprof_nb0, 0, sizeof g_dprof_nb0);
+    g_ub_hit = g_ub_new = 0;
 }
 /* At exit (vk_shutdown_at_exit): draws still queued are left out. On lavapipe a batch of new pipelines held the render
  * thread for minutes and the shutdown job behind it was never reached (every WSL run killed by its timeout, 2026-11-03). */
@@ -5997,7 +6049,15 @@ static void vkd_shutdown(void) {
     for (int i = 0; i < g_nsmp; i++) vkDestroySampler(V.device, g_smp[i].s, NULL);
     vkDestroySampler(V.device, g_smp_default, NULL);
     if (g_ts_pool) { vkDestroyQueryPool(V.device, g_ts_pool, NULL); g_ts_pool = NULL; g_ts_on = 0; }
-    for (int i = 0; i < NSLOT; i++) { for (int k = 0; k < R.slot[i].npool; k++) vkDestroyDescriptorPool(V.device, R.slot[i].pool[k], NULL); vkDestroyFence(V.device, R.slot[i].fence, NULL); }
+    for (int i = 0; i < NSLOT; i++) {
+        for (int k = 0; k < R.slot[i].npool; k++) vkDestroyDescriptorPool(V.device, R.slot[i].pool[k], NULL);
+        for (int w = 0; w < 2; w++) {
+            UBin *u = &g_ub[i][w];
+            for (int k = 0; k < u->npool; k++) vkDestroyDescriptorPool(V.device, u->pool[k], NULL);
+            free(u->set);
+        }
+        vkDestroyFence(V.device, R.slot[i].fence, NULL);
+    }
     vkDestroyBuffer(V.device, R.ring, NULL); vkDestroyBuffer(V.device, R.zero, NULL);
     for (int b = 0; b < g_nblk; b++) if (g_blk[b]) { vkFreeMemory(V.device, g_blk[b]->mem, NULL); free(g_blk[b]); g_blk[b] = NULL; }
     R.ring = NULL;

@@ -318,6 +318,43 @@ Busy-scene Vulkan is still not at 60 fps: at ~3,000 draws/frame, preparation alo
 is ~15 ms of the 16.7 ms frame budget. Remaining targets are the structural ones
 above (set-0 allocation/push descriptors, texture-resolve creation cost, ring_put).
 
+### 2026-12-14 universal descriptor-set recycling
+
+Same-binary A/B pair (profiled, pristine saves, idle machine):
+`game_20261214_141026.log` (recycling on) vs `game_20261214_141308.log`
+(`SSBU_VK_SETRECYCLE=0`). The scenes still diverge, so the segment counter is
+the evidence, not the raw part totals.
+
+- Universal-layout descriptor sets are kept in per-slot, per-layout bins. At
+  `cmd_begin`, after that slot's fence has been waited, the bin's head is reset;
+  `set_alloc()` hands out those sets again instead of allocating a new set from
+  a freshly reset descriptor pool. No set can be rewritten while a submitted
+  command buffer using it is still pending.
+- Exact, small descriptor pools were rejected by the NVIDIA driver with
+  `VK_ERROR_OUT_OF_POOL_MEMORY` (even 1 set with the exact 66 storage
+  descriptors), so the pools keep the previously proven generous sizes. After
+  warm-up there are no per-draw `vkAllocateDescriptorSets` calls: 0.5-1.1
+  recycled sets/draw in the profiled runs, 57-59 allocations/frame instead of
+  800-1,600 in the clean run.
+- Set-0 allocate sub-segment: **0.15 us/draw on** vs **0.24-0.25 us/draw off**
+  (about −0.1 us/draw). Part medians are scene-confounded (all 5.22 on vs
+  5.23 off), so no whole-frame gain is claimed from the fps captures.
+- Rollback: `SSBU_VK_SETRECYCLE=0` restores per-frame allocation and pool
+  resets.
+
+### Newest uninstrumented capture (2026-12-14, descriptor recycling)
+
+`game_20261214_141621.log`: clean 150 s run, pristine save, exit 0, machine idle
+verified, no DRAWPROF.
+
+Steady-state busy-island windows (start frame >= 2000, >= 2,000 draws/frame):
+**36.2-39.8 fps at 2,252-2,752 draws/frame** (3 windows, median 39.8 fps @
+2,385 draws; near 3,000 draws: one window at 39.8 fps). The scene is lighter
+than the previous capture, so these ranges are not directly comparable; the
+same-binary set-0 allocate counter above is the evidence for this batch.
+Busy-scene Vulkan is still not at 60 fps: preparation remains ~5.0-5.2
+us/draw instrumented at these draw counts.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS
