@@ -178,7 +178,15 @@ SDL_DIR = os.path.join(os.environ.get('SDL3_ROOT', os.path.join(HERE, '..', 'ref
 # sets it); default: reference\upstream\imgui-1.91.9b beside the study tree. Compiled by the same clang as C++14 without
 # exceptions or RTTI, objects beside the host's. Without imgui.h there, menu_stub.c is built instead: no menu (F1 does
 # nothing; the log says why), everything else the same.
-IMGUI = os.environ.get('IMGUI_ROOT') or os.path.join(HERE, '..', 'reference', 'upstream', 'imgui-1.91.9b')
+def _imgui_root():      # IMGUI_ROOT wins (scripts\make_release.py sets it to a missing folder to force the stub); otherwise this repo's deps\imgui (scripts\setup.py), then the study tree's reference\upstream
+    e = os.environ.get('IMGUI_ROOT')
+    if e:
+        return e
+    for cand in (os.path.join(HERE, '..', '..', 'deps', 'imgui'), os.path.join(HERE, '..', 'reference', 'upstream', 'imgui-1.91.9b')):
+        if os.path.isfile(os.path.join(cand, 'imgui.h')) and os.path.isfile(os.path.join(cand, 'imgui.cpp')):
+            return cand
+    return os.path.join(HERE, '..', 'reference', 'upstream', 'imgui-1.91.9b')
+IMGUI = _imgui_root()
 HAVE_IMGUI = os.path.isfile(os.path.join(IMGUI, 'imgui.h')) and os.path.isfile(os.path.join(IMGUI, 'imgui.cpp'))
 CXX_SOURCES = ([os.path.join(HERE, 'menu.cpp')] + [os.path.join(IMGUI, n) for n in ('imgui.cpp', 'imgui_draw.cpp', 'imgui_tables.cpp', 'imgui_widgets.cpp')]
                if HAVE_IMGUI else [])
