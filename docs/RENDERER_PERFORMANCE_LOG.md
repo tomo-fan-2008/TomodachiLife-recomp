@@ -12,8 +12,10 @@ work plan see [VULKAN_PERFORMANCE_PLAN.md](VULKAN_PERFORMANCE_PLAN.md); for how 
 ## TL;DR
 
 - **Menus / light scenes (10 draws/frame): both renderers run at ~60 fps.** Renderer choice makes no difference here.
-- **Busy island (~3,000–4,500 draws/frame): OpenGL holds 53–58 fps; Vulkan drops to 16–18 fps.**
-  That is roughly a **3× frame-time gap** (about 17–19 ms vs 56–62 ms per frame) at the same draw counts.
+- **Busy island (~2,500–4,500 draws/frame): OpenGL holds ~51–57 fps; Vulkan 36–40 fps.**
+  That is roughly a **1.4× frame-time gap** at matched draw counts (newest captures
+  `game_20261214_151442.log` OpenGL, `game_20261214_141621.log` Vulkan). Busy OpenGL frames are mostly
+  SyncWait on the game's own work; busy Vulkan frames are CPU draw preparation.
 - **Vulkan is CPU-bound in draw preparation, not GPU-bound.** In the busy Vulkan windows, draw preparation is
   24–30 ms of a 35–40 ms batch replay, while the GPU itself needs only a few milliseconds. The GPU wait counted
   in the log is mostly the CPU waiting on its own submitted work, not a saturated GPU.
@@ -47,6 +49,9 @@ wall-clock FPS across different routes (the island route diverges between runs �
 | 2026-12-08 16:20 | `game_20261208_162025.log` | Vulkan | `SSBU_VK_DEFER_MUT=1`, 300 s, pristine save | Phase 1 result (deferred texture/pool mutation). Clean run |
 | 2026-12-14 00:05 | `game_20261214_000543.log` | Vulkan | `SSBU_VK_DRAWPROF=1`, `SSBU_VK_BXSKIP=0`, 150 s | Instrumented control (old `bx_scan` path). Runs slower than uninstrumented |
 | 2026-12-14 00:08 | `game_20261214_000819.log` | Vulkan | `SSBU_VK_DRAWPROF=1`, `SSBU_VK_BXSKIP=1` (default) | Instrumented `bx_scan`-skip profile. **Exited early, code 1 after ~89 s — partial only** |
+| 2026-12-14 14:46 | `game_20261214_144602.log` | OpenGL | `TOMO_PF_DETAIL=1 TOMO_PREPPROF=1 SSBU_GLSTATS=1`, 150 s | Diagnostic profile behind the OpenGL submit-path cuts below. Instrumented ≠ shipping |
+| 2026-12-14 14:59 / 15:02 | `game_20261214_145937.log` / `game_20261214_150243.log` | OpenGL | same flags; OFF run adds `TOMO_HMEMO=2 TOMO_AFRONT=2 TOMO_TEXDIRTY=0` | Same-binary A/B for the handle memo, texture-table dirty skip and arena front-cache |
+| 2026-12-14 15:14 | `game_20261214_151442.log` | OpenGL | clean 150 s, no profiling flags | Newest OpenGL headline capture. Draws/frame sampled from frame lines (no GLSTATS) |
 
 ## OpenGL results (`game_20261213_234225.log`)
 
@@ -354,6 +359,51 @@ than the previous capture, so these ranges are not directly comparable; the
 same-binary set-0 allocate counter above is the evidence for this batch.
 Busy-scene Vulkan is still not at 60 fps: preparation remains ~5.0-5.2
 us/draw instrumented at these draw counts.
+
+## 2026-12-14 — OpenGL submit-path cuts (handle memo, texture table, arena front-cache)
+
+Diagnosis (`game_20261214_144602.log`, profiled): at ~5,000 draws/frame the render thread spends
+~11 ms/frame in `draw_prepare` (ssbo+constant-buffer binds ~4.3 ms, vertex buffers ~3.3 ms), yet the
+frame is ~31 ms because the guest's SyncWait spin (`wait-other` ~14 ms) and the host's adaptive
+interval-2 pacing dominate — busy OpenGL is wait-bound, not prep-bound. The cuts below attack the
+prep segments that repeat identical work across batches; they are worth ~0.5–1 ms/frame at 5,000
+draws and do not change the wait-bound whole-frame result. All are in `runtime/nvn_gl.c`, default on,
+each with a same-binary rollback:
+
+- **Cross-batch texture-handle memo** (`TOMO_HMEMO`: 1 default, 2 = batch-only as before, 0 = off):
+  `resolve_handle_memo` keeps its answer across batches (16384 slots). A hit still marks the texture
+  bound this frame (`last_bind`) and syncs it on its first bind of a batch (`checked != g_serial`);
+  a texture whose GL object is gone misses and resolves again, as do dummy-handle entries.
+- **Texture-table upload only on change** (`TOMO_TEXDIRTY=0` = old always-dirty): `OP_TEXTURES` sets
+  `tex_dirty[stage]` only when a resolved handle or the stored dims actually differ.
+- **Stamp-validated arena front-cache** (`TOMO_AFRONT`: 1 default, 2 = arena-generation equality as
+  before, 0 = off; table 1024 → 8192): within a batch an entry holds while none of our writes
+  (the emu ring behind `ww_note`) touched the range; across batches it holds while the range was
+  kept-trusted at the fill and its pages' newest write stamp has not passed the fill's.
+- **Dirty-range scan in the GL bind flush** (rolled into the `bind-flush` PP8 sub-scope used to
+  measure it, ~0.05 µs/draw): `gs_bind_dirty` scans only the span marked dirty during the batch.
+
+Same-binary A/B (profiled, matched ~5,200-draw windows; OFF = all three rollbacks above):
+
+- `prep` 2.17 vs 2.29 µs/draw at 900..1200 (−5%); flat at 1200..1500 (2.18 vs 2.16, scene-confounded).
+- `vertex-buffers` segment down in every matched window: 0.73 vs 0.86 µs/draw (−15%) at 900..1200,
+  0.66 vs 0.72 (−9%) at 1200..1500; −19% over all busy windows aggregated. `arena` bucket −5…−14%.
+- `handle` and `ssbo+cbuf` are a wash at matched windows (cross-batch hits mostly replace work the
+  batch-local memo already skipped; the ssbo ranges themselves change per draw more often).
+- Whole-frame fps is unchanged within noise (busy windows are SyncWait/interval-bound either way).
+  0 GL errors, 0 rejected programs, 0 skipped draws in both runs; texture upload counts unchanged.
+
+### Newest uninstrumented capture (2026-12-14, OpenGL cuts in)
+
+`game_20261214_151442.log`: clean 150 s run (only `SSBU_RENDERER=gl`), pristine save, exit 0, no
+profiling flags, resolution scale 1.00. Draws/frame from the sparse frame lines (single-frame
+samples, no GLSTATS in a clean run).
+
+Steady-state busy-island windows (start frame >= 3000, sampled >= 2,000 draws/frame):
+**50.9–56.9 fps at 2,515–3,216 draws/frame** (worst 50.9 fps at 3,149 sampled draws/frame,
+frame 4200..4500). Busy OpenGL is still not a flat 60: frames alternate the game's minimum
+interval 1 and ≈2 under the host's `frame_rate = auto` fallback, and SyncWait spins while the GPU
+finishes the previous interval-2 frame. Menus/boot (~4 draws/frame) run at ≈59 fps in this capture.
 
 ## Caveats
 

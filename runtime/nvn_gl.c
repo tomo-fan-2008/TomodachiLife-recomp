@@ -1921,22 +1921,30 @@ static uint64_t handle_make(Tex *t, View v, SamplerParams p, int have_sampler, u
 /* A texture bind the batch resolved before (same pools, same ID word, no pool entry registered since: g_pool_gen) takes that
  * answer: the island's big list binds a few hundred textures in some thousand binds, and each resolve read the pool entries,
  * the formats and the sampler table again (9 % of the render thread, 2026-10-31). The first bind in a batch still syncs the
- * texture (tex_sync_a). TOMO_HMEMO=0: every bind resolved. */
+ * texture (tex_sync_a). TOMO_HMEMO=2: that answer within the batch only, as before; =0: every bind resolved. Mode 1
+ * keeps the answer across batches (register jobs are ordered with the submits, so g_pool_gen cannot move under a
+ * replay): a hit still marks the texture bound this frame and syncs it on its first bind of a batch, and a texture
+ * whose GL object went resolves again instead of handing back a handle to a deleted name. */
 static volatile LONG g_pool_gen;                  /* (below: pool entries registered) */
-static struct { TexPool *tp; SamplerPool *sp; uint64_t nh, gl; uint32_t dims[4], ser; LONG gen; int isint; } g_hmemo[2048];
+static struct { TexPool *tp; SamplerPool *sp; Tex *t; uint64_t nh, gl; uint32_t dims[4], ser; LONG gen; int isint; } g_hmemo[16384];
 static uint64_t resolve_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, uint32_t *dims, int *isint);
 static uint64_t resolve_handle_memo(TexPool *tp, SamplerPool *sp, uint64_t nh, uint32_t *dims, int *isint) {
-    static int on = -1;
-    if (on < 0) on = !(getenv("TOMO_HMEMO") && getenv("TOMO_HMEMO")[0] == '0');
-    if (!on) return resolve_handle(tp, sp, nh, dims, isint);
-    unsigned i = (unsigned)(((nh ^ ((uint64_t)(uintptr_t)tp << 7) ^ ((uint64_t)(uintptr_t)sp << 13)) * 0x9E3779B97F4A7C15ULL) >> 53);
+    static int mode = -1;
+    if (mode < 0) { const char *e = getenv("TOMO_HMEMO"); mode = e ? atoi(e) : 1; }
+    if (!mode) return resolve_handle(tp, sp, nh, dims, isint);
+    unsigned i = (unsigned)(((nh ^ ((uint64_t)(uintptr_t)tp << 7) ^ ((uint64_t)(uintptr_t)sp << 13)) * 0x9E3779B97F4A7C15ULL) >> 50);
     LONG gen = g_pool_gen;
-    if (g_hmemo[i].ser == g_serial && g_hmemo[i].gen == gen && g_hmemo[i].nh == nh && g_hmemo[i].tp == tp && g_hmemo[i].sp == sp) {
+    if (g_hmemo[i].gen == gen && g_hmemo[i].nh == nh && g_hmemo[i].tp == tp && g_hmemo[i].sp == sp &&
+        (mode == 2 ? g_hmemo[i].ser == g_serial : !(g_hmemo[i].t && (!g_hmemo[i].t->o.gl || g_hmemo[i].gl == g_dummy_handle)))) {
+        Tex *t = g_hmemo[i].t;
+        if (mode == 1 && t) { t->last_bind = g_st.frames; if (t->checked != g_serial) tex_sync_a(t, 1); }
         memcpy(dims, g_hmemo[i].dims, 16); *isint = g_hmemo[i].isint;
         return g_hmemo[i].gl;
     }
-    uint64_t gl = resolve_handle(tp, sp, nh, dims, isint);
-    g_hmemo[i].tp = tp; g_hmemo[i].sp = sp; g_hmemo[i].nh = nh; g_hmemo[i].gl = gl; memcpy(g_hmemo[i].dims, dims, 16);
+    Tex *t; View v; SamplerParams p;
+    int have = handle_lookup(tp, sp, nh, &t, &v, &p);
+    uint64_t gl = handle_make(t, v, p, have, nh, dims, isint);
+    g_hmemo[i].tp = tp; g_hmemo[i].sp = sp; g_hmemo[i].t = t; g_hmemo[i].nh = nh; g_hmemo[i].gl = gl; memcpy(g_hmemo[i].dims, dims, 16);
     g_hmemo[i].isint = *isint; g_hmemo[i].ser = g_serial; g_hmemo[i].gen = gen;
     return gl;
 }
@@ -2081,10 +2089,12 @@ static uint32_t g_gs_attr[16];
 static GLuint g_gs_vs, g_gs_fs;
 static int g_gs_pipe, g_gs_arb_on = 1, g_gs_alpha_on = 1, g_gs_on = -1;
 static int g_gs_bind_batch;
-static void gs_bind_dirty(GLenum target, GsRange *state, uint8_t *dirty, int n) {
+static int g_gs_ssbo_lo, g_gs_ssbo_hi, g_gs_ubo_lo, g_gs_ubo_hi;     /* dirty span of the batch being gathered (the flush scans only it) */
+static void gs_bind_dirty(GLenum target, GsRange *state, uint8_t *dirty, int n, int lo, int hi) {
     GLuint buffers[96];
     ptrdiff_t offsets[96], sizes[96];
-    for (int i = 0; i < n;) {
+    if (lo < 0) lo = 0; if (hi >= n) hi = n - 1;
+    for (int i = lo; i <= hi;) {
         if (!dirty[i]) { i++; continue; }
         int end = i + 1;
         while (end < n && dirty[end]) end++;
@@ -2107,13 +2117,14 @@ static void gs_bind_batch_begin(void) {
     if (g_gs_bind_batch) return;
     memset(g_gs_ssbo_dirty, 0, sizeof g_gs_ssbo_dirty);
     memset(g_gs_ubo_dirty, 0, sizeof g_gs_ubo_dirty);
+    g_gs_ssbo_lo = g_gs_ubo_lo = 1 << 30; g_gs_ssbo_hi = g_gs_ubo_hi = -1;
     g_gs_bind_batch = 1;
 }
 static void gs_bind_batch_flush(void) {
     if (!g_gs_bind_batch) return;
     g_gs_bind_batch = 0;
-    gs_bind_dirty(GL_SHADER_STORAGE_BUFFER_, g_gs_ssbo, g_gs_ssbo_dirty, 96);
-    gs_bind_dirty(GL_UNIFORM_BUFFER_, g_gs_ubo, g_gs_ubo_dirty, 40);
+    gs_bind_dirty(GL_SHADER_STORAGE_BUFFER_, g_gs_ssbo, g_gs_ssbo_dirty, 96, g_gs_ssbo_lo, g_gs_ssbo_hi);
+    gs_bind_dirty(GL_UNIFORM_BUFFER_, g_gs_ubo, g_gs_ubo_dirty, 40, g_gs_ubo_lo, g_gs_ubo_hi);
 }
 static void gs_vb_flush(void) {
     GLuint buffers[16];
@@ -2147,7 +2158,7 @@ static void gs_ssbo(GLuint i, GLuint buf, ptrdiff_t off, ptrdiff_t size) {
     if ((g_gs_on & 1) && i < 96 && g_gs_ssbo[i].buf == buf && g_gs_ssbo[i].off == off && g_gs_ssbo[i].size == size) return;
     if (i < 96) {
         g_gs_ssbo[i].buf = buf; g_gs_ssbo[i].off = off; g_gs_ssbo[i].size = size;
-        if (g_gs_bind_batch) { g_gs_ssbo_dirty[i] = 1; return; }
+        if (g_gs_bind_batch) { g_gs_ssbo_dirty[i] = 1; if ((int)i < g_gs_ssbo_lo) g_gs_ssbo_lo = (int)i; if ((int)i > g_gs_ssbo_hi) g_gs_ssbo_hi = (int)i; return; }
     }
     glBindBufferRange(GL_SHADER_STORAGE_BUFFER_, i, buf, off, size); g_gs_gl_ranges++; g_gs_gl_calls++;
 }
@@ -2156,7 +2167,7 @@ static void gs_ubo(GLuint i, GLuint buf, ptrdiff_t off, ptrdiff_t size) {
     if (g_gs_on && i < 40 && g_gs_ubo[i].buf == buf && g_gs_ubo[i].off == off && g_gs_ubo[i].size == size) return;
     if (i < 40) {
         g_gs_ubo[i].buf = buf; g_gs_ubo[i].off = off; g_gs_ubo[i].size = size;
-        if (g_gs_bind_batch) { g_gs_ubo_dirty[i] = 1; return; }
+        if (g_gs_bind_batch) { g_gs_ubo_dirty[i] = 1; if ((int)i < g_gs_ubo_lo) g_gs_ubo_lo = (int)i; if ((int)i > g_gs_ubo_hi) g_gs_ubo_hi = (int)i; return; }
     }
     glBindBufferRange(GL_UNIFORM_BUFFER_, i, buf, off, size); g_gs_gl_ranges++; g_gs_gl_calls++;
 }
@@ -2482,20 +2493,32 @@ static SnapEnt *snap_pick(uint64_t addr, uint64_t size) {
 }
 /* Offset in the streaming buffer of a copy of guest memory [addr, addr+size), made at most once per batch. */
 static size_t arena_put_slow(uint64_t addr, uint64_t size);
-/* The same range again with nothing in between that can change it (g_arena_gen moves at every batch, read-back, copy or
- * uniform update of ours, and the range's store or ring part is still the same): the last answer. Most draws bind the
- * ranges the draw before bound (17,000 binds a frame on the island, 60 % repeats); each took the kept-upload table, the
- * write stamps of its pages and the submission copies. TOMO_AFRONT=0: off. */
-static struct { uint64_t addr, size; size_t off; uint32_t gen, tag; } g_afront[1024];
+/* The same range again with nothing in between that can change it, and the range's store or ring part still the same:
+ * the last answer. Most draws bind the ranges the draw before bound (17,000 binds a frame on the island, 60 % repeats);
+ * each took the kept-upload table, the write stamps of its pages and the submission copies. Within a batch the answer
+ * holds while none of our writes (the emu ring) touched the range; across batches while the range was kept at the fill
+ * (its chunks trusted) and its pages' newest write stamp has not passed the fill's: a write of the game's is stamped at
+ * the batch's scan, a write of ours at once, both above the fill's stamp. Mode 2: the arena generation must not have
+ * moved at all (every batch, read-back or write of ours invalidated everything). TOMO_AFRONT=0: off. */
+static uint64_t g_slow_now;          /* arena_put_slow's range_keep answer at its last fill (0: not kept, or read from the submission copy) */
+static struct { uint64_t addr, size; size_t off; uint32_t gen, tag, batch; uint64_t stamp; LONG64 emu; int trusted; } g_afront[8192];
 static size_t arena_put(uint64_t addr, uint64_t size) {
-    static int on = -1; if (on < 0) on = !(getenv("TOMO_AFRONT") && getenv("TOMO_AFRONT")[0] == '0');
-    unsigned fi = (unsigned)((((addr >> 4) ^ (size << 32)) * 0x9E3779B97F4A7C15ULL) >> 54);
-    if (on && g_afront[fi].addr == addr && g_afront[fi].size == size && g_afront[fi].gen == g_arena_gen && arena_tag_ok(g_afront[fi].tag)) {
-        g_arena_tag = g_afront[fi].tag; g_arena_buf = arena_tag_buf(g_arena_tag);
-        return g_afront[fi].off;
+    static int mode = -1;      /* TOMO_AFRONT: 1 = write stamps (default), 2 = arena generations as before, 0 = off */
+    if (mode < 0) { const char *e = getenv("TOMO_AFRONT"); mode = e ? atoi(e) : 1; }
+    unsigned fi = (unsigned)((((addr >> 4) ^ (size << 32)) * 0x9E3779B97F4A7C15ULL) >> 51);
+    if (mode && g_afront[fi].addr == addr && g_afront[fi].size == size && arena_tag_ok(g_afront[fi].tag)) {
+        int hit = mode == 2 ? g_afront[fi].gen == g_arena_gen
+            : g_afront[fi].batch == g_serial && (g_afront[fi].emu == g_emu_serial || !emu_wrote_since(addr, size, g_afront[fi].emu));
+        if (!hit && mode == 1 && g_afront[fi].trusted && g_afront[fi].stamp) {
+            uint64_t now = ww_range_stamp(addr, size, 0);
+            hit = now && now <= g_afront[fi].stamp;
+        }
+        if (hit) { g_arena_tag = g_afront[fi].tag; g_arena_buf = arena_tag_buf(g_afront[fi].tag); return g_afront[fi].off; }
     }
+    g_slow_now = 0;
     size_t off = arena_put_slow(addr, size);
     g_afront[fi].addr = addr; g_afront[fi].size = size; g_afront[fi].off = off; g_afront[fi].gen = g_arena_gen; g_afront[fi].tag = g_arena_tag;
+    g_afront[fi].batch = g_serial; g_afront[fi].emu = g_emu_serial; g_afront[fi].stamp = g_ww_stamp; g_afront[fi].trusted = g_slow_now != 0;
     return off;
 }
 static size_t arena_put_slow(uint64_t addr, uint64_t size) {
@@ -2512,6 +2535,7 @@ static size_t arena_put_slow(uint64_t addr, uint64_t size) {
     static int keep = -1; if (keep < 0) keep = !(getenv("TOMO_ARENA_KEEP") && getenv("TOMO_ARENA_KEEP")[0] == '0');
     unsigned h = (unsigned)(((addr >> 4) ^ (size * 0x9E3779B1u)) * 2654435761u) >> 19, pick = 8192;
     uint64_t now = keep ? nvn_front_range_keep(addr, size) : 0;      /* its pages are asked for at every batch from now on (ww_scan_regions) */
+    g_slow_now = now;
     for (int probe = 0; probe < 8; probe++) {
         unsigned i = (h + (unsigned)probe) & 8191;
         if (g_acache[i].addr == addr && g_acache[i].size == size && arena_tag_ok(g_acache[i].arena)) {
@@ -5496,8 +5520,9 @@ static int draw_prepare(void) {
             }
         }
         g_st.glsl_draws++;
-        gs_bind_batch_flush();
         PP(4);
+        gs_bind_batch_flush();
+        PP(8);
     } else {
     pair_off();
     glBindProgramPipeline(0); g_gs_pipe = 0; g_gs_arb_on = g_gs_alpha_on = 1;
@@ -6623,6 +6648,9 @@ static void exec(const Cmd *m, int depth) {
     }
     case OP_TEXTURES: {
         int stage = (int)a[0] % 6, first = (int)a[1], count = (int)a[2];
+        static int texdirty_on = -1;                     /* TOMO_TEXDIRTY=0: dirty at every bind, as before */
+        if (texdirty_on < 0) { const char *e = getenv("TOMO_TEXDIRTY"); texdirty_on = e ? atoi(e) : 1; }
+        int changed = 0;
         for (int i = 0; i < count && first + i < 32; i++) {
             uint64_t h;
             memcpy(&h, blob + i * 8, 8);
@@ -6630,7 +6658,9 @@ static void exec(const Cmd *m, int depth) {
             uint32_t dims[4] = {0, 0, 0, 0};
             int isint = 0;
             unsigned u = (unsigned)(first + i);
-            { LONG64 pf0 = pf_detail() ? pf_now() : 0; HS_IN("texture handle (view, sampler, bindless handle)", 0); S.gl_tex[stage][4 + u] = resolve_handle_memo(S.tpool, S.spool, h, dims, &isint); HS_OUT(); if (pf0) pf_add(PF_HANDLE, pf0); }
+            { LONG64 pf0 = pf_detail() ? pf_now() : 0; HS_IN("texture handle (view, sampler, bindless handle)", 0); uint64_t hg = resolve_handle_memo(S.tpool, S.spool, h, dims, &isint); HS_OUT(); if (pf0) pf_add(PF_HANDLE, pf0);
+              if (hg != S.gl_tex[stage][4 + u] || memcmp(dims, &S.gl_tex[stage][48 + 2 * u], 16)) changed = 1;   /* the same handles as the draw before: the table upload can be skipped */
+              S.gl_tex[stage][4 + u] = hg; }
             {   static long long lo = -2, hi;      /* TOMO_TEXBINDLOG=<from>-<to>: binds of textures born or uploaded in the last 8 frames, or finalized */
                 if (lo == -2) { const char *e = getenv("TOMO_TEXBINDLOG"); lo = -1; if (e) sscanf(e, "%lld-%lld", &lo, &hi); }
                 if (lo >= 0 && g_st.frames >= lo && g_st.frames <= hi && S.tpool) {
@@ -6645,7 +6675,7 @@ static void exec(const Cmd *m, int depth) {
             S.tex_int[stage] = (S.tex_int[stage] & ~(1u << u)) | ((uint32_t)(isint != 0) << u);
             S.tex_sint[stage] = (S.tex_sint[stage] & ~(1u << u)) | ((uint32_t)(isint == 2) << u);
         }
-        S.tex_dirty[stage] = 1;
+        if (changed || !texdirty_on) S.tex_dirty[stage] = 1;
         break;
     }
     case OP_VBUF:
@@ -7848,7 +7878,7 @@ static void pf_threads(double frames) {                 /* Linux build: /proc/se
 }
 #endif
 static DWORD WINAPI pf_threads_thread(LPVOID arg) { for (;;) { WaitForSingleObject((HANDLE)arg, INFINITE); pf_threads(300.0); } }
-static const char *const k_pp_name[10] = {"flush", "attr-keys", "stage_glsl", "program-bind", "ssbo+cbuf", "vertex-format", "vertex-buffers", "stencil+rest", "", ""};
+static const char *const k_pp_name[10] = {"flush", "attr-keys", "stage_glsl", "program-bind", "ssbo+cbuf", "vertex-format", "vertex-buffers", "stencil+rest", "bind-flush", ""};
 static void pf_frame_mark(LONG64 frame) {
     static LONG64 last, freq, snap[PF_N], snapn[PF_N], b0[3];
     LONG64 now = pf_now();
@@ -7879,7 +7909,7 @@ static void pf_frame_mark(LONG64 frame) {
     if (g_pp_on > 0) {
         static LONG64 ps[10];
         printf("nvn_perf: draw_prepare parts ms/frame:");
-        for (int k = 0; k < 8; k++) { printf(" %s %.2f", k_pp_name[k], (double)(g_pp[k] - ps[k]) * 1000.0 / (double)freq / 300.0); ps[k] = g_pp[k]; }
+        for (int k = 0; k < 9; k++) { printf(" %s %.2f", k_pp_name[k], (double)(g_pp[k] - ps[k]) * 1000.0 / (double)freq / 300.0); ps[k] = g_pp[k]; }
         printf("\n");
     }
     printf("nvn_perf: ms/frame (calls/frame):");
