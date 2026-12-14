@@ -2360,6 +2360,7 @@ static uint32_t g_bx[6][MX_BX];                     /* TEX.B on Vulkan: the cand
 static uint32_t g_bx_force;                         /* resolve_sampler of a TEX.B array slot: the candidate's handle */
 static void resolve_sampler(int s, VStage *v, int i);
 static int g_bx_n[6] = {MX_BX, MX_BX, MX_BX, MX_BX, MX_BX, MX_BX};      /* candidates bx_scan found per stage (MX_BX: not known) */
+static LONG64 g_bx_calls, g_bx_hit, g_bx_genmiss, g_bx_rangemiss, g_bx_hint, g_bx_fallback, g_bx_strides, g_bx_words, g_bx_gather_t, g_bx_blscan_t, g_bx_memo_t;   /* DRAWPROF: bx_scan split + memo outcomes */
 static int stage_texb(const VStage *v) {           /* the stage declares a TEX.B sampler (unit 128 +): only then are the candidates read */
     for (int i = 0; i < v->nsmp; i++) if (v->smp[i].unit >= 128) return 1;
     return 0;
@@ -2387,6 +2388,8 @@ static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindl
     typedef struct { const VStage *v; uint64_t a[8], z[8]; uint32_t gen; int np, n; uint32_t h[MX_BX]; } BxMemo;
     static BxMemo memo[1024];
     BxMemo *me = NULL;
+    LONG64 _bt0 = g_dprof > 0 ? tk() : 0;
+    if (g_dprof > 0) g_bx_calls++;
     if (resmemo_on()) {
         uint64_t a[8], z[8], hk = (uint64_t)(uintptr_t)v * 0x9E3779B97F4A7C15ULL;
         int np = 0;
@@ -2399,26 +2402,35 @@ static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindl
         }
         if (np >= 0) {
             me = &memo[hk >> 54];
-            if (me->gen == R.gen && me->v == v && me->np == np && !memcmp(me->a, a, sizeof a[0] * (size_t)np) && !memcmp(me->z, z, sizeof z[0] * (size_t)np)) {
+            const int ranges_match = me->v == v && me->np == np && !memcmp(me->a, a, sizeof a[0] * (size_t)np) && !memcmp(me->z, z, sizeof z[0] * (size_t)np);
+            if (ranges_match && me->gen == R.gen) {
+                if (g_dprof > 0) { g_bx_hit++; g_bx_memo_t += tk() - _bt0; }
                 memcpy(g_bx[s], me->h, sizeof me->h); memcpy(c2w, me->h, sizeof me->h);
                 g_bx_n[s] = me->n;
                 return;
             }
+            if (g_dprof > 0) { if (ranges_match) g_bx_genmiss++; else g_bx_rangemiss++; }
             me->gen = 0; me->v = v; me->np = np; memcpy(me->a, a, sizeof a[0] * (size_t)np); memcpy(me->z, z, sizeof z[0] * (size_t)np);
         }
     }
+    if (g_dprof > 0) g_bx_memo_t += tk() - _bt0;
     if (v->bx_hint[0]) {                           /* the translator saw the loads that give the handles (cbuf, offset): those positions of every
                                                     * record, at the smallest record stride (16 .. 4096) whose distinct handles fit (a larger one is a subset) */
+        if (g_dprof > 0) g_bx_hint++;
         for (unsigned stride = 16; stride <= 4096; stride <<= 1) {
             m = 0;
+            if (g_dprof > 0) g_bx_strides++;
             for (int q = 0; q < 8 && v->bx_hint[q] && m <= MX_BX; q++) {
                 uint32_t hn = v->bx_hint[q] - 1u, b = hn >> 16, off = hn & 0xffffu;
                 const Range *r = b >= 3 && b < 18 ? &R.ubo[s][b - 3] : NULL;
                 size_t nw = 0, lim;
                 if (!r || !r->addr || !r->size) continue;
                 lim = r->size < 65536 ? (size_t)r->size : 65536;
+                LONG64 _gt0 = g_dprof > 0 ? tk() : 0;
                 for (size_t pos = (off % stride) & ~3u; pos + 4 <= lim && nw < 16384; pos += stride) memcpy(&words[nw++], (const uint8_t *)P(r->addr) + pos, 4);
+                if (g_dprof > 0) { g_bx_gather_t += tk() - _gt0; g_bx_words += (LONG64)nw; _gt0 = tk(); }
                 nvn_front_bl_scan(words, nw, tmp, &m, MX_BX + 1);
+                if (g_dprof > 0) g_bx_blscan_t += tk() - _gt0;
             }
             if (m <= MX_BX) break;
         }
@@ -2427,7 +2439,12 @@ static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindl
     }
     else for (unsigned b = 3; b < 18 && n < MX_BX; b++) {
         const Range *r = &R.ubo[s][b - 3];
-        if ((v->cbufs >> b & 1) && r->addr && r->size) nvn_front_bl_scan((const uint32_t *)P(r->addr), (size_t)(r->size < 65536 ? r->size : 65536) / 4, g_bx[s], &n, MX_BX);
+        if ((v->cbufs >> b & 1) && r->addr && r->size) {
+            LONG64 _gt0 = g_dprof > 0 ? tk() : 0;
+            const size_t _nw = (size_t)(r->size < 65536 ? r->size : 65536) / 4;
+            nvn_front_bl_scan((const uint32_t *)P(r->addr), _nw, g_bx[s], &n, MX_BX);
+            if (g_dprof > 0) { g_bx_blscan_t += tk() - _gt0; g_bx_words += (LONG64)_nw; g_bx_fallback++; }
+        }
     }
     if (m > MX_BX || n == MX_BX) { static int said; if (!said++) printf("nvn_vk: a TEX.B draw has %d or more bindless handles in its constant buffers: only %d can be sampled\n", MX_BX, MX_BX); }
     qsort(g_bx[s], (size_t)n, sizeof g_bx[s][0], bx_cmp);
@@ -2448,6 +2465,7 @@ static int resmemo_on(void) {
 }
 static LONG64 g_res_hit_t, g_res_miss_t, g_res_handle_t, g_res_miss_n;   /* DRAWPROF: memo hit vs miss cost in resolve_sampler */
 static LONG64 g_res_vtget_t, g_res_eview_t, g_res_layout_t, g_res_view_t, g_res_smp_t, g_res_out_store, g_res_out_ok, g_res_out_shadow, g_res_out_dummy, g_res_out_none;   /* DRAWPROF: miss-path segments + outcomes */
+static LONG64 g_pre_texb_t, g_pre_bx_t;   /* DRAWPROF: textures-window pre segments (stage_texb, bx_scan) */
 static LONG64 g_tex_pre_t, g_tex_post_t;   /* DRAWPROF: textures window before/after resolve_stage */
 static void resolve_sampler(int s, VStage *v, int i) {
     LONG64 rt0 = g_dprof > 0 ? tk() : 0;
@@ -3674,6 +3692,14 @@ static void dprof_draw_done(void) {
            g_res_vtget_t * us, g_res_eview_t * us, g_res_layout_t * us, g_res_view_t * us, g_res_smp_t * us, (double)g_res_out_ok / (double)g_dprof_n, (double)g_res_out_store / (double)g_dprof_n, (double)g_res_out_shadow / (double)g_dprof_n, (double)g_res_out_dummy / (double)g_dprof_n, (double)g_res_out_none / (double)g_dprof_n);
     g_res_vtget_t = g_res_eview_t = g_res_layout_t = g_res_view_t = g_res_smp_t = g_res_out_store = g_res_out_ok = g_res_out_shadow = g_res_out_dummy = g_res_out_none = 0;
     nvn_front_texprof_dump();
+    printf("nvn_vk_drawprof:   textures pre split us/draw: stage_texb %.2f, bx_scan %.2f\n", g_pre_texb_t * us, g_pre_bx_t * us);
+    g_pre_texb_t = g_pre_bx_t = 0;
+    printf("nvn_vk_drawprof:   bx_scan split us/draw: gather %.2f, bl_scan %.2f, memo %.3f; calls %.4f/draw hit %.4f genmiss %.4f rangemiss %.4f (hint %.4f fallback %.4f, strides/call %.2f, words/call %.0f)\n",
+           g_bx_gather_t * us, g_bx_blscan_t * us, g_bx_memo_t * us,
+           (double)g_bx_calls / (double)g_dprof_n, (double)g_bx_hit / (double)g_dprof_n, (double)g_bx_genmiss / (double)g_dprof_n, (double)g_bx_rangemiss / (double)g_dprof_n,
+           (double)g_bx_hint / (double)g_dprof_n, (double)g_bx_fallback / (double)g_dprof_n,
+           g_bx_calls ? (double)g_bx_strides / (double)g_bx_calls : 0.0, g_bx_calls ? (double)g_bx_words / (double)g_bx_calls : 0.0);
+    g_bx_calls = g_bx_hit = g_bx_genmiss = g_bx_rangemiss = g_bx_hint = g_bx_fallback = g_bx_strides = g_bx_words = g_bx_gather_t = g_bx_blscan_t = g_bx_memo_t = 0;
     printf("nvn_vk_drawprof:   buf_ref %.2f/draw: pre-ring %.2f us/draw, whole %.2f us/draw (ring_put of it); c2_ring %.2f us/draw; kept scan %.1f iters/draw\n",
            (double)g_bufref_n / (double)g_dprof_n, g_bufref_pre_t * us, g_bufref_t * us, g_c2_t * us, (double)g_kept_iters / (double)g_dprof_n);
     g_bufref_t = g_bufref_pre_t = g_c2_t = g_kept_iters = g_bufref_n = 0;
@@ -3779,9 +3805,13 @@ static int draw_prepare(unsigned prim) {
      * constant buffers of a stage that could not use the result. SSBU_VK_BXSKIP=0: scan every stage, as before (A/B). */
     static int bxskip = -1;
     if (bxskip < 0) bxskip = !(getenv("SSBU_VK_BXSKIP") && !atoi(getenv("SSBU_VK_BXSKIP")));
+    LONG64 _pt0 = g_dprof > 0 ? tk() : 0;
     int bxt0 = bxskip ? stage_texb(vs) : 1, bxt1 = fs && (bxskip ? stage_texb(fs) : 1);
+    if (g_dprof > 0) g_pre_texb_t += tk() - _pt0;
+    _pt0 = g_dprof > 0 ? tk() : 0;
     if (bxt0) bx_scan(0, vs); else g_bx_n[0] = 0;
     if (bxt1) bx_scan(1, fs); else g_bx_n[1] = 0;
+    if (g_dprof > 0) g_pre_bx_t += tk() - _pt0;
     if (g_dprof > 0) { g_dprof_bx_scans += (LONG64)bxt0 + bxt1; g_dprof_bx_skips += (LONG64)!bxt0 + (fs && !bxt1); }
     DPP_ADD(DPP_TEXT_BX);
     LONG64 texr1 = texw0;

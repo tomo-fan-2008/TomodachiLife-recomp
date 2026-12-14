@@ -22,3 +22,9 @@
 
 ## Playtests
 - After every playtest run, update the README performance numbers per `PLAYTEST.md` (busy-island gameplay only, never menus).
+
+## Commits
+- Commit your changes when a unit of work is complete, built, and validated. Write a clear message describing what changed and why.
+- Commit under the configured `TomoFan` GitHub identity (already set in git config, local and global). Do not change the git identity, and do not use `--global` config changes.
+- Pass `--no-verify` to `git commit`.
+- Stage only the files you changed for this unit of work. Do not include unrelated working-tree changes, and never commit build outputs or run logs under `build/`.
