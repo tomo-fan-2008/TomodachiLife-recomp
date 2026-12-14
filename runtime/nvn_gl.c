@@ -7367,14 +7367,11 @@ static uint32_t g_bl_slot[BL_SLOTS];                      /* open addressing on 
 static int g_bl_n, g_bl_cap = BL_SLOTS / 4 * 3;
 #define BL_PROBE 256
 static volatile uint32_t g_bl_now;                        /* seconds; bl_update keeps it */
-/* Insert log for bx_scan's memo (nvn_vk_draw.c): entries are published tag-after-handle, so a reader that
- * finds its tag missing treats the insert as unknown and rescans. Evictions (table rebuilds) bump a
- * separate generation: membership only shrinks there, and the memo must not survive it. */
-#define BL_INS_RING (1u << 16)
-static struct { volatile uint32_t nh, tag; } g_bl_ins[BL_INS_RING];
+/* Membership counters for bx_scan's memo (nvn_vk_draw.c): an insert bumps the sequence, an eviction
+ * (table rebuild) the generation. A scan's result can only change when one of them moves or the
+ * scanned words change, so the memo validates all three. */
 static volatile LONG64 g_bl_ins_seq, g_bl_evict_gen;
 uint64_t nvn_front_bl_ins_seq(void) { return (uint64_t)g_bl_ins_seq; }
-uint32_t nvn_front_bl_inserted(uint64_t seq) { const volatile typeof(g_bl_ins[0]) *e = &g_bl_ins[seq & (BL_INS_RING - 1)]; return e->tag == (uint32_t)seq ? e->nh : 0; }
 uint64_t nvn_front_bl_evict_gen(void) { return (uint64_t)g_bl_evict_gen; }
 static SRWLOCK g_bl_lock = SRWLOCK_INIT;
 static uint32_t g_tgen[1 << 20], g_sgen[1 << 12];       /* bumped by a registration of that texture / sampler id: only its pairs are resolved again */
@@ -7418,7 +7415,7 @@ static void bl_note(uint32_t nh) {
     if (!g_bl_slot[k] && g_bl_n < g_bl_cap && probe < BL_PROBE) {
         g_bl[g_bl_n].nh = nh; g_bl[g_bl_n].gen = 0; g_bl[g_bl_n].slot = k; g_bl[g_bl_n].seen = g_bl_now; g_bl[g_bl_n].gl = 0;
         g_bl_slot[k] = (uint32_t)++g_bl_n;
-        { const LONG64 sq = InterlockedIncrement64(&g_bl_ins_seq); volatile typeof(g_bl_ins[0]) *e = &g_bl_ins[(uint64_t)sq & (BL_INS_RING - 1)]; e->nh = nh; e->tag = (uint32_t)sq; }
+        InterlockedIncrement64(&g_bl_ins_seq);
     } else if (!g_bl_slot[k]) { static int nlog; logf_limited(&nlog, 5, "nvn_gl: bindless table full (%d handles): handle %08x samples the dummy\n", g_bl_n, nh); }
     ReleaseSRWLockExclusive(&g_bl_lock);
 }
