@@ -2360,7 +2360,7 @@ static uint32_t g_bx[6][MX_BX];                     /* TEX.B on Vulkan: the cand
 static uint32_t g_bx_force;                         /* resolve_sampler of a TEX.B array slot: the candidate's handle */
 static void resolve_sampler(int s, VStage *v, int i);
 static int g_bx_n[6] = {MX_BX, MX_BX, MX_BX, MX_BX, MX_BX, MX_BX};      /* candidates bx_scan found per stage (MX_BX: not known) */
-static LONG64 g_bx_calls, g_bx_hit, g_bx_genmiss, g_bx_rangemiss, g_bx_hint, g_bx_fallback, g_bx_strides, g_bx_words, g_bx_gather_t, g_bx_blscan_t, g_bx_memo_t;   /* DRAWPROF: bx_scan split + memo outcomes */
+static LONG64 g_bx_calls, g_bx_hit, g_bx_wwhit, g_bx_wwmiss, g_bx_genmiss, g_bx_rangemiss, g_bx_hint, g_bx_fallback, g_bx_strides, g_bx_words, g_bx_gather_t, g_bx_blscan_t, g_bx_memo_t, g_bx_ins;   /* DRAWPROF: bx_scan split + memo outcomes (ins: inserts checked per validation) */
 static int stage_texb(const VStage *v) {           /* the stage declares a TEX.B sampler (unit 128 +): only then are the candidates read */
     for (int i = 0; i < v->nsmp; i++) if (v->smp[i].unit >= 128) return 1;
     return 0;
@@ -2384,10 +2384,18 @@ static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindl
     int n = 0, m = 0;
     if (!(v->cbufs & 1)) { g_bx_n[s] = MX_BX; return; }
     /* The handles in the same ranges of constant buffers are the same within a batch (R.gen): the shadow and the colour pass
-     * of a model, its materials. 4-6 % of the render thread on the island. */
-    typedef struct { const VStage *v; uint64_t a[8], z[8]; uint32_t gen; int np, n; uint32_t h[MX_BX]; } BxMemo;
+     * of a model, its materials. 4-6 % of the render thread on the island. R.gen bumps at every guest write, so a gen-keyed
+     * memo almost never hits (measured: 100% of calls): SSBU_VK_BXWW (default on) also accepts the entry when nothing that
+     * could change the scan happened since it: the ranges' write-watch stamps are the same, no bindless-table eviction, and
+     * no handle inserted into the bindless table since the scan is a word of the ranges (inserts that are not words of
+     * these ranges cannot change this scan's result; a global membership generation invalidated on every insert and almost
+     * never hit). Insert log position, eviction generation and stamps are taken BEFORE the scan, so a write or insertion
+     * during it fails the next validation and rescans. =0: gen only, as before. */
+    typedef struct { const VStage *v; uint64_t a[8], z[8], stamp[8], blseq, evgen; uint32_t gen; int np, n; uint32_t h[MX_BX]; } BxMemo;
     static BxMemo memo[1024];
     BxMemo *me = NULL;
+    static int bxww = -1;
+    if (bxww < 0) bxww = !(getenv("SSBU_VK_BXWW") && !atoi(getenv("SSBU_VK_BXWW")));
     LONG64 _bt0 = g_dprof > 0 ? tk() : 0;
     if (g_dprof > 0) g_bx_calls++;
     if (resmemo_on()) {
@@ -2410,7 +2418,31 @@ static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindl
                 return;
             }
             if (g_dprof > 0) { if (ranges_match) g_bx_genmiss++; else g_bx_rangemiss++; }
+            if (ranges_match && bxww && me->evgen == nvn_front_bl_evict_gen()) {
+                const uint64_t seq_now = nvn_front_bl_ins_seq(), nins = seq_now - me->blseq;
+                uint32_t ins[16];
+                int ok = nins <= 16;   /* more inserts than that between two calls: rescanning is cheaper than checking them all */
+                if (g_dprof > 0) g_bx_ins += (LONG64)(nins <= 16 ? nins : 17);
+                for (uint64_t q = 0; ok && q < nins; q++) { ins[q] = nvn_front_bl_inserted(me->blseq + 1 + q); if (!ins[q]) ok = 0; }
+                for (int i = 0; ok && i < np; i++) {   /* an inserted handle that is a word of the ranges would join the candidates (the hint path reads subsets of the same ranges: checking whole ranges is conservative) */
+                    const uint32_t *w = (const uint32_t *)P(a[i]);
+                    const size_t nw = (size_t)(z[i] < 65536 ? z[i] : 65536) / 4;
+                    for (size_t k = 0; ok && k < nw; k++) { const uint32_t x = w[k]; if (!x) continue; for (uint64_t q = 0; q < nins; q++) if (ins[q] == x) { ok = 0; break; } }
+                }
+                for (int i = 0; ok && i < np; i++) { const uint64_t st = nvn_front_range_keep(a[i], z[i]); if (!st || st != me->stamp[i]) ok = 0; }
+                if (ok) {
+                    if (g_dprof > 0) { g_bx_wwhit++; g_bx_memo_t += tk() - _bt0; }
+                    me->gen = R.gen;
+                    memcpy(g_bx[s], me->h, sizeof me->h); memcpy(c2w, me->h, sizeof me->h);
+                    g_bx_n[s] = me->n;
+                    return;
+                }
+                if (g_dprof > 0) g_bx_wwmiss++;
+            }
             me->gen = 0; me->v = v; me->np = np; memcpy(me->a, a, sizeof a[0] * (size_t)np); memcpy(me->z, z, sizeof z[0] * (size_t)np);
+            me->blseq = bxww ? nvn_front_bl_ins_seq() : 0;
+            me->evgen = bxww ? nvn_front_bl_evict_gen() : 0;
+            for (int i = 0; i < np; i++) me->stamp[i] = bxww ? nvn_front_range_keep(a[i], z[i]) : 0;
         }
     }
     if (g_dprof > 0) g_bx_memo_t += tk() - _bt0;
@@ -3694,12 +3726,13 @@ static void dprof_draw_done(void) {
     nvn_front_texprof_dump();
     printf("nvn_vk_drawprof:   textures pre split us/draw: stage_texb %.2f, bx_scan %.2f\n", g_pre_texb_t * us, g_pre_bx_t * us);
     g_pre_texb_t = g_pre_bx_t = 0;
-    printf("nvn_vk_drawprof:   bx_scan split us/draw: gather %.2f, bl_scan %.2f, memo %.3f; calls %.4f/draw hit %.4f genmiss %.4f rangemiss %.4f (hint %.4f fallback %.4f, strides/call %.2f, words/call %.0f)\n",
+    printf("nvn_vk_drawprof:   bx_scan split us/draw: gather %.2f, bl_scan %.2f, memo %.3f; calls %.4f/draw hit %.4f wwhit %.4f wwmiss %.4f genmiss %.4f rangemiss %.4f (hint %.4f fallback %.4f, strides/call %.2f, words/call %.0f, ins/validation %.1f)\n",
            g_bx_gather_t * us, g_bx_blscan_t * us, g_bx_memo_t * us,
-           (double)g_bx_calls / (double)g_dprof_n, (double)g_bx_hit / (double)g_dprof_n, (double)g_bx_genmiss / (double)g_dprof_n, (double)g_bx_rangemiss / (double)g_dprof_n,
+           (double)g_bx_calls / (double)g_dprof_n, (double)g_bx_hit / (double)g_dprof_n, (double)g_bx_wwhit / (double)g_dprof_n, (double)g_bx_wwmiss / (double)g_dprof_n, (double)g_bx_genmiss / (double)g_dprof_n, (double)g_bx_rangemiss / (double)g_dprof_n,
            (double)g_bx_hint / (double)g_dprof_n, (double)g_bx_fallback / (double)g_dprof_n,
-           g_bx_calls ? (double)g_bx_strides / (double)g_bx_calls : 0.0, g_bx_calls ? (double)g_bx_words / (double)g_bx_calls : 0.0);
-    g_bx_calls = g_bx_hit = g_bx_genmiss = g_bx_rangemiss = g_bx_hint = g_bx_fallback = g_bx_strides = g_bx_words = g_bx_gather_t = g_bx_blscan_t = g_bx_memo_t = 0;
+           g_bx_calls ? (double)g_bx_strides / (double)g_bx_calls : 0.0, g_bx_calls ? (double)g_bx_words / (double)g_bx_calls : 0.0,
+           (g_bx_wwhit + g_bx_wwmiss) ? (double)g_bx_ins / (double)(g_bx_wwhit + g_bx_wwmiss) : 0.0);
+    g_bx_calls = g_bx_hit = g_bx_wwhit = g_bx_wwmiss = g_bx_genmiss = g_bx_rangemiss = g_bx_hint = g_bx_fallback = g_bx_strides = g_bx_words = g_bx_gather_t = g_bx_blscan_t = g_bx_memo_t = g_bx_ins = 0;
     printf("nvn_vk_drawprof:   buf_ref %.2f/draw: pre-ring %.2f us/draw, whole %.2f us/draw (ring_put of it); c2_ring %.2f us/draw; kept scan %.1f iters/draw\n",
            (double)g_bufref_n / (double)g_dprof_n, g_bufref_pre_t * us, g_bufref_t * us, g_c2_t * us, (double)g_kept_iters / (double)g_dprof_n);
     g_bufref_t = g_bufref_pre_t = g_c2_t = g_kept_iters = g_bufref_n = 0;
