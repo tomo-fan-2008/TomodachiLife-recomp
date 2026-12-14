@@ -200,6 +200,64 @@ freezing. No pacing behaviour changed — only the display.
 - A 60 fps cap means "tenfold" from a 5 fps load-window reading was never available;
   steady-state gains must come from per-draw CPU cuts like the above.
 
+## 2026-12-14 overhaul (submission splitting, cb_assemble, bx_scan memo)
+
+Baseline profile (`game_20261214_005723.log`): Vulkan busy frames are CPU-bound in draw
+preparation (~5 us/draw x ~4,000 draws); GPU work itself is only ~6-8 ms/frame. The old
+"wait for GPU" was pipeline starvation behind prep.
+
+- **Submission splitting, default 250** (`VK_SPLIT_DEFAULT`, `SSBU_VK_SPLIT=0` rollback;
+  `game_20261214_014039.log`): wait-for-GPU 12.59 ms -> 3.45 ms/frame busy (2.4-2.8 ms in
+  later runs). Splits in `pass_begin` at pass boundaries only.
+- **`cb_assemble` merged scan kept** (`SSBU_VK_CBASM2`, `=0` rollback; same-code A/B
+  `game_20261214_111247.log` ON vs `game_20261214_111523.log` OFF): assemble 1.00 -> 0.39
+  us/draw, buffers bucket 3.25 -> 2.52 us/draw (−0.73 combined with the bounded
+  kept-range search, `SSBU_VK_CBKEPTRANGE`). On the island assemble never succeeds
+  (ok = 0.00/draw); the merged scan skips the wasted ring copy when no overlap is found.
+- **Sorted kept-buffer index kept** (`SSBU_VK_CBKEPTIDX`): kept-scan iterations
+  317/draw -> ~0, pre-ring −0.46 us/draw (A/B `game_20261214_020604.log` vs `..._020840.log`).
+- **Ringq snap+keep cache reverted**: validation cost ≈ half a query, miss path dominates.
+  Kept from that batch: fused `ww_chunk_mark_trusted` in `nvn_gl.c` (behavior-identical).
+- **`bx_scan` write-watch memo kept** (`SSBU_VK_BXWW`, `=0` rollback to gen-only):
+  `bx_scan` costs ~50-300 us/call at 0.002-0.014 calls/draw (~0.4-0.5 us/draw); the old
+  memo keyed on `R.gen` missed 100% of calls (ranges matched, gen never did).
+  Validation now also requires the ranges' write-watch stamps unchanged
+  (`nvn_front_range_keep`), no bindless-table insert since the scan
+  (`nvn_front_bl_ins_seq`, bumped in `bl_note`), and no eviction rebuild
+  (`nvn_front_bl_evict_gen`). Stamps/sequence are captured before the scan.
+  Measured (profiled runs `game_20261214_120806.log` ON vs `..._121042.log` OFF — scenes
+  diverge between runs, so compare hit rates, not raw totals): ~10-30% of calls hit
+  (`wwhit` 0.0003/draw vs 0.0029 calls/draw in the ON run); the rest mostly fail on
+  inserts — ~13-400 new bindless pairs are registered between repeats of the same
+  stage+ranges (a bloom-filter-of-scanned-words variant was tried and dropped: ~20%
+  hits for ~6 us of validation per call plus bloom-build cost on every miss, not
+  clearly better). `bl_scan` itself (linear dedupe + `bl_find` probe per word,
+  ~5,000-14,000 words/call) remains the cost on misses. Net effect ~0.05-0.15 us/draw.
+- Texture resolves: `vt_get` on the miss path is mostly real texture
+  creation/re-upload work, not the write-watch walk (`SSBU_TEXPROF`: ww-walk
+  ~0.03 us/draw, syscall path ~20 calls/block; `game_20261214_112534.log`).
+- Current part medians (instrumented, `game_20261214_120806.log`): stages 0.07,
+  textures 1.51, buffers 2.42, pass+pipe 0.59, vertex input 0.23, descriptors 0.83,
+  push 0.03, all 5.81 us/draw (down from ~6.5-7.0 at overhaul start).
+  Descriptors are mostly driver alloc/update/bind on set-cache misses and look
+  near-irreducible without the blocked push-descriptor rework.
+
+### Newest uninstrumented capture (2026-12-14)
+
+`game_20261214_121352.log`: clean 150 s run, pristine save, exit 0, machine idle
+verified (no stray git maintenance — GitHub Desktop's auto-fetch repack ate all
+cores earlier the same day and contaminated one run, `game_20261214_114056.log`,
+discarded). Default config (split 250, bxww on), no DRAWPROF.
+
+Steady-state busy-island windows (start frame >= 2000, >= 2,000 draws/frame;
+load-hitch windows excluded): **35.6-48.1 fps at 2,347-3,809 draws/frame**
+(8 windows, median 44.6 fps @ 2,486 draws; worst 35.6 fps @ 3,790 draws,
+frames 5100-5400; near 3,000 draws: 42.1 fps). The load window
+(frames 900-1800, up to 5,544 draws/frame at 18.9-31.3 fps, shader/texture
+compilation) is excluded as before. At the island's busiest steady draw counts
+(~3,800) Vulkan is at ~36-39 fps vs OpenGL's ~53-58 at similar counts — still
+far from 60 fps at 3,000+ draws/frame (needs prep ≲2-3 us/draw; currently ~5.8).
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS
