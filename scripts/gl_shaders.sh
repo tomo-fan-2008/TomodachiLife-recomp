@@ -17,5 +17,7 @@ T=$(mktemp -d)
 { echo "/* SPIR-V of astc_decode.comp (OpenGL target), made by scripts/gl_shaders.sh. Do not edit. */"; cat "$T/c.h"; } > "$R/astc_decode_spv.h"
 "$G" -V --target-env vulkan1.1 --vn k_bc_decode_spv -o "$T/b.h" "$R/bc_decode.comp" > /dev/null
 { echo "/* SPIR-V of bc_decode.comp (Vulkan target), made by scripts/gl_shaders.sh. Do not edit. */"; cat "$T/b.h"; } > "$R/bc_decode_spv.h"
+"$G" -V --target-env vulkan1.1 --vn k_astc_decode_vk_spv -o "$T/a.h" "$R/astc_decode_vk.comp" > /dev/null
+{ echo "/* SPIR-V of astc_decode_vk.comp (Vulkan target), made by scripts/gl_shaders.sh. Do not edit. */"; cat "$T/a.h"; } > "$R/astc_decode_vk_spv.h"
 rm -rf "$T"
-echo "wrote $R/menu_gl_spv.h, $R/astc_decode_spv.h and $R/bc_decode_spv.h"
+echo "wrote $R/menu_gl_spv.h, $R/astc_decode_spv.h, $R/bc_decode_spv.h and $R/astc_decode_vk_spv.h"

@@ -587,8 +587,13 @@ static VkFormat comp_fmt(int comps, int i) {
     return (VkFormat)((m[i].w == 8 ? b8 : m[i].w == 16 ? b16 : b32)[comps - 1] + m[i].o);
 }
 static int fmt_supported(VkFormat f, VkFlags need) { VkFormatProperties p; vkGetPhysicalDeviceFormatProperties(V.gpu, f, &p); return (p.optimalTilingFeatures & need) == need; }
+static int acd_on(void) {   /* ASTC blocks decoded on the GPU (decode 3, astc_decode_vk.comp) instead of in software (decode 1): SSBU_VK_GPU_ASTC=0 = software */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_VK_GPU_ASTC"); on = !(e && !atoi(e)); printf("nvn_vk: ASTC textures decoded %s (SSBU_VK_GPU_ASTC=0: the software decoder)\n", on ? "on the GPU (astc_decode_vk.comp)" : "in software"); }
+    return on;
+}
 /* NVN texture format -> Vulkan. *expand = 1 + component kind when a 3-component format is stored with 4; *decode = 1 when the texels are decoded to RGBA8 on the CPU,
- * 2 when BC blocks are decoded to RGBA8 on the GPU (g_no_bc). */
+ * 2 when BC blocks are decoded to RGBA8 on the GPU (g_no_bc), 3 when ASTC blocks are (acd_flush, below). */
 static VkFormat tex_vkfmt(int nf, int *expand, int *decode) {
     static int d24 = -1, d24s8, astc;
     if (d24 < 0) { d24 = fmt_supported(VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT); d24s8 = fmt_supported(VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT); astc = D.f2.features.textureCompressionASTC_LDR != 0 && !getenv("SSBU_VK_NO_ASTC");
@@ -601,7 +606,7 @@ static VkFormat tex_vkfmt(int nf, int *expand, int *decode) {
     }
     if (nf >= 0x79 && nf <= 0x94) {
         if (astc) return (VkFormat)(VK_FORMAT_ASTC_4x4_UNORM_BLOCK + 2 * ((nf - 0x79) % 14) + (nf >= 0x87));
-        *decode = 1;
+        *decode = acd_on() ? 3 : 1;
         return nf >= 0x87 ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     }
     if (g_no_bc && nf >= 0x41 && nf <= 0x50) {    /* BC6H (0x4F, 0x50; not in the game) on the CPU */
@@ -970,10 +975,24 @@ static uint32_t g_fmt_hist[256];                   /* images made per NVN format
 static void bcd_add(VkBuffer src, const void *map, uint64_t off, int codec, VTex *vt, int level, int layer, int w, int h);
 static void bcd_flush(void);
 static int bcd_codec(int nf);
+static void acd_add(VkBuffer src, uint64_t off, int bw, int bh, int srgb, VTex *vt, int level, int layer, int w, int h);
+static void acd_flush(void);
 static void vt_put(Tex *t, int level, int layer, int w, int h, int d, const void *data, size_t size, int rgba8, int64_t row_stride) {
     VTex *vt = g_put_vt;
     uint8_t *tmp = NULL;
     if (level >= vt->levels) return;
+    if (vt->decode == 3) {                         /* ASTC blocks for astc_decode_vk.comp, in one piece of the ring (a wrap first decodes what is queued) */
+        static const uint8_t k_bw[14] = {4, 5, 5, 6, 6, 8, 8, 8, 10, 10, 10, 10, 12, 12}, k_bh[14] = {4, 4, 5, 5, 6, 5, 6, 8, 5, 6, 8, 10, 10, 12};
+        const int bi = (t->b.format - 0x79) % 14, bw = bi >= 0 && bi < 14 ? k_bw[bi] : 4, bh = bi >= 0 && bi < 14 ? k_bh[bi] : 4;
+        if (vt->is3d || (uint32_t)layer >= (uint32_t)vt->layers) return;      /* (3D falls back to the software decoder in vt_get2) */
+        if (size < (size_t)((w + bw - 1) / bw) * (size_t)((h + bh - 1) / bh) * 16) { static int n; if (n++ < 5) printf("nvn_vk: ASTC level %dx%d of %zu bytes: too few for its blocks; not decoded\n", w, h, size); return; }
+        if (((R.ring_pos + RING_ALIGN - 1) & ~(uint64_t)(RING_ALIGN - 1)) + size > R.ring_size) acd_flush();
+        uint64_t off = ring_raw(data, size);
+        pass_end(); cmd_begin();
+        acd_add(R.ring, off, bw, bh, t->b.format >= 0x87, vt, level, layer, w, h);
+        R.upload_bytes += (LONG64)size;
+        return;
+    }
     if (vt->decode == 2) {                         /* BC blocks for bc_decode.comp, in one piece of the ring (a wrap first decodes what is queued) */
         int codec = bcd_codec(t->b.format), bpb = codec == 1 || codec == 2 || codec == 5 || codec == 6 ? 8 : 16;
         if (vt->is3d || (uint32_t)layer >= (uint32_t)vt->layers) { if (vt->is3d) nvn_vk_missing("a 3D BC texture on a GPU without BC textures"); return; }
@@ -1145,6 +1164,132 @@ static void bcd_flush(void) {                      /* (no pass open) decodes the
     g_bcd_texels = g_bcd_wgs = 0; g_bcd_dispatches++;
     if (bcd_check_on()) bcd_check(n);
 }
+/* ASTC textures decoded on the GPU (GPUs without ASTC textures; SSBU_VK_GPU_ASTC=0: the software decoder, decode 1):
+ * the blocks of a level go into the stream ring as read, one dispatch of astc_decode_vk.comp (the port of
+ * tex_decode.c's astc_block, as in nvn_gl_astc.c) writes the texels of the queued levels into g_acd_buf, and they
+ * are copied into the levels. Flushed per texture at the end of its read in vt_get2, as bc_decode is, so the texels
+ * are in place before the draw that samples them. Measured without it (2026-12-14 profile, SSBU_VK_TEXDIAG=1): ASTC
+ * reads cost 1.1-2.0 s per 300-frame load interval on the render thread (frame 983 alone: 378 textures, 248 ms at
+ * their use); with it the read is a deswizzle and a ring copy. An ASTC texture is never a render target (a compressed
+ * format, so the image needs no attachment usage and no block copy-back is kept, as with decode 1).
+ * TEST ONLY, SSBU_VK_ACD_CHECK=1: the first 3000 levels queued are also decoded in software and compared. */
+#include "astc_decode_vk_spv.h"
+static VkPipeline g_acd_pipe;
+static VkPipelineLayout g_acd_pl;
+static VkDescriptorSetLayout g_acd_dl;
+static VkBuffer g_acd_buf;
+static VMem g_acd_mem;
+#define ACD_TEXELS ((uint32_t)4 << 20)             /* g_acd_buf: 16 MB of texels; a larger level goes in block-row parts */
+static int32_t g_acd_lv[64][12];                   /* per queued part (the shader's lv[3l..3l+2]) */
+static uint64_t g_acd_off[64];                     /* the part's first block: its byte offset in the ring (lv[6] is fixed at the flush) */
+static struct { VTex *vt; int level, layer, y, w, h; uint32_t texel; } g_acd_cp[64];
+static int g_acd_n;
+static uint32_t g_acd_texels, g_acd_wgs;
+static VkBuffer g_acd_src;
+static uint64_t g_acd_lo, g_acd_hi;                /* the part of the ring the queued blocks read */
+static LONG64 g_acd_levels, g_acd_dispatches;
+static void acd_add(VkBuffer src, uint64_t off, int bw, int bh, int srgb, VTex *vt, int level, int layer, int w, int h) {
+    const int bpr = (w + bw - 1) / bw, rows = (h + bh - 1) / bh;
+    int per = (int)(ACD_TEXELS / ((uint32_t)w * (uint32_t)bh));      /* block rows that fit the texel buffer */
+    if (per < 1) per = 1;
+    for (int r0 = 0; r0 < rows; r0 += per) {
+        const int nr = rows - r0 < per ? rows - r0 : per, th = h - r0 * bh < nr * bh ? h - r0 * bh : nr * bh;
+        const uint32_t texels = (uint32_t)w * (uint32_t)th, nblk = (uint32_t)nr * (uint32_t)bpr;
+        const uint64_t s = off + (uint64_t)r0 * (uint64_t)bpr * 16, e = s + (uint64_t)nblk * 16;
+        if (g_acd_n && (g_acd_n == 64 || src != g_acd_src || g_acd_texels + texels > ACD_TEXELS)) acd_flush();
+        if (!g_acd_n) { g_acd_src = src; g_acd_lo = s; g_acd_hi = e; }
+        if (s < g_acd_lo) g_acd_lo = s;
+        if (e > g_acd_hi) g_acd_hi = e;
+        int32_t *l = g_acd_lv[g_acd_n];
+        l[0] = w; l[1] = th; l[2] = bpr; l[3] = nr;
+        l[4] = (int32_t)g_acd_wgs; l[5] = (int32_t)nblk; l[6] = 0; l[7] = (int32_t)g_acd_texels;
+        l[8] = bw; l[9] = bh; l[10] = srgb; l[11] = 0;
+        g_acd_off[g_acd_n] = s;
+        g_acd_cp[g_acd_n].vt = vt; g_acd_cp[g_acd_n].level = level; g_acd_cp[g_acd_n].layer = layer; g_acd_cp[g_acd_n].y = r0 * bh;
+        g_acd_cp[g_acd_n].w = w; g_acd_cp[g_acd_n].h = th; g_acd_cp[g_acd_n].texel = g_acd_texels;
+        g_acd_texels += texels; g_acd_wgs += (nblk + 63) / 64; g_acd_n++; g_acd_levels++;
+    }
+}
+static void acd_check(int n) {
+    static int on = -1;
+    if (on < 0) on = getenv("SSBU_VK_ACD_CHECK") && atoi(getenv("SSBU_VK_ACD_CHECK"));
+    if (!on) return;
+    static LONG64 checked, bad, bad_fmt[256];
+    static uint8_t *ref;
+    static size_t cap;
+    if (checked >= 3000) return;
+    cmd_wait_all(); cmd_begin();
+    for (int i = 0; i < n; i++) {
+        const int w = g_acd_cp[i].w, h = g_acd_cp[i].h;
+        const uint8_t *got = (const uint8_t *)g_acd_mem.map + (size_t)g_acd_cp[i].texel * 4;
+        if ((size_t)w * (size_t)h * 4 > cap) { cap = (size_t)w * (size_t)h * 4; ref = realloc(ref, cap); }
+        tex_decode_rgba8(g_acd_cp[i].vt->t->b.format, (const uint8_t *)R.ring_mem.map + g_acd_off[i], w, h, ref);
+        LONG64 diff = 0;
+        for (size_t k = 0; k < (size_t)w * (size_t)h * 4; k += 4) if (memcmp(got + k, ref + k, 4)) diff++;
+        if (diff && bad_fmt[g_acd_cp[i].vt->t->b.format & 255]++ < 3) printf("nvn_vk: ACD CHECK: %dx%d format 0x%x level %d y %d: %lld texels differ (first bytes gpu %02x %02x %02x %02x cpu %02x %02x %02x %02x)\n",
+            w, h, g_acd_cp[i].vt->t->b.format, g_acd_cp[i].level, g_acd_cp[i].y, (long long)diff, got[0], got[1], got[2], got[3], ref[0], ref[1], ref[2], ref[3]);
+        bad += diff; checked++;
+    }
+    if (checked == 3000 || (checked % 500) == 0) printf("nvn_vk: ACD CHECK: %lld levels compared, %lld texels differ\n", (long long)checked, (long long)bad);
+}
+static void acd_flush(void) {                      /* (no pass open) decodes the queued levels into their images */
+    if (!g_acd_n) return;
+    if (!g_acd_pipe) {
+        VkDescriptorSetLayoutBinding b[3];
+        VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 4};
+        VkPipelineLayoutCreateInfo pi = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        memset(b, 0, sizeof b);
+        for (int i = 0; i < 3; i++) { b[i].binding = (uint32_t)i; b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; }
+        li.bindingCount = 3; li.pBindings = b;
+        VKC(vkCreateDescriptorSetLayout(V.device, &li, NULL, &g_acd_dl));
+        pi.setLayoutCount = 1; pi.pSetLayouts = &g_acd_dl; pi.pushConstantRangeCount = 1; pi.pPushConstantRanges = &pr;
+        VKC(vkCreatePipelineLayout(V.device, &pi, NULL, &g_acd_pl));
+        mi.codeSize = sizeof k_astc_decode_vk_spv; mi.pCode = k_astc_decode_vk_spv;
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.pName = "main"; ci.layout = g_acd_pl;
+        VKC(vkCreateShaderModule(V.device, &mi, NULL, &ci.stage.module));
+        VKC(vkCreateComputePipelines(V.device, VK_NULL_HANDLE, 1, &ci, NULL, &g_acd_pipe));
+        vkDestroyShaderModule(V.device, ci.stage.module, NULL);
+        g_acd_buf = vbuf_new((uint64_t)ACD_TEXELS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &g_acd_mem);
+    }
+    const int n = g_acd_n;
+    const uint64_t lo = g_acd_lo & ~(V.props.limits.minStorageBufferOffsetAlignment - 1);
+    for (int i = 0; i < n; i++) g_acd_lv[i][6] = (int32_t)((g_acd_off[i] - lo) / 16);
+    g_acd_n = 0;
+    const uint64_t toff = ring_raw(g_acd_lv, (uint64_t)n * sizeof g_acd_lv[0]);      /* may submit: none of the queued work is recorded yet */
+    pass_end(); cmd_begin();
+    VkDescriptorSet set = set_alloc(g_acd_dl);
+    VkDescriptorBufferInfo bi[3] = {{g_acd_src, lo, g_acd_hi - lo}, {R.ring, toff, (uint64_t)n * sizeof g_acd_lv[0]}, {g_acd_buf, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet w[3];
+    memset(w, 0, sizeof w);
+    for (int i = 0; i < 3; i++) { w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[i].dstSet = set; w[i].dstBinding = (uint32_t)i; w[i].descriptorCount = 1; w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = &bi[i]; }
+    vkUpdateDescriptorSets(V.device, 3, w, 0, NULL);
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};      /* the last copies out of g_acd_buf first */
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    const uint32_t nl = (uint32_t)n;
+    vkCmdBindPipeline(R.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_acd_pipe);
+    vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_acd_pl, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(R.cmd, g_acd_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &nl);
+    vkCmdDispatch(R.cmd, g_acd_wgs, 1, 1);
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    for (int i = 0; i < n; i++) {
+        VTex *vt = g_acd_cp[i].vt;
+        VkBufferImageCopy c;
+        memset(&c, 0, sizeof c);
+        c.bufferOffset = (uint64_t)g_acd_cp[i].texel * 4;
+        c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; c.imageSubresource.mipLevel = (uint32_t)g_acd_cp[i].level;
+        c.imageSubresource.baseArrayLayer = (uint32_t)g_acd_cp[i].layer; c.imageSubresource.layerCount = 1;
+        c.imageOffset.y = g_acd_cp[i].y; c.imageExtent.width = (uint32_t)g_acd_cp[i].w; c.imageExtent.height = (uint32_t)g_acd_cp[i].h; c.imageExtent.depth = 1;
+        vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyBufferToImage(R.cmd, g_acd_buf, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    }
+    g_acd_texels = g_acd_wgs = 0; g_acd_dispatches++;
+    acd_check(n);
+}
 /* Copy-backs of such textures (issue #12's face paint: a BC1 texture copied into memory the CPU reads, saved from there):
  * the image holds texels, so the blocks the GPU wrote (a compressed render target's level, a copy) are kept in VTex.bk too. */
 static uint64_t bk_level(VTex *vt, int level, uint64_t *size) {      /* level's offset in bk (layer 0's levels, packed) */
@@ -1193,43 +1338,37 @@ static void bk_copy(Tex *s, const View *sv, const int *sr, Tex *d, const View *d
 /* Session 8: textures made and read AHEAD of their first draw (tex_ahead, below), and what is still made at a draw. */
 static LONG64 g_ta_n, g_ta_bytes, g_ta_tk, g_ta_max_tk, g_late_n, g_late_tk, g_late_fight_n, g_late_fight_tk, g_up_fr_tk, g_up_fr_bytes;
 static int g_up_fr_n, g_ta_inside;
-/* SSBU_VK_TEXDIAG=1: bounded, render-thread-only aggregates for expensive texture
- * creation/source reads. A source read is unchanged when the front end's hash or
- * write-watch stamp is unchanged across the read; no texture behavior is affected. */
-typedef struct { Tex *t; LONG64 makes, reads, same, make_tk, read_tk; uint64_t last_stamp; int have_stamp; } TexDiag;
-static TexDiag g_texdiag[64];
-static int g_texdiag_n, g_texdiag_on = -1;
+/* SSBU_VK_TEXDIAG=1: render-thread-only aggregates (by NVN format) of texture
+ * image makes and source reads, split into made-ahead (tex_ahead) and at-the-use
+ * (late) time. The old per-texture table capped at the first 64 textures seen,
+ * which boot fills before any scene loads; per-format aggregates cover every
+ * texture. No texture behavior is affected. ASTC formats are 0x79..0x94, BC
+ * formats 0x41..0x4e (see tex_vkfmt's decode classes). */
+typedef struct { LONG64 makes, reads, make_tk, read_tk, late_tk, bytes; } TexDiag;
+static TexDiag g_texdiag[256];
+static int g_texdiag_on = -1;
 static TexDiag *texdiag_entry(Tex *t) {
     if (g_texdiag_on < 0) g_texdiag_on = getenv("SSBU_VK_TEXDIAG") && atoi(getenv("SSBU_VK_TEXDIAG"));
-    if (!g_texdiag_on) return NULL;
-    for (int i = 0; i < g_texdiag_n; i++) if (g_texdiag[i].t == t) return &g_texdiag[i];
-    if (g_texdiag_n == (int)(sizeof g_texdiag / sizeof g_texdiag[0])) return NULL;
-    TexDiag *d = &g_texdiag[g_texdiag_n++]; memset(d, 0, sizeof *d); d->t = t; return d;
-}
-static uint64_t texdiag_source_stamp(Tex *t, int *known) {
-    *known = t->uploaded && !t->dirty && (t->ww_hashed || t->hash != 0);
-    return t->ww_hashed ? (t->ww_seen ^ 0xa5a5a5a55a5a5a5aULL) : t->hash;
+    return g_texdiag_on ? &g_texdiag[t->b.format & 255] : NULL;
 }
 static void texdiag_report(const char *period) {
     if (!g_texdiag_on) return;
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
-    uint8_t emitted[64] = {0};
-    int total = 0;
-    for (int i = 0; i < g_texdiag_n; i++) if (g_texdiag[i].t && (g_texdiag[i].makes || g_texdiag[i].reads)) total++;
-    printf("nvn_vk_texdiag: %s; tracked %d textures (cap 64); counts and times are interval totals; unchanged = same front-end source stamp before/after read\n", period, total);
-    for (int rank = 0; rank < 8; rank++) {
+    double k = 1000.0 / (double)fq.QuadPart;
+    static LONG64 last_late, last_ta;
+    printf("nvn_vk_texdiag: %s; per-format makes/reads (interval totals; late = at the use, not ahead): late %.2f ms in interval, ahead so far %lld textures\n",
+           period, (double)(g_late_tk - last_late) * k, (long long)g_ta_n);
+    last_late = g_late_tk; last_ta = g_ta_n;
+    for (int rank = 0; rank < 10; rank++) {
         int best = -1;
-        for (int i = 0; i < g_texdiag_n; i++) if (!emitted[i] && g_texdiag[i].t && (best < 0 || g_texdiag[i].read_tk + g_texdiag[i].make_tk > g_texdiag[best].read_tk + g_texdiag[best].make_tk)) best = i;
-        if (best < 0 || (!g_texdiag[best].makes && !g_texdiag[best].reads)) break;
-        TexDiag *d = &g_texdiag[best]; Tex *t = d->t;
-        printf("nvn_vk_texdiag: guest=%llx fmt=0x%x %dx%dx%d target=%d makes=%lld %.3fms reads=%lld %.3fms unchanged_reads=%lld\n",
-               (unsigned long long)t->guest, t->b.format, t->b.width, t->b.height, t->b.depth, t->b.target,
-               (long long)d->makes, (double)d->make_tk * 1000.0 / (double)fq.QuadPart,
-               (long long)d->reads, (double)d->read_tk * 1000.0 / (double)fq.QuadPart,
-               (long long)d->same);
-        emitted[best] = 1;
+        for (int i = 0; i < 256; i++) if ((g_texdiag[i].makes || g_texdiag[i].reads) && (best < 0 || g_texdiag[i].read_tk + g_texdiag[i].make_tk > g_texdiag[best].read_tk + g_texdiag[best].make_tk)) best = i;   /* emitted entries are zeroed below */
+        if (best < 0) break;
+        TexDiag *d = &g_texdiag[best];
+        printf("nvn_vk_texdiag: fmt=0x%x makes=%lld %.3fms reads=%lld %.3fms late=%.3fms bytes=%.0fKB\n",
+               best, (long long)d->makes, (double)d->make_tk * k,
+               (long long)d->reads, (double)d->read_tk * k, (double)d->late_tk * k, (double)d->bytes / 1024.0);
+        d->makes = d->reads = d->make_tk = d->read_tk = d->late_tk = d->bytes = 0;   /* emitted: zeroed, so next rank picks the next largest */
     }
-    for (int i = 0; i < g_texdiag_n; i++) g_texdiag[i].makes = g_texdiag[i].reads = g_texdiag[i].same = g_texdiag[i].make_tk = g_texdiag[i].read_tk = 0;
 }
 static volatile LONG g_in_fight;                   /* nvn_vk_m4.c (included further down) */
 static void alias_inherit_vk(Tex *t);
@@ -1310,21 +1449,22 @@ static VTex *vt_get2(Tex *t, int sync) {
     }
     vt_check(vt);
     if (made) alias_inherit_vk(t);
+    if (vt->decode == 3 && vt->is3d) vt->decode = 1;      /* astc_decode_vk.comp is 2D: a 3D ASTC texture keeps the software decoder */
     if (sync && nvn_front_tex_changed(t)) {
         if (!tu0) tu0 = tk();
-        int stamp_known = 0;
-        uint64_t before = td ? texdiag_source_stamp(t, &stamp_known) : 0;
         LONG64 read0 = td ? tk() : 0;
         g_put_vt = vt;
         cmd_begin();
         if (!nvn_front_tex_read(t, vt->decode == 1, vt_put)) { static int n; if (n++ < 20) printf("nvn_vk: texture %dx%d format 0x%x: its memory is not readable; not uploaded\n", t->b.width, t->b.height, t->b.format); }
-        if (td) { td->reads++; td->read_tk += tk() - read0; if (stamp_known && td->have_stamp && before == td->last_stamp) td->same++; td->last_stamp = before; td->have_stamp = stamp_known; }
+        if (td) { td->reads++; td->read_tk += tk() - read0; td->bytes += R.upload_bytes - ub0; }
         bcd_flush();
+        acd_flush();
         vt->bk_ok = 0;                             /* (decode 2) the guest memory's blocks again */
         R.uploads++;
     }
     if (tu0 && !g_ta_inside) {                     /* made or read again at its use (a draw, a copy, a target): the frame pays */
         LONG64 d = tk() - tu0;
+        if (td) td->late_tk += d;
         g_up_fr_tk += d; g_up_fr_n++; g_up_fr_bytes += R.upload_bytes - ub0;
         g_late_n++; g_late_tk += d;
         if (g_in_fight) { g_late_fight_n++; g_late_fight_tk += d; }
@@ -6082,6 +6222,7 @@ static void vkd_shutdown(void) {
         double k = 1000.0 / (double)fq.QuadPart;
         printf("nvn_vk_tex: textures made ahead of their first use: %lld (%.0f MB, %.0f ms in all, at most %.1f ms after one present); made or read at their use: %lld times, %.0f ms (of them in fight frames: %lld, %.0f ms)\n",
                (long long)g_ta_n, (double)g_ta_bytes / 1048576.0, (double)g_ta_tk * k, (double)g_ta_max_tk * k, (long long)g_late_n, (double)g_late_tk * k, (long long)g_late_fight_n, (double)g_late_fight_tk * k);
+        if (g_acd_levels) printf("nvn_vk_tex: ASTC levels decoded on the GPU: %lld parts in %lld dispatches\n", (long long)g_acd_levels, (long long)g_acd_dispatches);
     }
     frstat_report();
     pass_why_report();
@@ -6109,6 +6250,7 @@ static void vkd_shutdown(void) {
     g_bcpool_n = g_bcpend_n = 0;
     if (g_bcbuf) { vkDestroyBuffer(V.device, g_bcbuf, NULL); g_bcbuf = NULL; }
     if (g_bcd_pipe) { vkDestroyPipeline(V.device, g_bcd_pipe, NULL); vkDestroyPipelineLayout(V.device, g_bcd_pl, NULL); vkDestroyDescriptorSetLayout(V.device, g_bcd_dl, NULL); vkDestroyBuffer(V.device, g_bcd_buf, NULL); g_bcd_pipe = NULL; }
+    if (g_acd_pipe) { vkDestroyPipeline(V.device, g_acd_pipe, NULL); vkDestroyPipelineLayout(V.device, g_acd_pl, NULL); vkDestroyDescriptorSetLayout(V.device, g_acd_dl, NULL); vkDestroyBuffer(V.device, g_acd_buf, NULL); g_acd_pipe = NULL; }
     if (g_ovl.made) { vkDestroyImage(V.device, g_ovl.img, NULL); g_ovl.made = 0; }      /* the progress bar's image; its memory goes with the blocks */
     for (int i = 0; i < 256; i++) if (g_cb[i].buf) { vkDestroyBuffer(V.device, g_cb[i].buf, NULL); g_cb[i].buf = NULL; g_cb[i].state = 0; }
     g_cb_live = g_cb_pending = g_ncdisp = 0; g_live_n = 0; g_live_ver++;

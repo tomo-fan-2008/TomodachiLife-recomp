@@ -12,14 +12,17 @@ work plan see [VULKAN_PERFORMANCE_PLAN.md](VULKAN_PERFORMANCE_PLAN.md); for how 
 ## TL;DR
 
 - **Menus / light scenes (10 draws/frame): both renderers run at ~60 fps.** Renderer choice makes no difference here.
-- **Busy island (~2,000–4,200 draws/frame): OpenGL holds ~51–57 fps; Vulkan 32.5–44.4 fps depending on
+- **Busy island (~2,000–4,200 draws/frame): OpenGL holds ~51–57 fps; Vulkan 35.9–48.1 fps depending on
   draw count.** At matched ~2,600–2,800 draws/frame the gap is roughly **1.2×** (newest captures
-  `game_20261214_151442.log` OpenGL, `game_20261214_171748.log` Vulkan); at 4,000+ draws Vulkan falls to
-  ~32–38 fps while OpenGL stays above 50. Busy OpenGL frames are mostly
-  SyncWait on the game's own work; busy Vulkan frames are CPU draw preparation.
+  `game_20261214_151442.log` OpenGL, `game_20261214_175409.log` Vulkan); at ~4,150 draws Vulkan is
+  ~36–38 fps. Busy OpenGL frames are mostly SyncWait on the game's own work; busy Vulkan frames are CPU
+  draw preparation.
 - **Vulkan is CPU-bound in draw preparation, not GPU-bound.** In the busy Vulkan windows, draw preparation is
   24–30 ms of a 35–40 ms batch replay, while the GPU itself needs only a few milliseconds. The GPU wait counted
   in the log is mostly the CPU waiting on its own submitted work, not a saturated GPU.
+- **The scene-load hitch was first-use ASTC software decode, not shader compilation.** On this GPU (no ASTC
+  texture support) ASTC levels were decoded on the render thread at their first draw; GPU ASTC decode
+  (`SSBU_VK_GPU_ASTC=0` rollback) moves that to a compute dispatch. See the 2026-12-14 GPU ASTC section below.
 - Both renderers complete these sessions without a Vulkan/OpenGL call failure. The newest Vulkan profiling run
   (`game_20261214_000819.log`, with `SSBU_VK_BXSKIP` on) exited early (code 1 after ~89 s), so its numbers are
   treated as a partial profile, **not** as a clean A/B result.
@@ -59,7 +62,11 @@ wall-clock FPS across different routes (the island route diverges between runs �
 | 2026-12-14 16:05 | `game_20261214_160551.log` | Vulkan | clean 150 s (`SSBU_RENDERER=vk` only) | Vulkan headline capture (cross-batch memo on) |
 | 2026-12-14 17:06 | `game_20261214_170659.log` | Vulkan | `SSBU_VK_DRAWPROF=1`, 150 s | Pre-CBNEG profile that sized the kept-path fallthrough cost. Instrumented ≠ shipping |
 | 2026-12-14 17:13 | `game_20261214_171338.log` | Vulkan | `SSBU_VK_DRAWPROF=1 SSBU_VK_CBNEG=2`, 150 s | Alternating-window A/B for the kept-fallthrough negative cache (on in even 300-frame windows, off in odd) |
-| 2026-12-14 17:17 | `game_20261214_171748.log` | Vulkan | clean 150 s (`SSBU_RENDERER=vk` only) | Newest Vulkan headline capture (kept-neg cache on) |
+| 2026-12-14 17:17 | `game_20261214_171748.log` | Vulkan | clean 150 s (`SSBU_RENDERER=vk` only) | Vulkan headline capture (kept-neg cache on) |
+| 2026-12-14 17:39 | `game_20261214_173947.log` | Vulkan | `SSBU_VK_DRAWPROF=1 SSBU_VK_TEXDIAG=1 SSBU_VK_HOLDLOG=1`, 150 s | Software-ASTC baseline profile for the scene-load hitch (per-format TEXDIAG). Instrumented ≠ shipping |
+| 2026-12-14 17:47 | `game_20261214_174724.log` | Vulkan | `SSBU_VK_TEXDIAG=1 SSBU_VK_HOLDLOG=1 SSBU_VK_ACD_CHECK=1`, 150 s | GPU ASTC correctness check: 3,000 levels compared, 0 texels differ |
+| 2026-12-14 17:50 | `game_20261214_175039.log` | Vulkan | `SSBU_VK_DRAWPROF=1 SSBU_VK_TEXDIAG=1 SSBU_VK_HOLDLOG=1`, 150 s | GPU ASTC profile (load-window TEXDIAG/upl comparison) |
+| 2026-12-14 17:54 | `game_20261214_175409.log` | Vulkan | clean 150 s (`SSBU_RENDERER=vk` only) | Newest Vulkan headline capture (GPU ASTC on) |
 
 ## OpenGL results (`game_20261213_234225.log`)
 
@@ -480,6 +487,51 @@ profiling flags, resolution scale 1.00, idle CPU ~7–11% before the run. Steady
 pacelog windows). Menus run at 59.8 fps. The clean windows overlap the previous capture
 (`...160551`: 46.6 @ 2,813, 30.5 @ 4,038) because the island route is not frame-identical between
 runs; the verdict for this change is the same-run A/B above, not the cross-run fps comparison.
+
+## 2026-12-14 — Vulkan GPU ASTC decode (SSBU_VK_GPU_ASTC); scene-load hitch
+
+The rewritten `SSBU_VK_TEXDIAG` (per-format aggregates; the old per-texture table capped at 64 entries and
+filled at boot) sized the scene-load hitch in the software-ASTC baseline profile (`game_20261214_173947.log`).
+Pipeline holds stayed at 0 and the pipelines/shader-module buckets at 0.00 ms, so this was not shader
+compilation on the render thread. It was first-use texture reads: ASTC formats (0x79–0x94, decode 1 on this
+GPU because it exposes no ASTC textures) cost **1,131 ms of reads / 809 ms late** in frames 900–1200 and
+**1,971 ms / 2,025 ms** in frames 1200–1500 (BC reads in the same intervals: 36 ms and 86 ms). Over the
+600–2400 load stretch the at-use upload lines (`nvn_vk_upl`) totalled **4,344 ms**, with 111 frames over
+10 ms, 54 over 20 ms, and frame 983 alone at **378 textures / 248.3 ms**. Image makes were comparatively
+small (tens of ms per interval).
+
+ASTC formats now take decode class 3 when the GPU has no ASTC textures and `SSBU_VK_GPU_ASTC` is on
+(default; `=0` restores the software decoder): `vt_put` copies the ASTC blocks into the stream ring as
+before, `acd_add` queues level parts (splitting levels that exceed the 16 MB texel buffer by block rows),
+and one `astc_decode_vk.comp` dispatch per flush writes RGBA8 texels that are copied into the image levels.
+The queue is flushed at the end of each texture's read in `vt_get2`, as the BC GPU-decode queue is, so the
+texels are in place before the sampling draw. 3D ASTC textures keep the software decoder (the shader is 2D).
+The shader is the Vulkan port of the OpenGL path's `astc_decode.comp` (bindings 0/1/2, level count as a push
+constant), generated by `scripts/gl_shaders.sh` into `runtime/astc_decode_vk_spv.h`.
+
+Validation (`game_20261214_174724.log`, `SSBU_VK_ACD_CHECK=1`): the first **3,000 queued level parts were
+compared against `tex_decode_rgba8` — 0 texels differ.** In the GPU-ASTC profile (`game_20261214_175039.log`)
+the same ASTC reads fall to **47.0 ms** (frames 900–1200) and **19.6 ms** (1200–1500), and the 600–2400
+at-use upload total falls to **225 ms** (2 frames over 10 ms, 1 over 20 ms). The island route is not
+frame-aligned between these runs (the GPU-ASTC profile reaches heavy draws roughly 600 frames earlier), so
+frame-window FPS is not the verdict; the verdict is the per-format read/late times for the ASTC textures
+actually read and the disappearance of the multi-tens-of-ms at-use ASTC frames. Ordinary first-use streaming
+can still spike when a scene first touches ~100 MB of textures (the profile's frame 2941: 87 textures,
+101.9 MB, 99.1 ms at their use) — that is deswizzle/copy work, not ASTC decode. Steady-state DRAWPROF medians
+at frame >= 3000 do not regress (instrumented `all` 3.85 µs/draw in `...175039` vs 4.60 in `...173947`;
+routes differ, so this is a no-regression check, not a precise A/B).
+
+### Newest uninstrumented capture (2026-12-14, GPU ASTC in)
+
+`game_20261214_175409.log`: clean 150 s run (only `SSBU_RENDERER=vk`), pristine save, exit 0, no profiling
+flags, resolution scale 1.00, idle CPU ~6–12% before the run. Steady-state busy windows (start frame >= 2000,
+>= 2,000 draws/frame): **35.9–48.1 fps at 2,696–4,185 draws/frame** — 48.1 @ 2,725; 45.5 @ 2,962; 44.2 @
+2,696; 37.6 @ 4,151; worst 35.9 @ 4,185 (draws/frame from the pacelog windows). Menus run at 59.4 fps. Exit
+totals: 25,494 textures made ahead (1,594 MB, 1,548 ms, at most 18.0 ms after one present); 118,507 made or
+read at their use totalling 2,441 ms; **149,509 ASTC level parts decoded on the GPU in 18,084 dispatches.**
+Against the CBNEG capture the matched windows are in the same range or better (~2,700 draws: 44.2–48.1 fps
+vs 44.4 @ 2,593; ~4,150 draws: 35.9–37.6 vs 32.5 @ 4,172), but the routes differ, so this is recorded as the
+newest headline/no steady-state regression, not a precise fps claim for the change.
 
 ## Caveats
 
