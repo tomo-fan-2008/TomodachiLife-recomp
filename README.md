@@ -20,13 +20,13 @@ RTX 3070, 1280x720, vsync off) are summarized in [docs/RENDERER_PERFORMANCE_LOG.
 | Renderer | Menus (~10 draws/frame) | Busy island (~2,000-5,000 draws/frame) | Log |
 |---|---|---|---|
 | OpenGL | ~59 fps | 50.9-56.9 fps at 2,515-3,216 draws/frame (steady-state windows from frame 3000; worst 50.9 fps at 3,149 sampled draws/frame) | `build/logs/game_20261214_151442.log` |
-| Vulkan | 59.6-60 fps | 30.5-51.5 fps at 2,096-5,164 draws/frame (steady-state windows; worst 30.5 fps at 4,038 draws/frame, busiest windows 36.4-37.9 fps at ~5,100 draws/frame) | `build/logs/game_20261214_160551.log` |
+| Vulkan | 59.8 fps | 32.5-44.4 fps at 2,040-4,172 draws/frame (steady-state windows; worst 32.5 fps at 4,172 draws/frame) | `build/logs/game_20261214_171748.log` |
 
-- At matched draw counts OpenGL delivers roughly **1.2x** Vulkan's busy-scene frame rate at ~2,800
-  draws/frame (54.4 fps OpenGL at 2,759 draws vs 46.6 fps Vulkan at 2,813 draws in the newest clean
+- At matched draw counts OpenGL delivers roughly **1.2x** Vulkan's busy-scene frame rate at ~2,600-2,800
+  draws/frame (54.4 fps OpenGL at 2,759 draws vs 44.4 fps Vulkan at 2,593 draws in the newest clean
   captures); at 4,000+ draws/frame
-  Vulkan falls to 30-38 fps while OpenGL stays above 50. The Vulkan gap is CPU
-  draw-preparation cost per draw (about 4.9-5.1 us/draw instrumented, ~15 ms/frame at 3,000 draws), not GPU
+  Vulkan falls to 32-38 fps while OpenGL stays above 50. The Vulkan gap is CPU
+  draw-preparation cost per draw (about 4.0-5.1 us/draw instrumented depending on scene, ~13-15 ms/frame at 3,000 draws), not GPU
   throughput (GPU work is ~6-8 ms/frame busy; wait-for-GPU is now ~2.4-3.5 ms/frame after submission
   splitting, down from ~12.6 ms). OpenGL's equivalent submit cost is about 2-3 us/draw including in-submit waits (preparation alone
    ~1.8-2.2 us/draw instrumented).
@@ -44,8 +44,11 @@ RTX 3070, 1280x720, vsync off) are summarized in [docs/RENDERER_PERFORMANCE_LOG.
   descriptor sets after their slot's fence (set-0 allocate 0.15 vs 0.24-0.25 us/draw in a same-binary A/B,
   `SSBU_VK_SETRECYCLE=0` rollback) saves another ~0.1 us/draw. A stamp-validated cross-batch sampler
   memo (`SSBU_VK_RESMEMO_XB=0` rollback) converts 0.36 generation-killed misses/draw: textures -13%
-  and total preparation -4% per draw in a same-run alternating-window A/B. Instrumented preparation is
-  now ~4.9-5.1 us/draw in the latest scenes. Busy-scene Vulkan remains well below OpenGL and far from 60 fps
+  and total preparation -4% per draw in a same-run alternating-window A/B. A version-validated
+  negative cache for kept-buffer fallthroughs in `buf_ref` (`SSBU_VK_CBNEG=0` rollback) removes
+  3.79 redundant kept walks/draw: buffers -23% and total preparation -25% per draw in a same-run
+  alternating-window A/B (including knock-ons from fewer landings). Instrumented preparation is
+  now ~4.0 us/draw in that A/B's on-windows. Busy-scene Vulkan remains well below OpenGL and far from 60 fps
   at 3,000+ draws/frame. Remaining targets (`ring_put` streaming, texture resolves, descriptor sets,
   and push descriptors, which need the universal descriptor layout split) are tracked in the plan
   and log above. The OpenGL submit path got the same treatment on 2026-12-14 (cross-batch

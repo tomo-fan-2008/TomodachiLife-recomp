@@ -12,10 +12,10 @@ work plan see [VULKAN_PERFORMANCE_PLAN.md](VULKAN_PERFORMANCE_PLAN.md); for how 
 ## TL;DR
 
 - **Menus / light scenes (10 draws/frame): both renderers run at ~60 fps.** Renderer choice makes no difference here.
-- **Busy island (~2,100–5,200 draws/frame): OpenGL holds ~51–57 fps; Vulkan 30.5–51.5 fps depending on
-  draw count.** At matched ~2,800 draws/frame the gap is roughly **1.2×** (newest captures
-  `game_20261214_151442.log` OpenGL, `game_20261214_160551.log` Vulkan); at 4,000+ draws Vulkan falls to
-  ~30–38 fps while OpenGL stays above 50. Busy OpenGL frames are mostly
+- **Busy island (~2,000–4,200 draws/frame): OpenGL holds ~51–57 fps; Vulkan 32.5–44.4 fps depending on
+  draw count.** At matched ~2,600–2,800 draws/frame the gap is roughly **1.2×** (newest captures
+  `game_20261214_151442.log` OpenGL, `game_20261214_171748.log` Vulkan); at 4,000+ draws Vulkan falls to
+  ~32–38 fps while OpenGL stays above 50. Busy OpenGL frames are mostly
   SyncWait on the game's own work; busy Vulkan frames are CPU draw preparation.
 - **Vulkan is CPU-bound in draw preparation, not GPU-bound.** In the busy Vulkan windows, draw preparation is
   24–30 ms of a 35–40 ms batch replay, while the GPU itself needs only a few milliseconds. The GPU wait counted
@@ -56,7 +56,10 @@ wall-clock FPS across different routes (the island route diverges between runs �
 | 2026-12-14 15:46 | `game_20261214_154610.log` | Vulkan | `SSBU_VK_DRAWPROF=1 SSBU_VK_TEXDIAG=1`, 150 s | Diagnostic profile that sized the sampler-miss cost (pre-XB binary; TEXDIAG tracked no textures — its 64-entry table filled at boot). Instrumented ≠ shipping |
 | 2026-12-14 15:55 / 15:58 | `game_20261214_155542.log` / `game_20261214_155850.log` | Vulkan | `SSBU_VK_DRAWPROF=1`; OFF adds `SSBU_VK_RESMEMO_XB=0` | First XB A/B (separate runs; scenes diverged, superseded by the alternating run below). Both exit 0 |
 | 2026-12-14 16:03 | `game_20261214_160300.log` | Vulkan | `SSBU_VK_DRAWPROF=1 SSBU_VK_RESMEMO_XB=2`, 150 s | Alternating-window A/B for the cross-batch sampler memo (on in even 300-frame windows, off in odd) |
-| 2026-12-14 16:05 | `game_20261214_160551.log` | Vulkan | clean 150 s (`SSBU_RENDERER=vk` only) | Newest Vulkan headline capture (cross-batch memo on) |
+| 2026-12-14 16:05 | `game_20261214_160551.log` | Vulkan | clean 150 s (`SSBU_RENDERER=vk` only) | Vulkan headline capture (cross-batch memo on) |
+| 2026-12-14 17:06 | `game_20261214_170659.log` | Vulkan | `SSBU_VK_DRAWPROF=1`, 150 s | Pre-CBNEG profile that sized the kept-path fallthrough cost. Instrumented ≠ shipping |
+| 2026-12-14 17:13 | `game_20261214_171338.log` | Vulkan | `SSBU_VK_DRAWPROF=1 SSBU_VK_CBNEG=2`, 150 s | Alternating-window A/B for the kept-fallthrough negative cache (on in even 300-frame windows, off in odd) |
+| 2026-12-14 17:17 | `game_20261214_171748.log` | Vulkan | clean 150 s (`SSBU_RENDERER=vk` only) | Newest Vulkan headline capture (kept-neg cache on) |
 
 ## OpenGL results (`game_20261213_234225.log`)
 
@@ -442,6 +445,41 @@ profiling flags, resolution scale 1.00, idle CPU ~7–12% before the run. Steady
 (`...141621`, 36.2–39.8 @ 2,252–2,752) the matched ~2,500–2,800-draw windows improve to
 40.1–46.6 fps, consistent with the ~4% preparation cut; this capture also reaches heavier
 4,000–5,200-draw scenes the old one did not.
+
+## 2026-12-14 — Vulkan kept-fallthrough negative cache (SSBU_VK_CBNEG)
+
+Diagnosis (`game_20261214_170659.log`, profiled, pre-CBNEG binary): buffers was the largest remaining
+segment (2.15 µs/draw). Inside it, `buf_ref`'s pre-ring work cost 0.69 µs/draw over 8.53 calls/draw,
+and the kept-buffer path alone was called 3.64 times/draw — every call ending in `cb_assemble`
+finding nothing to assemble — redoing three walks per repeat (containing search, assemble collect,
+`cb_kept_range`), while ring ranges repeat in-batch (7.8 of 9.7 found). `buf_ref_inner` now caches
+that fallthrough outcome in an 8192-entry direct-mapped table keyed by `(addr, size, align,
+g_cb_epoch, g_cb_landver, g_cb_batch)`: a hit goes straight to `ring_put` (which revalidates the
+copy itself). Kept-state transitions bump the versions (`g_cb_landver` at every kept landing/drop,
+`g_cb_epoch` at `cb_land`/batch start), fallthroughs that synced live buffers are not stored, and
+the live-buffer checks above still run every call, so a dispatch over the range is never hidden.
+`SSBU_VK_CBNEG=0` restores the walks; `=2` is the alternating A/B below.
+
+Alternating-window A/B (`game_20261214_171338.log`, on in even 300-frame windows, off in odd;
+207 on-blocks vs 174 off-blocks at frames >= 2000; samplers/draw, memo misses, ring ranges,
+descriptors and vertex input identical between parities as controls):
+
+- Negative-cache hits **3.79/draw**; `cb_assemble` calls **3.95 → 0.23/draw**; the kept segments
+  (kept-lookup + assemble + kept_range) fall **0.36 → 0.03 µs/draw**; pre-ring **0.73 → 0.30 µs/draw**.
+- `buffers` segment **2.09 → 1.60 µs/draw (−23%)**; total preparation **5.355 → 4.020 µs/draw (−25%)**,
+  including knock-ons in the on windows (fewer landings → fewer `R.gen` bumps: ring bytes copied
+  2,875 → 2,341/draw, `textures` 1.21 → 1.08 µs/draw). No errors, no CB-keep anomalies vs the
+  pre-cache profile (`...170659`).
+
+### Newest uninstrumented capture (2026-12-14, kept-neg cache in)
+
+`game_20261214_171748.log`: clean 150 s run (only `SSBU_RENDERER=vk`), pristine save, exit 0, no
+profiling flags, resolution scale 1.00, idle CPU ~7–11% before the run. Steady-state busy windows
+(start frame >= 2000, >= 2,000 draws/frame): **32.5–44.4 fps at 2,040–4,172 draws/frame** —
+44.4 @ 2,593; 41.6 @ 2,967; 40.8 @ 2,040; 39.6 @ 2,198; worst 32.5 @ 4,172 (draws/frame from the
+pacelog windows). Menus run at 59.8 fps. The clean windows overlap the previous capture
+(`...160551`: 46.6 @ 2,813, 30.5 @ 4,038) because the island route is not frame-identical between
+runs; the verdict for this change is the same-run A/B above, not the cross-run fps comparison.
 
 ## Caveats
 

@@ -2936,6 +2936,7 @@ static void cb_masks(void) {                       /* every recorded dispatch ha
     g_ncdisp = 0;
 }
 static uint32_t g_cb_epoch;
+static uint32_t g_cb_landver;   /* bumped when a kept buffer leaves state 3/4 (lands, starts landing, dropped): validates buf_ref's kept-neg cache (SSBU_VK_CBNEG) */
 /* The live compute buffers (state 1) in index order. cb_inside and cb_overlap used to walk every entry below g_cb_hi for
  * each buffer a draw names (the walk's own note below: 2.5 million entries a frame with four players, 1.9 ms of the render
  * thread); the live entries alone answer the same question, and in the same index order. The list is cleared when the batch
@@ -3012,7 +3013,7 @@ static void cb_kept_land(CB *c, int cause) {
     }
     cg_unguard((int)(c - g_cb));
     cb_keep_back(c, NULL);
-    c->state = 0; c->stale = c->dirty = 0; c->busy = c->touch ? R.serial + 2 : c->kserial; c->touch = 0;      /* touch: a draw of this batch names the buffer (buf_ref): it may be in the command buffer after the one being recorded */
+    c->state = 0; c->stale = c->dirty = 0; c->busy = c->touch ? R.serial + 2 : c->kserial; c->touch = 0; g_cb_landver++;      /* touch: a draw of this batch names the buffer (buf_ref): it may be in the command buffer after the one being recorded */
     g_ck_land[cause]++;
     if (--g_cb_nkept == 0) { g_kept_lo = ~0ull; g_kept_hi = 0; }
     R.gen++;                                       /* guest memory changed */
@@ -3049,14 +3050,14 @@ static void cb_land_start(CB *c) {
     pass_end(); cmd_begin();
     VkBufferCopy r = {0, 0, c->size};
     vkCmdCopyBuffer(R.cmd, c->buf, c->stg, 1, &r);
-    c->state = 4; c->lserial = R.serial + 1;       /* the number the command buffer being recorded gets at its submission */
+    c->state = 4; c->lserial = R.serial + 1; g_cb_landver++;       /* the number the command buffer being recorded gets at its submission */
     g_ck_async++;
 }
 static void cb_land_finish(CB *c) {                /* state 4 and its copy has finished */
     LONG64 t0 = tk();
     cg_unguard((int)(c - g_cb));
     cb_keep_back(c, (const uint8_t *)c->stg_mem.map);
-    c->state = 0; c->stale = c->dirty = 0; c->busy = c->lserial > c->kserial ? c->lserial : c->kserial;
+    c->state = 0; c->stale = c->dirty = 0; c->busy = c->lserial > c->kserial ? c->lserial : c->kserial; g_cb_landver++;
     if (--g_cb_nkept == 0) { g_kept_lo = ~0ull; g_kept_hi = 0; }
     R.gen++;
     { LONG64 dt = tk() - t0; g_tm[1] += dt; g_ck_land_tk += dt; if (dt > g_ck_land_max) g_ck_land_max = dt; }
@@ -3180,7 +3181,7 @@ static void cb_kept_age(void) {                    /* at the start of a batch */
         if (c->state != 3 || ++c->age <= lim) continue;
         if (!c->stale) {                           /* compute never wrote it: guest memory holds the same bytes: nothing to copy */
             cg_unguard(i);
-            c->state = 0; c->dirty = 0; c->busy = c->kserial; g_ck_dropped++;
+            c->state = 0; c->dirty = 0; c->busy = c->kserial; g_ck_dropped++; g_cb_landver++;
             if (--g_cb_nkept == 0) { g_kept_lo = ~0ull; g_kept_hi = 0; }
         } else if (g_cb_async) { g_ck_land[0]++; cb_land_start(c); }
         else cb_kept_land(c, 0);
@@ -3602,8 +3603,26 @@ static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) {
  * alignment the use needs (storage descriptors), 1 = none. Returns 1 when a CB is bound. */
 static LONG64 g_bufref_t, g_bufref_pre_t, g_c2_t, g_kept_iters, g_bufref_n;   /* DRAWPROF: buf_ref work before ring_put, c2_ring, kept-scan length */
 static LONG64 g_br_inside, g_br_overlap, g_br_asm, g_br_sync, g_br_kept, g_br_krange, g_br_inside_n, g_br_overlap_n, g_br_asm_n, g_br_sync_n, g_br_krange_n;   /* DRAWPROF: buf_ref pre-ring segments (independent tk() pairs, not the DPP chain) */
+/* SSBU_VK_CBNEG (default on, =0 off, 2 in-run A/B): buf_ref fallthroughs repeat most of the time (ring ranges found
+ * 7.8 of 9.7 a draw in-batch), and the kept path below redoes three walks per repeat: the containing search, cb_assemble's
+ * collect (3.64 calls a draw, all empty on the island) and cb_kept_range. A fallthrough that reached the ring proved, for
+ * its (addr, size, align), that no kept buffer binds it and nothing overlapping was left unlanded (cb_kept_range landed
+ * what overlapped). Kept-state changes bump g_cb_epoch (cb_land, batch start) or g_cb_landver (a kept buffer lands,
+ * starts landing, or is dropped), and the frozen index belongs to one batch (g_cb_batch): the answer stands until a
+ * version moves. The live checks above still run every call (their own caches are versioned), so a dispatch creating a
+ * live buffer over the range is never hidden; ring_put revalidates the copy itself as always. A fallthrough that synced
+ * live buffers is not stored (conservative). */
+typedef struct { uint64_t addr, size, align; uint32_t epoch, landver, batch; } CbNeg;
+static CbNeg g_cbneg[8192];   /* direct-mapped: entries fully revalidated */
+static LONG64 g_cbneg_hits, g_cbneg_stores;   /* DRAWPROF */
+static int cbneg_on(void) {   /* 1 on (default), 0 off, 2 in-run A/B (off in the odd 300-frame windows) */
+    static int mode = -1;
+    if (mode < 0) { const char *e = getenv("SSBU_VK_CBNEG"); mode = e ? atoi(e) : 1; }
+    return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
+}
 static int buf_ref_inner(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
     LONG64 bt0 = g_dprof > 0 ? tk() : 0;
+    int synced = 0;
     b->zero = 0; b->size = size;
     if (g_cb_bound < 0) g_cb_bound = !(getenv("SSBU_VK_CBBOUND") && !atoi(getenv("SSBU_VK_CBBOUND")));      /* round 16, default 1 (=0: cb_inside / cb_overlap are asked for every range as before): a range outside the bounds of the live buffers cannot be inside or overlap one. Proof of the picture: run p16_h_bf5 (old path + this) = p16_d_bfd (this off), all pixels, three frames. NOTE for picture tests on battle_field: the picture has two forms that alternate with the PRESENTED frame number (17-19 % of the pixels, small differences): compare shots whose "saved at presented frame" numbers have the same parity. */
     if (g_cb_live && (!g_cb_bound || (addr < g_live_hi && addr + size > g_live_lo))) {
@@ -3622,7 +3641,7 @@ static int buf_ref_inner(uint64_t addr, uint64_t size, uint64_t align, BufRef *b
             DPP_ADD(DPP_CB_ASM);
             if (ok) { if (g_dprof > 0) { LONG64 _d = tk() - bt0; g_bufref_pre_t += _d; g_bufref_t += _d; g_bufref_n++; } return 1; }
             _t0 = g_dprof > 0 ? tk() : 0;
-            CB_WHY(c ? CBW_ALIGN : CBW_READ, addr, size); cb_sync();
+            CB_WHY(c ? CBW_ALIGN : CBW_READ, addr, size); cb_sync(); synced = 1;
             if (g_dprof > 0) { g_br_sync += tk() - _t0; g_br_sync_n++; }
         }
     }
@@ -3633,43 +3652,52 @@ static int buf_ref_inner(uint64_t addr, uint64_t size, uint64_t align, BufRef *b
          * memory, up to 19 ms: runs p16_e_bfe / p16t_bf_d). Any other overlap: the buffer lands first. */
         static int on = -1;
         if (on < 0) on = !(getenv("SSBU_VK_CBDRAW") && !atoi(getenv("SSBU_VK_CBDRAW")));
-        LONG64 _t1 = g_dprof > 0 ? tk() : 0;
-        if (on) {
-            int kfound = 0;
-            if (keptidx_on()) {
-                /* sorted by addr (cb_kept_index): only entries starting at or before addr can contain it, and the
-                 * reach prefix ends the walk when nothing earlier reaches addr either. A candidate found written
-                 * is passed over (the old scan stopped): every bound candidate passed its own write check. */
-                int lo = 0, hi = g_kept_n;
-                while (lo < hi) { int mid = (lo + hi) >> 1; if (g_cb[g_kept_idx[mid]].addr <= addr) lo = mid + 1; else hi = mid; }
-                for (int n = lo - 1; n >= 0 && g_kept_reach[n] > addr; n--) {
+        CbNeg *ne = &g_cbneg[(unsigned)(((addr >> 4) ^ (addr >> 13) ^ (size * 0x9E3779B1u)) & 8191)];
+        int neghit = cbneg_on() && ne->addr == addr && ne->size == size && ne->align == align && ne->epoch == g_cb_epoch && ne->landver == g_cb_landver && ne->batch == g_cb_batch;
+        if (g_dprof > 0 && neghit) g_cbneg_hits++;
+        if (!neghit) {
+            LONG64 _t1 = g_dprof > 0 ? tk() : 0;
+            if (on) {
+                int kfound = 0;
+                if (keptidx_on()) {
+                    /* sorted by addr (cb_kept_index): only entries starting at or before addr can contain it, and the
+                     * reach prefix ends the walk when nothing earlier reaches addr either. A candidate found written
+                     * is passed over (the old scan stopped): every bound candidate passed its own write check. */
+                    int lo = 0, hi = g_kept_n;
+                    while (lo < hi) { int mid = (lo + hi) >> 1; if (g_cb[g_kept_idx[mid]].addr <= addr) lo = mid + 1; else hi = mid; }
+                    for (int n = lo - 1; n >= 0 && g_kept_reach[n] > addr; n--) {
+                        CB *k = &g_cb[g_kept_idx[n]];
+                        if (g_dprof > 0) g_kept_iters++;
+                        if (k->state != 3 || addr < k->addr || addr + size > k->addr + k->size || (addr - k->addr) % align) continue;
+                        if (k->wchk != g_cb_batch) { k->wchk = g_cb_batch; k->wrote = (uint8_t)(g_cb_ww > 0 && cb_guest_wrote(k)); }
+                        if (k->wrote) continue;
+                        b->buf = k->buf; b->off = addr - k->addr; k->touch = 1; g_ck_drawn++;
+                        kfound = 1; break;
+                    }
+                } else for (int n = 0; n < g_kept_n; n++) {
                     CB *k = &g_cb[g_kept_idx[n]];
                     if (g_dprof > 0) g_kept_iters++;
                     if (k->state != 3 || addr < k->addr || addr + size > k->addr + k->size || (addr - k->addr) % align) continue;
                     if (k->wchk != g_cb_batch) { k->wchk = g_cb_batch; k->wrote = (uint8_t)(g_cb_ww > 0 && cb_guest_wrote(k)); }
-                    if (k->wrote) continue;
+                    if (k->wrote) break;
                     b->buf = k->buf; b->off = addr - k->addr; k->touch = 1; g_ck_drawn++;
                     kfound = 1; break;
                 }
-            } else for (int n = 0; n < g_kept_n; n++) {
-                CB *k = &g_cb[g_kept_idx[n]];
-                if (g_dprof > 0) g_kept_iters++;
-                if (k->state != 3 || addr < k->addr || addr + size > k->addr + k->size || (addr - k->addr) % align) continue;
-                if (k->wchk != g_cb_batch) { k->wchk = g_cb_batch; k->wrote = (uint8_t)(g_cb_ww > 0 && cb_guest_wrote(k)); }
-                if (k->wrote) break;
-                b->buf = k->buf; b->off = addr - k->addr; k->touch = 1; g_ck_drawn++;
-                kfound = 1; break;
+                if (g_dprof > 0) g_br_kept += tk() - _t1;
+                if (kfound) { if (g_dprof > 0) { LONG64 _d = tk() - bt0; g_bufref_pre_t += _d; g_bufref_t += _d; g_bufref_n++; } return 1; }
+            } else if (g_dprof > 0) g_br_kept += tk() - _t1;
+            _t1 = g_dprof > 0 ? tk() : 0;
+            int ok2 = on && cb_assemble(addr, size, b);
+            if (g_dprof > 0) { g_br_asm += tk() - _t1; if (on) g_br_asm_n++; }
+            if (ok2) { if (g_dprof > 0) { LONG64 _d = tk() - bt0; g_bufref_pre_t += _d; g_bufref_t += _d; g_bufref_n++; } return 1; }
+            _t1 = g_dprof > 0 ? tk() : 0;
+            cb_kept_range(addr, size, 1);
+            if (g_dprof > 0) { g_br_krange += tk() - _t1; g_br_krange_n++; }
+            if (!synced && cbneg_on()) {   /* reached the ring: nothing kept binds or overlaps unlanded any more (versions read now, after the landings above) */
+                ne->addr = addr; ne->size = size; ne->align = align; ne->epoch = g_cb_epoch; ne->landver = g_cb_landver; ne->batch = g_cb_batch;
+                if (g_dprof > 0) g_cbneg_stores++;
             }
-            if (g_dprof > 0) g_br_kept += tk() - _t1;
-            if (kfound) { if (g_dprof > 0) { LONG64 _d = tk() - bt0; g_bufref_pre_t += _d; g_bufref_t += _d; g_bufref_n++; } return 1; }
-        } else if (g_dprof > 0) g_br_kept += tk() - _t1;
-        _t1 = g_dprof > 0 ? tk() : 0;
-        int ok2 = on && cb_assemble(addr, size, b);
-        if (g_dprof > 0) { g_br_asm += tk() - _t1; if (on) g_br_asm_n++; }
-        if (ok2) { if (g_dprof > 0) { LONG64 _d = tk() - bt0; g_bufref_pre_t += _d; g_bufref_t += _d; g_bufref_n++; } return 1; }
-        _t1 = g_dprof > 0 ? tk() : 0;
-        cb_kept_range(addr, size, 1);
-        if (g_dprof > 0) { g_br_krange += tk() - _t1; g_br_krange_n++; }
+        }
     }
     if (g_dprof > 0) g_bufref_pre_t += tk() - bt0;
     DPP_BEG();
@@ -3906,6 +3934,9 @@ static void dprof_draw_done(void) {
     printf("nvn_vk_drawprof:   buf_ref pre-ring split us/draw: inside %.2f (%.2f/draw), overlap %.2f (%.2f), assemble %.2f (%.2f), sync %.2f (%.2f), kept-lookup %.2f, kept_range %.2f (%.2f)\n",
            g_br_inside * us, (double)g_br_inside_n / (double)g_dprof_n, g_br_overlap * us, (double)g_br_overlap_n / (double)g_dprof_n, g_br_asm * us, (double)g_br_asm_n / (double)g_dprof_n, g_br_sync * us, (double)g_br_sync_n / (double)g_dprof_n, g_br_kept * us, g_br_krange * us, (double)g_br_krange_n / (double)g_dprof_n);
     g_br_inside = g_br_overlap = g_br_asm = g_br_sync = g_br_kept = g_br_krange = g_br_inside_n = g_br_overlap_n = g_br_asm_n = g_br_sync_n = g_br_krange_n = 0;
+    printf("nvn_vk_drawprof:   buf_ref kept-neg cache: %.2f hits/draw, %.2f stored/draw\n",
+           (double)g_cbneg_hits / (double)g_dprof_n, (double)g_cbneg_stores / (double)g_dprof_n);
+    g_cbneg_hits = g_cbneg_stores = 0;
     printf("nvn_vk_drawprof:   assemble per draw: loop1 %.2f us, ring_raw %.2f, loop2 %.2f, record %.2f; calls %.2f (early %.2f, l2bail %.2f, empty %.2f, ok %.2f); g_cb_hi %d\n",
            g_asm_l1_t * us, g_asm_raw_t * us, g_asm_l2_t * us, g_asm_rec_t * us, (double)g_asm_calls / (double)g_dprof_n, (double)g_asm_early / (double)g_dprof_n, (double)g_asm_l2bad / (double)g_dprof_n, (double)g_asm_n0 / (double)g_dprof_n, (double)g_asm_ok / (double)g_dprof_n, g_cb_hi);
     g_asm_l1_t = g_asm_raw_t = g_asm_l2_t = g_asm_rec_t = g_asm_calls = g_asm_early = g_asm_l2bad = g_asm_n0 = g_asm_ok = 0;
