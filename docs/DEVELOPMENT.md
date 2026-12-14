@@ -165,6 +165,17 @@ picks this up:
   (driver 621.01) on either renderer, at midday, close up, with 8 and 70 residents. No discards in that scene; the frozen-scene "wrong" counter is 0 there too.
   After 1.0.2 the lazy clear stopped depending on our frame count (`cond_equal`), which removed one way the PC's timing could wipe a target; whether that was
   this flicker is not known until the reporters try it. F12 now works on Vulkan too (pictures, and one `draw:` line a draw).
+- **Fixed (Vulkan): the wishing-fountain wishes menu turned into a blue mask.** The 240x135 thumbnail chain
+  (`SSBU_VK_BDLOG` step dumps: downscale, blur ping-pong, LUT build/apply twice, composite to 1920x1080) was
+  clean until the first LUT apply (73% black there) and pure blue after the second. The LUT build binds its
+  8x8x8 format-0x3f texture eight times in one pass (8 colour attachments, views `lay0+1`..`lay7+1`); Vulkan's
+  `target_view` went through `eview_of`, which forces `lay0=0` for target 2 (the sampled-view rule), so all
+  eight MRT attachments aliased slice 0 and slices 1-7 stayed unwritten. OpenGL was correct because
+  `layered_rt` attaches by the raw guest layer. Fix: slice-mode 3D attachments in `target_view` take the
+  clamped raw `r->view.lay0`. The 3D whole-depth layered eligibility added on the earlier single-draw /
+  `gl_Layer` hypothesis is removed (the LUT draw log shows `glayer vs0 fs0`); the 2D-array layered path stays.
+  Verified on the exploratory island/fountain route: steps 06/08/09 full colour, 0% black and 0% pure blue
+  (`build/logs/game_20261214_222926.log`, dumps preserved in `build/work/flicker/ab_mrtfix_222926/`).
 - **Open: the busiest views (issue #7).** 7,300 draws a frame take the replay and the driver's thread about 15 ms each, and the view changing
   makes hundreds of new framebuffers. Freezes of 0.4-0.75 s came with 20-58 thousand page faults while the render thread waited in the driver.
   It reproduces here: `build/saves/full70` at noon after `Q` (5,000-5,600 draws) runs 20-22 ms a frame with the GPU at 40 %, half resolution is no faster, and the

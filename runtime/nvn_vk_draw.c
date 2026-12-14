@@ -1632,7 +1632,7 @@ static VView *vt_view(VTex *vt, const EView *e, int dim, int attach) {
     if (attach) {
         ci.viewType = VK_IMAGE_VIEW_TYPE_2D; ci.subresourceRange.aspectMask = vt->aspect;
         ci.subresourceRange.baseMipLevel = (uint32_t)e->lvl0; ci.subresourceRange.levelCount = 1; ci.subresourceRange.baseArrayLayer = (uint32_t)e->lay0; ci.subresourceRange.layerCount = 1;      /* 3D: the slice (2D-array compatible image) */
-        if (e->nlay > 1) { ci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY; ci.subresourceRange.layerCount = (uint32_t)e->nlay; }      /* layered rendering: gl_Layer selects the slice (the Tomodachi colour-grade LUT build) */
+        if (e->nlay > 1) { ci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY; ci.subresourceRange.layerCount = (uint32_t)e->nlay; }      /* layered rendering (2D arrays only): gl_Layer selects the slice */
     } else {
         int lay = e->nlay;
         if (dim == DIM_1D || dim == DIM_2D || dim == DIM_3D) lay = 1; else if (dim == DIM_CUBE) lay = 6; else if (dim == DIM_CUBEA) lay -= lay % 6;
@@ -2124,26 +2124,20 @@ static Pipe *pipe_get(const PKey *k, VStage *vs, VStage *fs) {
 #endif
 /* ---------------------------------------------------------------- passes */
 static int target_level(const TargetRef *r) { return (r->view.set & 0x81) == 0x81 ? r->view.lvl0 : 0; }
-/* The layer count this target wants as an attachment: >1 only for a layered draw (a 3D or 2D-array texture bound over
- * several layers, the guest writing gl_Layer per slice), else 1 (the slice at lay0, as always before). Mirrors the
- * OpenGL conditions (layered_rt / tex_view_obj in nvn_gl.c): a format-changing view, samples, a scaled or compressed
- * image keep slices; SSBU_VK_LAYERED=0 restores the slice behaviour everywhere (A/B switch). */
+/* The layer count this target wants as an attachment: >1 only for a layered draw (a 2D-array texture bound over
+ * several layers, the guest writing gl_Layer per slice), else 1 (the slice at lay0). A 3D target is always slices:
+ * NVN binds it per slice (target_view takes the raw guest lay0), and a multi-slice 3D write binds the texture once
+ * per slice in one MRT pass (the wish-menu LUT build: eight attachments lay0..7, its shader never touches gl_Layer).
+ * Mirrors the OpenGL conditions (layered_rt / tex_view_obj in nvn_gl.c): a format-changing view, samples, a scaled
+ * or compressed image keep slices; SSBU_VK_LAYERED=0 restores the slice behaviour everywhere (A/B switch). */
 static int vk_layered_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_LAYERED"); on = !e || atoi(e); } return on; }   /* 0: slice attachments everywhere (A/B switch) */
 static int target_layers_of(const TargetRef *r, VTex *vt) {
     Tex *t = r->tex;
-    int lvl0, lay0, nlay, tot;
+    int lay0, nlay, tot;
     if (!vk_layered_on() || !t || t->dead || !vt || vt->rs || vt->decode || vt->samples > 1) return 1;
     if ((r->view.set & 0x84) == 0x84 && r->view.format && r->view.format != t->b.format) return 1;
-    lvl0 = target_level(r);
-    if (vt->is3d) {
-        Fmt f;
-        if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return 1;      /* a 3D depth target keeps slices */
-        if (!nvn_front_fmt(t->b.format, &f) || f.kind == 4 || !fmt_supported(vt->fmt, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return 1;      /* no 2D_ARRAY_COMPATIBLE_BIT was set for this image (vt_get) */
-        tot = lvl_(vt->d, lvl0);
-        lay0 = (r->view.set & 0x82) == 0x82 ? r->view.lay0 : 0;
-        if (lay0 > 0) return 1;      /* a genuine single slice at an offset keeps slices */
-        nlay = tot;      /* a 3D target bound at layer 0 is bound whole: its view carries no layer range (the wish-menu LUT view is lay0+1, yet one #9245 draw fills every slice through gl_Layer; eview_of likewise forces the whole texture for target 2) */
-    } else {
+    if (vt->is3d) return 1;      /* per-slice binding (see above): never a whole-depth layered attachment */
+    {
         EView e;
         eview_of(t, vt, &r->view, &e);
         if (e.target != 4 && e.target != 6) return 1;      /* 2D arrays only (cubes keep their per-face slices for now) */
@@ -2161,7 +2155,7 @@ static int target_layers_of(const TargetRef *r, VTex *vt) {
 static int target_layers_of_pure(const TargetRef *r) {
     Tex *t = r->tex;
     Fmt f;
-    int ex = 0, dec = 0, lvl0, lay0, nlay, tot, is3d;
+    int ex = 0, dec = 0, lay0, nlay, tot, is3d;
     VkFormat vkfmt;
     VkFlags aspect;
     if (!vk_layered_on() || !t || t->dead) return 1;
@@ -2176,15 +2170,8 @@ static int target_layers_of_pure(const TargetRef *r) {
         (((t->b.target == 1 || t->b.target == 5) && nvn_front_tex_layers(t) == 1) || t->b.target == 4) &&
         !(rs_ui_native() && wintex_is(t)) &&
         (aspect != VK_IMAGE_ASPECT_COLOR_BIT || (f.kind != 4 && fmt_supported(vkfmt, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)))) return 1;   /* vt_get would scale it (vt->rs) */
-    lvl0 = target_level(r);
-    if (is3d) {
-        if (aspect != VK_IMAGE_ASPECT_COLOR_BIT) return 1;
-        if (f.kind == 4 || !fmt_supported(vkfmt, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return 1;
-        tot = lvl_(t->b.depth > 0 ? t->b.depth : 1, lvl0);
-        lay0 = (r->view.set & 0x82) == 0x82 ? r->view.lay0 : 0;
-        if (lay0 > 0) return 1;      /* a genuine single slice at an offset keeps slices */
-        nlay = tot;      /* a 3D target bound at layer 0 is bound whole (see target_layers_of) */
-    } else {
+    if (is3d) return 1;      /* per-slice binding (see target_layers_of): never a whole-depth layered attachment */
+    {
         VTex probe;
         EView e;
         memset(&probe, 0, sizeof probe);
@@ -2202,6 +2189,10 @@ static VkImageView target_view(const TargetRef *r, VTex *vt) {
     eview_of(r->tex, vt, &r->view, &e);
     memset(e.swz, 0, 4); e.nlvl = 1; e.format = r->tex->b.format; e.target = 1; e.dsmode = 0;
     { int nl = R.pass_layers > 1 ? target_layers_of(r, vt) : 1; e.nlay = nl == R.pass_layers ? nl : 1; }      /* layered pass: the array view; anything inconsistent falls back to the slice */
+    if (e.nlay == 1 && vt->is3d && (r->view.set & 0x82) == 0x82) {      /* eview_of forces lay0=0 for 3D (the sampled view); an attachment slice uses the raw guest layer, as GL's layered_rt does: the LUT build binds the 8x8x8 texture 8 times in one MRT pass (lay0..7) and all slices aliased slice 0 */
+        int tot = lvl_(vt->d, e.lvl0), lay0 = r->view.lay0;
+        e.lay0 = lay0 >= 0 && lay0 < tot ? lay0 : 0;
+    }
     if ((r->view.set & 0x84) == 0x84 && r->view.format) e.format = r->view.format;
     return vt_view(vt, &e, -1, 1)->view;
 }

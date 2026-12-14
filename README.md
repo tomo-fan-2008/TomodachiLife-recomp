@@ -60,11 +60,14 @@ RTX 3070, 1280x720, vsync off) are summarized in [docs/RENDERER_PERFORMANCE_LOG.
   stamp-validated arena front-cache, `TOMO_AFRONT=2`): in a same-binary A/B, vertex-buffer
   preparation fell 9-19% per draw with no whole-frame change, because busy OpenGL frames are
   SyncWait-bound rather than preparation-bound (details in the log).
-- Vulkan layered render targets (`SSBU_VK_LAYERED=0` restores the previous slice behaviour): a 3D or 2D-array
-  colour target bound over several layers now gets a layered attachment, so fragments written through
-  `gl_Layer` land in every slice instead of collapsing into slice 0. This targets the wishing-fountain
-  wishes-menu backdrop, which flickered to a blue mask: its 240x135 thumbnail chain builds an 8x8x8
-  colour-grade LUT in a single layered draw, and the slices past the first were left unwritten.
+- Vulkan 3D slice attachments now use the guest layer (`target_view` in `runtime/nvn_vk_draw.c`): `eview_of`
+  forces `lay0=0` for 3D textures (that is the sampled view), so every 3D render-target slice aliased slice 0.
+  The wishing-fountain wishes-menu backdrop flickered to a blue mask for exactly that reason: its 240x135
+  thumbnail chain builds an 8x8x8 colour-grade LUT by binding the same 3D texture eight times in one MRT pass
+  (slices 0-7; the shader never touches `gl_Layer`), so slices 1-7 were left unwritten and the LUT apply read
+  black past slice 0. Slices now attach at the raw guest `lay0`, clamped to the bound mip, as OpenGL's
+  `layered_rt` already did. 2D-array targets bound over several layers still get layered attachments;
+  `SSBU_VK_LAYERED=0` disables those (3D slices are unaffected).
 - Full per-window tables for both renderers, caveats, and how to reproduce a run:
   [docs/RENDERER_PERFORMANCE_LOG.md](docs/RENDERER_PERFORMANCE_LOG.md),
   [docs/VULKAN_PERFORMANCE_PLAN.md](docs/VULKAN_PERFORMANCE_PLAN.md),
