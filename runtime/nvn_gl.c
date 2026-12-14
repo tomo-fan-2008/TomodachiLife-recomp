@@ -7373,6 +7373,30 @@ static volatile uint32_t g_bl_now;                        /* seconds; bl_update 
 static volatile LONG64 g_bl_ins_seq, g_bl_evict_gen;
 uint64_t nvn_front_bl_ins_seq(void) { return (uint64_t)g_bl_ins_seq; }
 uint64_t nvn_front_bl_evict_gen(void) { return (uint64_t)g_bl_evict_gen; }
+/* SSBU_VK_BLBLOOM (default on): a bloom filter of the handles in the table, for nvn_front_bl_scan (Vulkan TEX.B):
+ * bl_find's open-addressing probe over a 3/4-full table costs several random accesses per scanned word (most words
+ * are not handles), while three bit tests in 512 KB reject ~99.8% of them. Membership stays exact: a maybe goes to
+ * bl_find. Bits are set under the exclusive lock in bl_note's insert and rebuilt in bl_evict, so a scan holding the
+ * shared lock never sees a half-updated filter for a handle it could miss. =0: bl_find for every word, as before. */
+#define BL_BLOOM_BITS (1u << 22)
+static uint8_t *g_bl_bloom;
+static int g_bl_bloom_on = -1;
+static int bl_bloom_on(void) { if (g_bl_bloom_on < 0) g_bl_bloom_on = !(getenv("SSBU_VK_BLBLOOM") && !atoi(getenv("SSBU_VK_BLBLOOM"))); return g_bl_bloom_on; }
+static void bl_bloom_add(uint32_t x) {
+    uint32_t h1 = (x * 2654435761u) >> (32 - 22), h2 = ((x ^ (x >> 16)) * 0x85EBCA6Bu) >> (32 - 22), h3 = ((x * 0x27D4EB2Du) + (x >> 13)) >> (32 - 22);
+    g_bl_bloom[h1 >> 3] |= (uint8_t)(1u << (h1 & 7)); g_bl_bloom[h2 >> 3] |= (uint8_t)(1u << (h2 & 7)); g_bl_bloom[h3 >> 3] |= (uint8_t)(1u << (h3 & 7));
+}
+static int bl_bloom_maybe(uint32_t x) {   /* the shared lock held (as in bl_scan), or the filter not built yet: say yes */
+    if (!g_bl_bloom) return 1;
+    uint32_t h1 = (x * 2654435761u) >> (32 - 22), h2 = ((x ^ (x >> 16)) * 0x85EBCA6Bu) >> (32 - 22), h3 = ((x * 0x27D4EB2Du) + (x >> 13)) >> (32 - 22);
+    return (g_bl_bloom[h1 >> 3] >> (h1 & 7) & 1) && (g_bl_bloom[h2 >> 3] >> (h2 & 7) & 1) && (g_bl_bloom[h3 >> 3] >> (h3 & 7) & 1);
+}
+static void bl_bloom_ensure(void) {       /* the exclusive lock held: allocate once and backfill from the table */
+    if (!bl_bloom_on() || g_bl_bloom) return;
+    g_bl_bloom = calloc(BL_BLOOM_BITS / 8, 1);
+    if (!g_bl_bloom) { g_bl_bloom_on = 0; return; }
+    for (int i = 0; i < g_bl_n; i++) bl_bloom_add(g_bl[i].nh);
+}
 static SRWLOCK g_bl_lock = SRWLOCK_INIT;
 static uint32_t g_tgen[1 << 20], g_sgen[1 << 12];       /* bumped by a registration of that texture / sampler id: only its pairs are resolved again */
 static volatile LONG g_pool_gen = 1;
@@ -7395,7 +7419,7 @@ void nvn_front_bl_scan(const uint32_t *w, size_t n, uint32_t *out, int *nout, in
     for (size_t i = 0; i < n && *nout < max && g_bl_n; i++) {
         uint32_t x = w[i];
         int k = 0;
-        if (!x || x == 0xffffffffu) continue;
+        if (!x || x == 0xffffffffu || !bl_bloom_maybe(x)) continue;
         while (k < *nout && out[k] != x) k++;
         if (k == *nout && bl_find(x) >= 0) out[(*nout)++] = x;
     }
@@ -7416,6 +7440,7 @@ static void bl_note(uint32_t nh) {
         g_bl[g_bl_n].nh = nh; g_bl[g_bl_n].gen = 0; g_bl[g_bl_n].slot = k; g_bl[g_bl_n].seen = g_bl_now; g_bl[g_bl_n].gl = 0;
         g_bl_slot[k] = (uint32_t)++g_bl_n;
         InterlockedIncrement64(&g_bl_ins_seq);
+        if (bl_bloom_on()) { bl_bloom_ensure(); if (g_bl_bloom) bl_bloom_add(nh); }
     } else if (!g_bl_slot[k]) { static int nlog; logf_limited(&nlog, 5, "nvn_gl: bindless table full (%d handles): handle %08x samples the dummy\n", g_bl_n, nh); }
     ReleaseSRWLockExclusive(&g_bl_lock);
 }
@@ -7446,6 +7471,10 @@ static int bl_evict(void) {                                  /* how many were dr
         while (g_bl_slot[k]) k = (k + 1) & (BL_SLOTS - 1);
         g_bl_slot[k] = (uint32_t)i + 1; g_bl[i].slot = k;
         if (g_bl[i].gen) { uint32_t *e = up + (size_t)k * 4; e[0] = g_bl[i].nh; e[1] = (uint32_t)g_bl[i].gl; e[2] = (uint32_t)(g_bl[i].gl >> 32); e[3] = 1; }
+    }
+    if (bl_bloom_on()) {   /* the survivors only: dropped handles must not stay as false positives (harmless, but keep the filter tight) */
+        bl_bloom_ensure();
+        if (g_bl_bloom) { memset(g_bl_bloom, 0, BL_BLOOM_BITS / 8); for (int i = 0; i < g_bl_n; i++) bl_bloom_add(g_bl[i].nh); }
     }
     ReleaseSRWLockExclusive(&g_bl_lock);
     glNamedBufferSubData(g_bl_buf, 0, (ptrdiff_t)BL_SLOTS * 16, up);

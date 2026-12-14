@@ -258,6 +258,66 @@ compilation) is excluded as before. At the island's busiest steady draw counts
 (~3,800) Vulkan is at ~36-39 fps vs OpenGL's ~53-58 at similar counts — still
 far from 60 fps at 3,000+ draws/frame (needs prep ≲2-3 us/draw; currently ~5.8).
 
+### 2026-12-14 CPU batch: bounded cb_assemble, bindless bloom, bind skips
+
+Same-binary A/B pair (profiled, pristine saves, idle machine):
+`game_20261214_125749.log` (all on) vs `game_20261214_130050.log`
+(`SSBU_VK_CBASMBOUND=0 SSBU_VK_BLBLOOM=0`). Scenes still diverge between runs, so
+the segment counters below are the evidence, not the raw fps or part totals.
+
+- Bounded `cb_assemble` collect (`SSBU_VK_CBASMBOUND=0` rollback): the first scan
+  walks the live index (state 1) and the frozen sorted kept window (binary search +
+  reach prefix) instead of every slot, gated on no pending buffers and on the
+  kept index still being the frozen one (`g_cb_epoch` unchanged since the freeze).
+  A frozen slot that `cb_new` reuses at a new address is unindexed there
+  (`cb_kept_unindex`), so the sorted order its searches rely on always holds; this
+  also removes the same stale-order hazard for the older `cb_kept_range` /
+  kept-lookup walks. An earlier whole-batch poison flag was measured engaging on
+  only 0.07 of 3.7 calls/draw (the first dispatch of nearly every batch reuses a
+  frozen slot) and was replaced by the unindexing. Loop1 (the collect):
+  **0.35 -> 0.10 us/draw (90 -> 28 ns/call)**, buffers part median 2.30 -> 2.07.
+  Avg live entries at bounded calls: 2.1.
+- Bloom prefilter for `nvn_front_bl_scan` (`SSBU_VK_BLBLOOM=0` rollback): a 4M-bit
+  bloom filter of the bindless table (bits set under the exclusive lock in
+  `bl_note`, rebuilt in `bl_evict`) rejects ~99.8% of scanned words before the
+  `bl_find` probe; membership stays exact. `bl_scan`: **0.35 -> 0.11 us/draw** in
+  the A/B scenes (~14 -> ~3 ns/word; scenes differ in calls/draw, 0.0025 vs 0.0043).
+- Per-pass pipeline-target cache: `pass_begin` computes the `PKey` target formats
+  once (from the same target refs it just `vt_get`s); `pkey_targets` serves the
+  pass from the cache. Invalidated by `pass_end` and by target rebinding (which
+  ends the pass first).
+- Repeat-bind skips (under `SSBU_VK_FASTDRAW`): identical vertex-input
+  descriptions/buffers and an unchanged set-0 set in the same command buffer and
+  recording epoch are not sent again. Invalidated by pass end, command-buffer
+  changes, push-descriptor draws, and the internal draws (stencil clear, menu).
+- Versioned `c2` uploads: `R.c2[s]` writers (SETUNIFORM texture sizes, `bx_scan`
+  candidates) bump a per-stage version only on a real change, so `c2_ring` need
+  not memcmp 1408 bytes at every draw (mismatch still falls back to the memcmp).
+- Sampler memo 4,096 -> 16,384 and CB search caches 256 -> 1,024 entries
+  (direct-mapped, fully revalidated entries; fewer collisions only).
+- Current part medians (instrumented, `game_20261214_125749.log`): stages 0.07,
+  textures 1.10, buffers 2.07, pass+pipe 0.49, vertex input 0.19, descriptors 0.70,
+  push 0.03, all 4.85 us/draw (down from 5.81 in `game_20261214_120806.log`).
+  Textures still spike on real `vt_get` creation on resolve misses (segment:
+  vt_get 0.46-0.90 us/draw); set 0 is allocated/updated per draw (push descriptors
+  remain blocked by the 66-binding universal layout); ring_put remains ~0.65
+  us/draw of probe+copy+timers.
+
+### Newest uninstrumented capture (2026-12-14, CPU batch)
+
+`game_20261214_130455.log`: clean 150 s run, pristine save, exit 0, machine idle
+verified, no DRAWPROF.
+
+Steady-state busy-island windows (start frame >= 2000, >= 2,000 draws/frame):
+**34.5-51.1 fps at 2,128-3,562 draws/frame** (10 windows, median 41.6 fps @ 2,746
+draws; worst 34.5 fps @ 3,562 draws; near 3,000 draws: 38.5-42.2 fps). The ranges
+overlap the previous capture (35.6-48.1 fps) - run-to-run scene variance is larger
+than this batch's ~0.5 us/draw of segment-validated savings at these draw counts,
+so the A/B segments above are the evidence for the batch, not the fps ranges.
+Busy-scene Vulkan is still not at 60 fps: at ~3,000 draws/frame, preparation alone
+is ~15 ms of the 16.7 ms frame budget. Remaining targets are the structural ones
+above (set-0 allocation/push descriptors, texture-resolve creation cost, ring_put).
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS

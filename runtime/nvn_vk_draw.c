@@ -294,6 +294,7 @@ static struct {
     float viewport[4], drange[2], blendc[4], point_size, line_width, polyoff[3];
     int scissor[4], have_viewport, have_scissor, rast_discard, depth_clamp, restart, render_off;
     int ncol; TargetRef col[8], depth; int have_targets;
+    int32_t pk_cfmt[8], pk_dfmt; uint8_t pk_ncolor, pk_samples; int pk_valid;   /* pkey_targets cache for the live pass (pass_begin computes it once) */
     int64_t row_stride, image_stride;
     int dyn_dirty, vi_dirty, dyn3_dirty, dyn3_samples;      /* dyn3: the extended-dynamic-state-3 group (blend, masks, polygon mode, multisample) */
     void *pipe_bound;
@@ -312,7 +313,7 @@ static void pass_end_at(int line) {
     if (!R.in_pass) return;
     if (g_pe_on < 0) g_pe_on = getenv("SSBU_VK_PASSWHY") && atoi(getenv("SSBU_VK_PASSWHY"));
     if (g_pe_on && line > 0 && line < 8192) g_pe_n[R.pass_w <= 4 && R.pass_h <= 4 ? 0 : 1][line]++;
-    vkCmdEndRendering(R.cmd); R.in_pass = 0; CKPT_OP("pass end (w, h)", 0, R.pass_w, R.pass_h, 0); probe_pass(); bc_rt_flush();
+    vkCmdEndRendering(R.cmd); R.in_pass = 0; R.pk_valid = 0; R.vi_dirty = 1; CKPT_OP("pass end (w, h)", 0, R.pass_w, R.pass_h, 0); probe_pass(); bc_rt_flush();
 }
 #define pass_end() pass_end_at(__LINE__)
 static void pass_why_report(void) {
@@ -399,6 +400,7 @@ static void slot_wait(Slot *s) {
 static void garbage_collect(void);
 /* A slot's descriptor sets remain valid until that slot's fence is waited and its pools reset. */
 static uint64_t g_tset_gen[NSLOT] = {1, 1, 1, 1, 1, 1, 1, 1};
+static uint64_t g_cmd_epoch = 1;   /* bumped by cmd_begin: validates same-command-buffer bind caches across slot reuse */
 static int g_tset_used[NSLOT], g_tset_list_used[NSLOT];
 static int g_bset_used[NSLOT], g_bset_list_used[NSLOT];   /* set 0's cache (g_bset, below), reset with the pools in cmd_begin */
 static void cmd_begin(void) {
@@ -413,7 +415,7 @@ static void cmd_begin(void) {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VKC(vkResetCommandBuffer(s->cmd, 0));
     VKC(vkBeginCommandBuffer(s->cmd, &bi));
-    R.cmd = s->cmd; R.recording = 1; R.in_pass = 0; R.pipe_bound = NULL; R.dyn_dirty = R.vi_dirty = 1;
+    R.cmd = s->cmd; R.recording = 1; R.in_pass = 0; R.pk_valid = 0; R.pipe_bound = NULL; R.dyn_dirty = R.vi_dirty = 1; g_cmd_epoch++;
     if (g_ts_on < 0) {
         g_ts_on = getenv("SSBU_VK_GPUTIME") && atoi(getenv("SSBU_VK_GPUTIME")) && V.props.limits.timestampComputeAndGraphics;
         if (g_ts_on) { VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = NSLOT * 2; VKC(vkCreateQueryPool(V.device, &qi, NULL, &g_ts_pool)); }
@@ -480,10 +482,15 @@ static uint64_t ring_raw(const void *p, uint64_t n) {
  * again while its words are the same; ring bytes stay as written until the ring wraps. */
 static uint64_t g_c2_last[6][176], g_c2_off[6];
 static LONG64 g_c2_wraps[6] = {-1, -1, -1, -1, -1, -1};
+/* The version is bumped by the only writers of R.c2[s] (the texture-size words in the SETUNIFORM replay and
+ * bx_scan's candidate words) when they actually change a word, so the common case need not memcmp 1408 bytes
+ * at every draw. A version mismatch still falls back to the memcmp: identical bytes adopt the new version. */
+static uint32_t g_c2_ver[6] = {1, 1, 1, 1, 1, 1}, g_c2_seen[6];
 static uint64_t c2_ring(int s) {
-    if (g_c2_wraps[s] == R.ring_wraps && !memcmp(g_c2_last[s], R.c2[s], sizeof R.c2[s])) return g_c2_off[s];
+    if (g_c2_wraps[s] == R.ring_wraps && g_c2_seen[s] == g_c2_ver[s]) return g_c2_off[s];
+    if (g_c2_wraps[s] == R.ring_wraps && !memcmp(g_c2_last[s], R.c2[s], sizeof R.c2[s])) { g_c2_seen[s] = g_c2_ver[s]; return g_c2_off[s]; }
     uint64_t off = ring_raw(R.c2[s], sizeof R.c2[s]);
-    memcpy(g_c2_last[s], R.c2[s], sizeof R.c2[s]); g_c2_off[s] = off; g_c2_wraps[s] = R.ring_wraps;
+    memcpy(g_c2_last[s], R.c2[s], sizeof R.c2[s]); g_c2_off[s] = off; g_c2_wraps[s] = R.ring_wraps; g_c2_seen[s] = g_c2_ver[s];
     return off;
 }
 static int g_dprof;                                /* SSBU_VK_DRAWPROF (draw_prepare): also the stream ring's part of it */
@@ -1833,6 +1840,7 @@ typedef struct { uint32_t vs, fs, chanmask, sample_mask; int32_t cfmt[8], dfmt; 
 typedef struct Pipe { PKey k; VkPipeline p; VkPipelineLayout layout; VkDescriptorSetLayout dl[2]; int nb[2], push0; VStage *vs, *fs; struct Pipe *next; } Pipe;
 static Pipe *g_pipes[1024];
 static void pkey_targets(PKey *k);
+static int pkey_targets_of(PKey *k, int ncol, const TargetRef *col, const TargetRef *depth);
 static VkBlendFactor blend_factor(unsigned f) {
     static const uint8_t m[9] = {VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
                                  VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_SRC_ALPHA_SATURATE};
@@ -2130,6 +2138,10 @@ static int pass_begin(void) {
     CKPT_OP("pass begin (first colour view, w, h, colour count)", ca[0].imageView, w, h, R.ncol);
     vkCmdBeginRendering(R.cmd, &ri);
     R.in_pass = 1; R.pass_w = w; R.pass_h = h;
+    {   /* pkey_targets would otherwise recompute the target formats (tex_vkfmt included) at every draw of the pass */
+        PKey pk; memset(&pk, 0, sizeof pk); pkey_targets_of(&pk, R.ncol, R.col, &R.depth);
+        memcpy(R.pk_cfmt, pk.cfmt, sizeof R.pk_cfmt); R.pk_dfmt = pk.dfmt; R.pk_ncolor = pk.ncolor; R.pk_samples = pk.samples; R.pk_valid = 1;
+    }
     return 1;
 }
 
@@ -2378,6 +2390,10 @@ static void resolve_stage(int s, VStage *v) {     /* every sampler of the stage;
 }
 static int resmemo_on(void);
 static int bx_cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? -1 : x > y; }
+static void bx_c2_publish(int s, const uint32_t *h) {   /* the candidate words of R.c2[s]: bump its version only on a real change */
+    uint32_t *c2w = (uint32_t *)R.c2[s] + 224;
+    if (memcmp(c2w, h, sizeof g_bx[s])) { memcpy(c2w, h, sizeof g_bx[s]); g_c2_ver[s]++; }
+}
 static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindless handles in the stage's constant buffers are its candidates (MX_BX, sorted: the shader searches them) */
     static uint32_t words[16384], tmp[MX_BX + 1];
     uint32_t *c2w = (uint32_t *)R.c2[s] + 224;
@@ -2414,7 +2430,7 @@ static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindl
             const int ranges_match = me->v == v && me->np == np && !memcmp(me->a, a, sizeof a[0] * (size_t)np) && !memcmp(me->z, z, sizeof z[0] * (size_t)np);
             if (ranges_match && me->gen == R.gen) {
                 if (g_dprof > 0) { g_bx_hit++; g_bx_memo_t += tk() - _bt0; }
-                memcpy(g_bx[s], me->h, sizeof me->h); memcpy(c2w, me->h, sizeof me->h);
+                memcpy(g_bx[s], me->h, sizeof me->h); bx_c2_publish(s, me->h);
                 g_bx_n[s] = me->n;
                 return;
             }
@@ -2425,7 +2441,7 @@ static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindl
                 if (ok) {
                     if (g_dprof > 0) { g_bx_wwhit++; g_bx_memo_t += tk() - _bt0; }
                     me->gen = R.gen;
-                    memcpy(g_bx[s], me->h, sizeof me->h); memcpy(c2w, me->h, sizeof me->h);
+                    memcpy(g_bx[s], me->h, sizeof me->h); bx_c2_publish(s, me->h);
                     g_bx_n[s] = me->n;
                     return;
                 }
@@ -2472,7 +2488,8 @@ static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindl
     }
     if (m > MX_BX || n == MX_BX) { static int said; if (!said++) printf("nvn_vk: a TEX.B draw has %d or more bindless handles in its constant buffers: only %d can be sampled\n", MX_BX, MX_BX); }
     qsort(g_bx[s], (size_t)n, sizeof g_bx[s][0], bx_cmp);
-    for (int k = 0; k < MX_BX; k++) { if (k >= n) g_bx[s][k] = 0xffffffffu; c2w[k] = g_bx[s][k]; }
+    for (int k = n; k < MX_BX; k++) g_bx[s][k] = 0xffffffffu;
+    bx_c2_publish(s, g_bx[s]);
     g_bx_n[s] = n;
     if (me) { memcpy(me->h, c2w, sizeof me->h); me->n = n; me->gen = R.gen; }
 }
@@ -2481,7 +2498,7 @@ static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindl
  * texture's checks, its view list, the sampler's hash, for every sampler of every draw: 13 % of the render thread with 70 Miis).
  * SSBU_VK_RESMEMO=0 off, 2 in-run A/B (off in the odd 300-frame windows); also bx_scan's memo. */
 typedef struct { uint64_t nh; const void *tp, *sp; Tex *t; VTex *vt; VkImageView view; VkSampler smp; VkImageLayout layout; uint64_t view_id; uint32_t gen; int dim; } RsMemo;
-static RsMemo g_rsm[4096];
+static RsMemo g_rsm[16384];   /* direct-mapped: a bigger table only reduces collisions (entries are fully revalidated) */
 static int resmemo_on(void) {
     static int mode = -1;
     if (mode < 0) mode = getenv("SSBU_VK_RESMEMO") ? atoi(getenv("SSBU_VK_RESMEMO")) : 1;
@@ -2501,7 +2518,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
     const uint64_t rm_nh = u >= 128 ? (g_bx_force != 0xffffffffu ? g_bx_force : 0) : u < 32 ? R.nvn_tex[s][u] : 0;
     RsMemo *rm = NULL;
     if (rm_nh && !D.has_ckpt && resmemo_on()) {
-        rm = &g_rsm[((rm_nh * 0x9E3779B97F4A7C15ULL) >> 52) ^ (unsigned)v->smp[i].dim];
+        rm = &g_rsm[((rm_nh * 0x9E3779B97F4A7C15ULL) >> 50) ^ (unsigned)v->smp[i].dim];
         if (rm->gen == R.gen && rm->nh == rm_nh && rm->dim == (int)v->smp[i].dim && rm->tp == R.tpool && rm->sp == R.spool && rm->vt->layout == rm->layout && !rm->t->alias_from && R.depth.tex != rm->t) {
             int at = 0;
             for (int k = 0; k < R.ncol; k++) at |= R.col[k].tex == rm->t;
@@ -2979,14 +2996,18 @@ static void cb_landing_poll(void) {                /* at the start of a batch: l
  * bounds that are exact at the start of the batch. */
 static int16_t g_kept_idx[256];
 static int g_kept_n;
+static uint8_t g_kept_member[256];        /* slots in the frozen index above: cb_new reusing one at a new address unindexes it first (cb_kept_unindex), so the index stays sorted */
+static uint32_t g_kept_epoch;             /* g_cb_epoch at the freeze: a mid-batch cb_land (epoch bump) may have kept buffers the index does not list */
 static uint64_t g_kept_reach[256];   /* SSBU_VK_CBKEPTIDX (default on): g_kept_idx sorted by addr (cb_kept_index, once a batch); reach[n] = furthest end among entries 0..n, so buf_ref's scan (nvn_vk_draw.c buf_ref_inner) binary-searches instead of walking the whole list (~250 iterations a draw on the island). SSBU_VK_CBKEPTIDX=0: index order, linear scan, as before. */
 static int keptidx_on(void) { static int on = -1; if (on < 0) on = !(getenv("SSBU_VK_CBKEPTIDX") && !atoi(getenv("SSBU_VK_CBKEPTIDX"))); return on; }
 static int kept_addr_cmp(const void *a, const void *b) { uint64_t x = g_cb[*(const int16_t *)a].addr, y = g_cb[*(const int16_t *)b].addr; return x < y ? -1 : x > y; }
 static void cb_kept_index(void) {
     g_kept_n = 0; g_kept_lo = ~0ull; g_kept_hi = 0;
+    g_kept_epoch = g_cb_epoch; memset(g_kept_member, 0, sizeof g_kept_member);
     if (!g_cb_nkept) return;
     for (int i = 0; i < 256; i++) {
         if (g_cb[i].state < 3) continue;
+        g_kept_member[i] = 1;
         g_kept_idx[g_kept_n++] = (int16_t)i;
         if (g_cb[i].addr < g_kept_lo) g_kept_lo = g_cb[i].addr;
         if (g_cb[i].addr + g_cb[i].size > g_kept_hi) g_kept_hi = g_cb[i].addr + g_cb[i].size;
@@ -2995,6 +3016,25 @@ static void cb_kept_index(void) {
         if (g_kept_n > 1) qsort(g_kept_idx, (size_t)g_kept_n, sizeof g_kept_idx[0], kept_addr_cmp);
         uint64_t reach = 0;
         for (int n = 0; n < g_kept_n; n++) { uint64_t e = g_cb[g_kept_idx[n]].addr + g_cb[g_kept_idx[n]].size; if (e > reach) reach = e; g_kept_reach[n] = reach; }
+    }
+}
+/* cb_new is about to give a frozen-index slot a new address (it landed mid-batch first): take it out of the index
+ * (and rebuild the reach suffix) so the order the binary searches rely on stays sorted. The slot's new buffer is
+ * live, which the live walk sees; the index only ever shrinks during a batch. Rare (once per reused slot a batch),
+ * and cb_new's own victim search already walks all 256 slots. */
+static void cb_kept_unindex(int slot) {
+    if (!g_kept_member[slot]) return;
+    g_kept_member[slot] = 0;
+    int pos = -1;
+    for (int m = 0; m < g_kept_n; m++) if (g_kept_idx[m] == slot) { pos = m; break; }
+    if (pos < 0) return;
+    for (int m = pos; m + 1 < g_kept_n; m++) g_kept_idx[m] = g_kept_idx[m + 1];
+    g_kept_n--;
+    uint64_t reach = pos ? g_kept_reach[pos - 1] : 0;
+    for (int m = pos; m < g_kept_n; m++) {
+        uint64_t e = g_cb[g_kept_idx[m]].addr + g_cb[g_kept_idx[m]].size;
+        if (e > reach) reach = e;
+        g_kept_reach[m] = reach;
     }
 }
 static void cb_kept_range(uint64_t addr, uint64_t size, int cause) {
@@ -3211,8 +3251,8 @@ static int g_cb_hi, g_cb_scan = -1, g_cb_bound = -1;
  * and still containing/overlapping), so a mutated entry falls back to the walk. A cached miss (c == NULL) is exact under
  * the same version: only an addition could turn it into a hit, and additions bump the version. */
 typedef struct { uint64_t addr, size; uint32_t ver; CB *c; } CbCache;
-static CbCache g_cbin[256], g_cbov[256];
-static unsigned cb_cache_slot(uint64_t addr, uint64_t size) { return (unsigned)(((addr >> 4) ^ (addr >> 13) ^ (size * 0x9E3779B1u)) & 255); }
+static CbCache g_cbin[1024], g_cbov[1024];   /* direct-mapped: a larger table only reduces collisions (entries are version-checked) */
+static unsigned cb_cache_slot(uint64_t addr, uint64_t size) { return (unsigned)(((addr >> 4) ^ (addr >> 13) ^ (size * 0x9E3779B1u)) & 1023); }
 static CB *cb_inside(uint64_t addr, uint64_t size) {
     if (g_cb_scan && cb_liveidx_on()) {
         CbCache *e = &g_cbin[cb_cache_slot(addr, size)];
@@ -3332,6 +3372,7 @@ static CB *cb_new(uint64_t addr, uint64_t size) {
         VKC(vkBindBufferMemory(V.device, c->buf, c->mem.mem, c->mem.off));
         R.cb_made++;
     }
+    cb_kept_unindex((int)(c - g_cb));   /* a frozen-index slot at a new address: its order in g_kept_idx would no longer sort */
     c->addr = addr; c->size = size; c->state = 1; c->dirty = 0;
     cb_live_add((int)(c - g_cb));
     if (addr < g_live_lo) g_live_lo = addr;
@@ -3360,7 +3401,38 @@ typedef struct { uint64_t off, size; int zero; VkBuffer buf; } BufRef;
  * without the CPU reading device memory, and the buffers stay kept. Not when one of them is pending, landing, or kept
  * with a write of the game into its range: the old path then. */
 static LONG64 g_asm_l1_t, g_asm_raw_t, g_asm_l2_t, g_asm_rec_t, g_asm_calls, g_asm_early, g_asm_l2bad, g_asm_n0, g_asm_ok;   /* DRAWPROF: cb_assemble segments + outcomes */
+static LONG64 g_asm_bnd, g_asm_fb_off, g_asm_fb_pend, g_asm_fb_epoch, g_asm_livesum;   /* DRAWPROF: bounded-collect engagement + fallback reasons */
 static int g_cb_asm = -1;
+/* SSBU_VK_CBASMBOUND (default on): cb_assemble's collect without walking every slot. During a batch the only
+ * overlapping buffers that can be assembled from are the live ones (g_live_idx, slot order) and the kept/landing
+ * ones frozen in the sorted batch-start index (g_kept_idx/g_kept_reach, address order): the pending set is empty
+ * for the whole replay (cb_batch_start lands or keeps it before the first draw, split submits do not move CB
+ * states, and a buffer becomes kept only at a batch start), so the caller gates on !g_cb_pending, on the kept
+ * index still being the frozen one (g_cb_epoch unchanged since the freeze: a mid-batch cb_land bumped it and may
+ * have kept buffers the index does not list; a frozen slot cb_new reuses at a new address is unindexed there, so
+ * the order holds); any ring wrap falls back to the full rescan. The collected set is the old scan's; slot order is restored because the
+ * GPU copies are in command order. Returns -1 when the old scan would bail (landing, or kept with a guest write). */
+static int cb_asm_collect(uint64_t addr, uint64_t size, int16_t *idx) {
+    int n = 0;
+    for (int k = 0; k < g_live_n; k++) {
+        CB *c = &g_cb[g_live_idx[k]];
+        if (c->state == 1 && addr < c->addr + c->size && c->addr < addr + size) idx[n++] = (int16_t)g_live_idx[k];
+    }
+    if (g_cb_nkept && addr < g_kept_hi && addr + size > g_kept_lo) {
+        int lo = 0, hi = g_kept_n;
+        while (lo < hi) { int mid = (lo + hi) >> 1; if (g_cb[g_kept_idx[mid]].addr < addr + size) lo = mid + 1; else hi = mid; }
+        for (int m = lo - 1; m >= 0 && g_kept_reach[m] > addr; m--) {
+            CB *c = &g_cb[g_kept_idx[m]];
+            if (c->state < 3 || !(addr < c->addr + c->size && c->addr < addr + size)) continue;
+            if (c->state == 4) return -1;
+            if (c->wchk != g_cb_batch) { c->wchk = g_cb_batch; c->wrote = (uint8_t)(g_cb_ww > 0 && cb_guest_wrote(c)); }
+            if (c->wrote) return -1;
+            idx[n++] = g_kept_idx[m];
+        }
+    }
+    for (int a = 1; a < n; a++) { int16_t v = idx[a]; int b = a - 1; while (b >= 0 && idx[b] > v) { idx[b + 1] = idx[b]; b--; } idx[b + 1] = v; }
+    return n;
+}
 static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) {
     LONG64 a0 = g_dprof > 0 ? tk() : 0;
     if (g_dprof > 0) g_asm_calls++;
@@ -3371,9 +3443,21 @@ static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) {
      * with no overlap at all the streamed copy would only be thrown away (the caller streams the range itself). */
     static int asm2 = -1;
     if (asm2 < 0) asm2 = !(getenv("SSBU_VK_CBASM2") && !atoi(getenv("SSBU_VK_CBASM2")));
+    static int asmbound = -1;
+    if (asmbound < 0) asmbound = !(getenv("SSBU_VK_CBASMBOUND") && !atoi(getenv("SSBU_VK_CBASMBOUND")));
+    const int bounded = asm2 && asmbound && keptidx_on() && cb_liveidx_on() && !g_cb_pending && g_cb_epoch == g_kept_epoch;
+    if (g_dprof > 0) {
+        if (bounded) { g_asm_bnd++; g_asm_livesum += g_live_n; }
+        else if (!(asm2 && asmbound && keptidx_on() && cb_liveidx_on())) g_asm_fb_off++;
+        else if (g_cb_pending) g_asm_fb_pend++;
+        else g_asm_fb_epoch++;
+    }
     static int16_t idx[256];
     int n = 0;
-    for (int i = 0; i < g_cb_hi; i++) {                /* first, without side effects: can it be done? */
+    if (bounded) {
+        n = cb_asm_collect(addr, size, idx);
+        if (n < 0) { if (g_dprof > 0) { g_asm_l1_t += tk() - a0; g_asm_early++; } return 0; }
+    } else for (int i = 0; i < g_cb_hi; i++) {                /* first, without side effects: can it be done? */
         CB *c = &g_cb[i];
         if (!c->state || !(addr < c->addr + c->size && c->addr < addr + size)) continue;
         if (c->state == 2 || c->state == 4) { if (g_dprof > 0) { g_asm_l1_t += tk() - a0; g_asm_early++; } return 0; }
@@ -3733,6 +3817,10 @@ static void dprof_draw_done(void) {
     printf("nvn_vk_drawprof:   assemble per draw: loop1 %.2f us, ring_raw %.2f, loop2 %.2f, record %.2f; calls %.2f (early %.2f, l2bail %.2f, empty %.2f, ok %.2f); g_cb_hi %d\n",
            g_asm_l1_t * us, g_asm_raw_t * us, g_asm_l2_t * us, g_asm_rec_t * us, (double)g_asm_calls / (double)g_dprof_n, (double)g_asm_early / (double)g_dprof_n, (double)g_asm_l2bad / (double)g_dprof_n, (double)g_asm_n0 / (double)g_dprof_n, (double)g_asm_ok / (double)g_dprof_n, g_cb_hi);
     g_asm_l1_t = g_asm_raw_t = g_asm_l2_t = g_asm_rec_t = g_asm_calls = g_asm_early = g_asm_l2bad = g_asm_n0 = g_asm_ok = 0;
+    printf("nvn_vk_drawprof:   assemble bounded per draw: taken %.2f, fallback off %.2f pending %.2f epoch %.2f, avg live %.1f\n",
+           (double)g_asm_bnd / (double)g_dprof_n, (double)g_asm_fb_off / (double)g_dprof_n, (double)g_asm_fb_pend / (double)g_dprof_n, (double)g_asm_fb_epoch / (double)g_dprof_n,
+           g_asm_bnd ? (double)g_asm_livesum / (double)g_asm_bnd : 0);
+    g_asm_bnd = g_asm_fb_off = g_asm_fb_pend = g_asm_fb_epoch = g_asm_livesum = 0;
     { static int tkdone; if (!tkdone) { tkdone = 1; LONG64 a = tk(), b; for (int i = 0; i < 200000; i++) b = tk(); b = tk(); printf("nvn_vk_drawprof:   tk() costs %.1f ns per call\n", (double)(b - a) * us * (double)g_dprof_n * 1000.0 / 200000.0); } }
     memset(g_dprof_t, 0, sizeof g_dprof_t); g_dprof_n = 0; g_dprof_snap = g_dprof_copy = g_dprof_bytes = g_dprof_hits = g_dprof_puts = g_dprof_kept = g_dprof_fast = 0;
     g_dprof_cbq = g_dprof_cbit = g_dprof_cbold = 0;
@@ -3756,6 +3844,23 @@ static VkCommandBuffer g_fd_cmd;                   /* the command buffer g_fd_se
 static uint64_t g_fd_gen;
 static int g_fd_slot = -1;
 static VStage *g_fd_vs, *g_fd_fs;
+/* Repeat-bind skips (SSBU_VK_FASTDRAW): the vertex-input descriptions and buffers the last draw set, and the set-0
+ * set it bound. Both are pure command-buffer state: a hit requires the same command buffer in the same recording
+ * epoch (cmd_begin bumps g_cmd_epoch), no vi_dirty/pass-end disturbance for the vertex input, and identical arrays. */
+static VkVertexInputBindingDescription2EXT g_vi_bd[17];
+static VkVertexInputAttributeDescription2EXT g_vi_ad[16];
+static VkBuffer g_vi_vb[17];
+static VkDeviceSize g_vi_vo[17];
+static uint32_t g_vi_nb, g_vi_na;
+static VkCommandBuffer g_vi_cmd;
+static uint64_t g_vi_epoch;
+static int g_vi_valid;
+static VkDescriptorSet g_b0_set;
+static VkDescriptorSetLayout g_b0_dl;
+static VkPipelineLayout g_b0_layout;
+static VkCommandBuffer g_b0_cmd;
+static uint64_t g_b0_epoch;
+static int g_b0_valid;
 /* F12 (vk_present2): one line a draw: its target, programs and the fragment stage's bound textures (memory addresses: what stays the same between frames) */
 static int g_flk_log;
 static void flk_log_draw(void) {
@@ -3963,13 +4068,24 @@ static int draw_prepare(unsigned prim) {
             for (uint32_t i = 0; i < na; i++) if (ad[i].binding == 16) ad[i].binding = nb;
             vb[nb] = R.zero; vo[nb] = 65536; nb++;
         }
-        if (!D.has_vids) {                         /* MAC2 / V_novids: the layout is the pipeline's (vi_key); only the strides are given here */
-            VkDeviceSize vst[17];
-            for (uint32_t i = 0; i < nb; i++) vst[i] = bd[i].stride;
-            if (nb) vkCmdBindVertexBuffers2(R.cmd, 0, nb, vb, vo, NULL, vst);
-        } else {
-        vkCmdSetVertexInputEXT(R.cmd, nb, bd, na, ad);
-        if (nb) vkCmdBindVertexBuffers(R.cmd, 0, nb, vb, vo);
+        {   /* the same descriptions and buffers as the draw before, in this command buffer: not sent again */
+            const int vi_same = fast && g_vi_valid && !R.vi_dirty && g_vi_cmd == R.cmd && g_vi_epoch == g_cmd_epoch && g_vi_nb == nb && g_vi_na == na &&
+                                !memcmp(g_vi_bd, bd, sizeof bd[0] * nb) && !memcmp(g_vi_ad, ad, sizeof ad[0] * na) &&
+                                !memcmp(g_vi_vb, vb, sizeof vb[0] * nb) && !memcmp(g_vi_vo, vo, sizeof vo[0] * nb);
+            if (!vi_same) {
+                if (!D.has_vids) {                         /* MAC2 / V_novids: the layout is the pipeline's (vi_key); only the strides are given here */
+                    VkDeviceSize vst[17];
+                    for (uint32_t i = 0; i < nb; i++) vst[i] = bd[i].stride;
+                    if (nb) vkCmdBindVertexBuffers2(R.cmd, 0, nb, vb, vo, NULL, vst);
+                } else {
+                    vkCmdSetVertexInputEXT(R.cmd, nb, bd, na, ad);
+                    if (nb) vkCmdBindVertexBuffers(R.cmd, 0, nb, vb, vo);
+                }
+                memcpy(g_vi_bd, bd, sizeof bd[0] * nb); memcpy(g_vi_ad, ad, sizeof ad[0] * na);
+                memcpy(g_vi_vb, vb, sizeof vb[0] * nb); memcpy(g_vi_vo, vo, sizeof vo[0] * nb);
+                g_vi_nb = nb; g_vi_na = na; g_vi_cmd = R.cmd; g_vi_epoch = g_cmd_epoch; g_vi_valid = 1;
+            }
+            R.vi_dirty = 0;
         }
     }
     DPROF(4);
@@ -4030,7 +4146,10 @@ static int draw_prepare(unsigned prim) {
         if (cached) {
             DPP_ADD(DPP_DESC_S0WRITE);
             DPP_BEG();
-            vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL);
+            if (!(fast && g_b0_valid && g_b0_cmd == R.cmd && g_b0_epoch == g_cmd_epoch && g_b0_set == sets[0] && g_b0_dl == p->dl[0] && g_b0_layout == p->layout)) {
+                vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL);
+                g_b0_set = sets[0]; g_b0_dl = p->dl[0]; g_b0_layout = p->layout; g_b0_cmd = R.cmd; g_b0_epoch = g_cmd_epoch; g_b0_valid = 1;
+            }
             R.sets_reused++;
             DPP_ADD(DPP_DESC_S0SEND);
         } else {
@@ -4050,9 +4169,10 @@ static int draw_prepare(unsigned prim) {
         }
         DPP_ADD(DPP_DESC_S0WRITE);
         DPP_BEG();
-        if (p->push0) { if (nw) vkCmdPushDescriptorSetKHR(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, (uint32_t)nw, w); }
+        if (p->push0) { if (nw) vkCmdPushDescriptorSetKHR(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, (uint32_t)nw, w); g_b0_valid = 0; }
         else if (sets[0]) {
             vkUpdateDescriptorSets(V.device, (uint32_t)nw, w, 0, NULL); vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL);
+            g_b0_set = sets[0]; g_b0_dl = p->dl[0]; g_b0_layout = p->layout; g_b0_cmd = R.cmd; g_b0_epoch = g_cmd_epoch; g_b0_valid = 1;
             if (bset0 && bslot < 2048 && ncur <= 80 && g_bset_used[R.cur] < 1500 && g_bset_list_used[R.cur] + ncur <= (int)(sizeof g_bset_list[R.cur] / sizeof g_bset_list[R.cur][0])) {
                 g_bset[R.cur][bslot].key = bkey; g_bset[R.cur][bslot].set = sets[0]; g_bset[R.cur][bslot].gen = g_tset_gen[R.cur]; g_bset[R.cur][bslot].dl = p->dl[0]; g_bset[R.cur][bslot].n = ncur; g_bset[R.cur][bslot].off = g_bset_list_used[R.cur];
                 memcpy(&g_bset_list[R.cur][g_bset_list_used[R.cur]], cur, sizeof cur[0] * (size_t)ncur);
@@ -4137,7 +4257,13 @@ static int pkey_targets_of(PKey *k, int ncol, const TargetRef *col, const Target
     if (depth->tex) { VTex *vt = depth->tex->vk; if (!vt) all = 0; else { k->dfmt = (int32_t)vt->fmt; k->samples = (uint8_t)vt->samples; } }
     return all;
 }
-static void pkey_targets(PKey *k) { pkey_targets_of(k, R.ncol, R.col, &R.depth); }
+static void pkey_targets(PKey *k) {
+    if (R.in_pass && R.pk_valid) {   /* computed once by pass_begin from the same target refs */
+        k->ncolor = R.pk_ncolor; k->samples = R.pk_samples; k->dfmt = R.pk_dfmt; memcpy(k->cfmt, R.pk_cfmt, sizeof k->cfmt);
+        return;
+    }
+    pkey_targets_of(k, R.ncol, R.col, &R.depth);
+}
 #if 0   /* session 3's form */
 static void pkey_targets(PKey *k) {
     k->ncolor = (uint8_t)R.ncol; k->samples = 1;
@@ -4186,7 +4312,7 @@ static void stencil_clear_masked(uint32_t mask, uint32_t value, int sx, int sy, 
     if (D.has_vids)                                /* without it the pipeline has no vertex input (layout number 0 / an all-zero layout in the key) */
     vkCmdSetVertexInputEXT(R.cmd, 0, NULL, 0, NULL);
     vkCmdDraw(R.cmd, 3, 1, 0, 0);
-    R.pipe_bound = NULL; R.dyn_dirty = 1;
+    R.pipe_bound = NULL; R.dyn_dirty = 1; R.vi_dirty = 1; g_vi_valid = 0; g_b0_valid = 0;   /* the vertex input and the bound pipeline are ours now */
 }
 
 /* ---------------------------------------------------------------- copies */
@@ -4564,7 +4690,7 @@ static void exec(const Cmd *m, int depth) {
                 if (((nf >= 1 && nf <= 0x30) || (nf >= 0x6D && nf <= 0x78)) && (k == 2 || k == 3 || k == 7 || k == 8 || k == 10 || k == 11)) isint = k == 3 || k == 8 || k == 11 ? 2 : 1;
                 if (nf == 0x3E) isint = 1;
             }
-            memcpy(&R.c2[stage][48 + 2 * u], dims, 16);
+            { uint64_t *cd = &R.c2[stage][48 + 2 * u]; if (memcmp(cd, dims, 16)) { memcpy(cd, dims, 16); g_c2_ver[stage]++; } }
             R.tex_int[stage] = (R.tex_int[stage] & ~(1u << u)) | ((uint32_t)(isint != 0) << u);
             R.tex_sint[stage] = (R.tex_sint[stage] & ~(1u << u)) | ((uint32_t)(isint == 2) << u);
         }
