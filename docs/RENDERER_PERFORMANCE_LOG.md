@@ -12,9 +12,10 @@ work plan see [VULKAN_PERFORMANCE_PLAN.md](VULKAN_PERFORMANCE_PLAN.md); for how 
 ## TL;DR
 
 - **Menus / light scenes (10 draws/frame): both renderers run at ~60 fps.** Renderer choice makes no difference here.
-- **Busy island (~2,500–4,500 draws/frame): OpenGL holds ~51–57 fps; Vulkan 36–40 fps.**
-  That is roughly a **1.4× frame-time gap** at matched draw counts (newest captures
-  `game_20261214_151442.log` OpenGL, `game_20261214_141621.log` Vulkan). Busy OpenGL frames are mostly
+- **Busy island (~2,100–5,200 draws/frame): OpenGL holds ~51–57 fps; Vulkan 30.5–51.5 fps depending on
+  draw count.** At matched ~2,800 draws/frame the gap is roughly **1.2×** (newest captures
+  `game_20261214_151442.log` OpenGL, `game_20261214_160551.log` Vulkan); at 4,000+ draws Vulkan falls to
+  ~30–38 fps while OpenGL stays above 50. Busy OpenGL frames are mostly
   SyncWait on the game's own work; busy Vulkan frames are CPU draw preparation.
 - **Vulkan is CPU-bound in draw preparation, not GPU-bound.** In the busy Vulkan windows, draw preparation is
   24–30 ms of a 35–40 ms batch replay, while the GPU itself needs only a few milliseconds. The GPU wait counted
@@ -52,6 +53,10 @@ wall-clock FPS across different routes (the island route diverges between runs �
 | 2026-12-14 14:46 | `game_20261214_144602.log` | OpenGL | `TOMO_PF_DETAIL=1 TOMO_PREPPROF=1 SSBU_GLSTATS=1`, 150 s | Diagnostic profile behind the OpenGL submit-path cuts below. Instrumented ≠ shipping |
 | 2026-12-14 14:59 / 15:02 | `game_20261214_145937.log` / `game_20261214_150243.log` | OpenGL | same flags; OFF run adds `TOMO_HMEMO=2 TOMO_AFRONT=2 TOMO_TEXDIRTY=0` | Same-binary A/B for the handle memo, texture-table dirty skip and arena front-cache |
 | 2026-12-14 15:14 | `game_20261214_151442.log` | OpenGL | clean 150 s, no profiling flags | Newest OpenGL headline capture. Draws/frame sampled from frame lines (no GLSTATS) |
+| 2026-12-14 15:46 | `game_20261214_154610.log` | Vulkan | `SSBU_VK_DRAWPROF=1 SSBU_VK_TEXDIAG=1`, 150 s | Diagnostic profile that sized the sampler-miss cost (pre-XB binary; TEXDIAG tracked no textures — its 64-entry table filled at boot). Instrumented ≠ shipping |
+| 2026-12-14 15:55 / 15:58 | `game_20261214_155542.log` / `game_20261214_155850.log` | Vulkan | `SSBU_VK_DRAWPROF=1`; OFF adds `SSBU_VK_RESMEMO_XB=0` | First XB A/B (separate runs; scenes diverged, superseded by the alternating run below). Both exit 0 |
+| 2026-12-14 16:03 | `game_20261214_160300.log` | Vulkan | `SSBU_VK_DRAWPROF=1 SSBU_VK_RESMEMO_XB=2`, 150 s | Alternating-window A/B for the cross-batch sampler memo (on in even 300-frame windows, off in odd) |
+| 2026-12-14 16:05 | `game_20261214_160551.log` | Vulkan | clean 150 s (`SSBU_RENDERER=vk` only) | Newest Vulkan headline capture (cross-batch memo on) |
 
 ## OpenGL results (`game_20261213_234225.log`)
 
@@ -404,6 +409,39 @@ Steady-state busy-island windows (start frame >= 3000, sampled >= 2,000 draws/fr
 frame 4200..4500). Busy OpenGL is still not a flat 60: frames alternate the game's minimum
 interval 1 and ≈2 under the host's `frame_rate = auto` fallback, and SyncWait spins while the GPU
 finishes the previous interval-2 frame. Menus/boot (~4 draws/frame) run at ≈59 fps in this capture.
+
+## 2026-12-14 — Vulkan cross-batch sampler memo (SSBU_VK_RESMEMO_XB)
+
+Diagnosis (`game_20261214_154610.log`, profiled): 7.2 samplers/draw, 6.8 served by the batch memo —
+but `R.gen` bumps at every guest write, so 0.34–0.39 misses/draw remained and each cost ~1.8 µs
+(`vt_get`'s first `tex_changed` look dominating). `resolve_sampler`'s memo now also hits across
+generations when the entry was stamp-kept at the fill and still validates: same pool Tex/View/
+sampler params, same `VTex` (layout transitioned back to the stored sampled one if it moved, as the
+miss path does), not a pass target/alias/dirty/decoding, and the texture pages' newest write stamp
+has not passed the fill's — the `bx_scan` `SSBU_VK_BXWW` rule for one texture. A fill whose stamp
+probe was not trusted yet stores the global stamp counter, which any later-stamped write also
+passes. `SSBU_VK_RESMEMO_XB=0` restores generation-only hits; `=2` is the alternating A/B below.
+A hit refreshes `gen`, so repeats in the batch take the generation fast path.
+
+Alternating-window A/B (`game_20261214_160300.log`, XB on in even 300-frame windows, off in odd;
+145 on-blocks vs 144 off-blocks at frames >= 2000; buffers and descriptors identical between
+parities, 2.16 and 0.66 µs/draw, as controls):
+
+- Cross-batch hits **0.36/draw** (cost 0.17 µs/draw); misses fall **0.50 → 0.10/draw**.
+- `textures` segment **1.145 → 1.000 µs/draw (−13%)**; total preparation **5.115 → 4.910 µs/draw (−4%)**.
+- `vt_get` within misses 0.18 → 0.09 µs/draw. The earlier separate-run A/B (`...155542` / `...155850`)
+  was scene-confounded (median 2,900 vs 4,000 draws/frame) and is not used for the verdict.
+
+### Newest uninstrumented capture (2026-12-14, cross-batch memo in)
+
+`game_20261214_160551.log`: clean 150 s run (only `SSBU_RENDERER=vk`), pristine save, exit 0, no
+profiling flags, resolution scale 1.00, idle CPU ~7–12% before the run. Steady-state busy windows
+(start frame >= 2000, >= 2,000 draws/frame): **30.5–51.5 fps at 2,096–5,164 draws/frame** —
+51.5 @ 2,096; 46.6 @ 2,813; 40.1 @ 2,531; 37.9 @ 5,012; 36.4 @ 5,164; worst 30.5 @ 4,038
+(draws/frame from the pacelog windows). Menus run at 59.6–60.0 fps. Against the previous capture
+(`...141621`, 36.2–39.8 @ 2,252–2,752) the matched ~2,500–2,800-draw windows improve to
+40.1–46.6 fps, consistent with the ~4% preparation cut; this capture also reaches heavier
+4,000–5,200-draw scenes the old one did not.
 
 ## Caveats
 

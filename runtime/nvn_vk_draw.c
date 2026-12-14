@@ -2545,15 +2545,29 @@ static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindl
 /* Most draws sample textures a draw before them sampled: within a batch (R.gen) a handle's view and sampler stay what they were
  * while its image is in the same layout and is no target of the pass (resolve_sampler: a look in the pool under its lock, the
  * texture's checks, its view list, the sampler's hash, for every sampler of every draw: 13 % of the render thread with 70 Miis).
- * SSBU_VK_RESMEMO=0 off, 2 in-run A/B (off in the odd 300-frame windows); also bx_scan's memo. */
-typedef struct { uint64_t nh; const void *tp, *sp; Tex *t; VTex *vt; VkImageView view; VkSampler smp; VkImageLayout layout; uint64_t view_id; uint32_t gen; int dim; } RsMemo;
+ * SSBU_VK_RESMEMO=0 off, 2 in-run A/B (off in the odd 300-frame windows); also bx_scan's memo.
+ * SSBU_VK_RESMEMO_XB (default on, =0 off): R.gen bumps at every guest write, so a gen-only hit almost never survives into the
+ * next batch (0.39 misses a draw at ~1.8 us each on the island, mostly vt_get's first tex_changed look). An entry whose texture
+ * was stamp-kept at the fill (nvn_front_range_keep != 0, taken after vt_get synced it) also hits across generations while the
+ * pool still resolves the handle to the same Tex, View and sampler params, the image is still the same VTex (its layout is
+ * transitioned back to the stored sampled one if it moved, as the miss path does), the texture is no pass target, alias,
+ * dirty or decoding, and its pages' newest write stamp has not passed the fill's (bx_scan's SSBU_VK_BXWW rule, for one
+ * texture; a fill whose stamp probe was not trusted yet stores the global stamp counter, which any later-stamped write also
+ * passes). A hit refreshes gen, so repeats in the batch take the gen fast path. */
+typedef struct { uint64_t nh; const void *tp, *sp; Tex *t; VTex *vt; VkImageView view; VkSampler smp; VkImageLayout layout; uint64_t view_id; uint64_t stamp; View pview; SamplerParams spm; int has_sp; uint32_t gen; int dim; } RsMemo;
 static RsMemo g_rsm[16384];   /* direct-mapped: a bigger table only reduces collisions (entries are fully revalidated) */
 static int resmemo_on(void) {
     static int mode = -1;
     if (mode < 0) mode = getenv("SSBU_VK_RESMEMO") ? atoi(getenv("SSBU_VK_RESMEMO")) : 1;
     return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
 }
+static int resmemo_xb(void) {   /* 1 on (default), 0 off, 2 in-run A/B (off in the odd 300-frame windows, as SSBU_VK_RESMEMO=2) */
+    static int mode = -1;
+    if (mode < 0) { const char *e = getenv("SSBU_VK_RESMEMO_XB"); mode = e ? atoi(e) : 1; }
+    return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
+}
 static LONG64 g_res_hit_t, g_res_miss_t, g_res_handle_t, g_res_miss_n;   /* DRAWPROF: memo hit vs miss cost in resolve_sampler */
+static LONG64 g_res_xb_t, g_res_xb_n;   /* DRAWPROF: cross-batch (SSBU_VK_RESMEMO_XB) hits */
 static LONG64 g_res_vtget_t, g_res_eview_t, g_res_layout_t, g_res_view_t, g_res_smp_t, g_res_out_store, g_res_out_ok, g_res_out_shadow, g_res_out_dummy, g_res_out_none;   /* DRAWPROF: miss-path segments + outcomes */
 static LONG64 g_pre_texb_t, g_pre_bx_t;   /* DRAWPROF: textures-window pre segments (stage_texb, bx_scan) */
 static LONG64 g_tex_pre_t, g_tex_post_t;   /* DRAWPROF: textures window before/after resolve_stage */
@@ -2572,6 +2586,23 @@ static void resolve_sampler(int s, VStage *v, int i) {
             int at = 0;
             for (int k = 0; k < R.ncol; k++) at |= R.col[k].tex == rm->t;
             if (!at) { g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_dtex[g_ndtex].id = rm->view_id; g_ndtex++; if (g_dprof > 0) { g_dprof_smp_hit++; g_res_hit_t += tk() - rt0; } return; }
+        } else if (resmemo_xb() && rm->stamp && rm->nh == rm_nh && rm->dim == (int)v->smp[i].dim && rm->tp == R.tpool && rm->sp == R.spool && rm->t && rm->vt) {
+            Tex *xt = NULL; View xv; SamplerParams xs;
+            int xr = u >= 128 ? (g_bx_force != 0xffffffffu ? nvn_front_handle(R.tpool, R.spool, g_bx_force, &xt, &xv, &xs) : 0)
+                              : u < 32 ? nvn_front_handle(R.tpool, R.spool, R.nvn_tex[s][u], &xt, &xv, &xs) : 0;
+            int at = xt && R.depth.tex == xt;
+            for (int k = 0; xt && !at && k < R.ncol; k++) at |= R.col[k].tex == xt;
+            if ((xr & 1) && xt == rm->t && !memcmp(&xv, &rm->pview, sizeof xv) && ((xr & 2) != 0) == rm->has_sp && (!rm->has_sp || !memcmp(&xs, &rm->spm, sizeof xs)) &&
+                xt->vk == rm->vt && rm->vt->t == xt && !xt->alias_from && !xt->dirty && !xt->dec_pending && !at && xt->mem && xt->data_size) {
+                uint64_t now = nvn_front_range_keep((uint64_t)(uintptr_t)xt->mem, xt->data_size);
+                if (now && now <= rm->stamp) {
+                    if (rm->vt->layout != rm->layout) vt_layout(rm->vt, rm->layout);   /* as the miss path: the stored layout is the sampled one (not attached, above) */
+                    rm->gen = R.gen;
+                    g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_dtex[g_ndtex].id = rm->view_id; g_ndtex++;
+                    if (g_dprof > 0) { g_dprof_smp_hit++; g_res_hit_t += tk() - rt0; g_res_xb_n++; g_res_xb_t += tk() - rt0; }
+                    return;
+                }
+            }
         }
     }
     LONG64 ht0 = g_dprof > 0 ? tk() : 0;
@@ -2629,6 +2660,13 @@ static void resolve_sampler(int s, VStage *v, int i) {
                 if (g_dprof > 0) g_res_out_store++;
                 if (r & 2) { _mt = g_dprof > 0 ? tk() : 0; g_dtex[g_ndtex].smp = sampler_get(&sp); if (g_dprof > 0) g_res_smp_t += tk() - _mt; }
                 rm->nh = rm_nh; rm->tp = R.tpool; rm->sp = R.spool; rm->t = t; rm->vt = vt; rm->view = g_dtex[g_ndtex].view; rm->smp = g_dtex[g_ndtex].smp; rm->layout = vt->layout; rm->view_id = g_dtex[g_ndtex].id; rm->gen = R.gen; rm->dim = dim;
+                rm->pview = view; rm->has_sp = (r & 2) != 0; if (r & 2) rm->spm = sp;
+                {   /* after vt_get synced it: a later guest write stamps higher. keep==0 here (chunk not trusted yet) stores the
+                     * global stamp counter instead: a write stamped after the fill (whenever its scan applies it) passes it at the
+                     * validation, while the validation's own keep==0 (never watched) still misses. */
+                    uint64_t k = resmemo_xb() && t->mem && t->data_size ? nvn_front_range_keep((uint64_t)(uintptr_t)t->mem, t->data_size) : 0;
+                    rm->stamp = k ? k : resmemo_xb() && t->mem && t->data_size ? nvn_front_ww_stamp() : 0;
+                }
                 g_ndtex++;
                 if (g_dprof > 0) g_res_miss_t += tk() - rt0;
                 return;
@@ -3826,8 +3864,8 @@ static void dprof_draw_done(void) {
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
     double us = 1e6 / (double)fq.QuadPart / (double)g_dprof_n, all = 0;
     for (int i = 0; i < 7; i++) all += (double)g_dprof_t[i] * us;
-    printf("nvn_vk_drawprof: us per draw over %lld draws: stages %.2f, textures %.2f, buffers %.2f, pass+pipeline %.2f, vertex input %.2f, descriptors %.2f, push constants %.2f; all %.2f\n",
-           (long long)g_dprof_n, g_dprof_t[0] * us, g_dprof_t[1] * us, g_dprof_t[2] * us, g_dprof_t[3] * us, g_dprof_t[4] * us, g_dprof_t[5] * us, g_dprof_t[6] * us, all);
+    printf("nvn_vk_drawprof: us per draw over %lld draws: stages %.2f, textures %.2f, buffers %.2f, pass+pipeline %.2f, vertex input %.2f, descriptors %.2f, push constants %.2f; all %.2f (frame %lld)\n",
+           (long long)g_dprof_n, g_dprof_t[0] * us, g_dprof_t[1] * us, g_dprof_t[2] * us, g_dprof_t[3] * us, g_dprof_t[4] * us, g_dprof_t[5] * us, g_dprof_t[6] * us, all, (long long)nvn_front_frame_next());
     printf("nvn_vk_drawprof:   inside: tex bx_scan %.2f + resolve %.2f; buffers set-up %.2f (of it ring_put %.2f), cb_assemble %.2f, vertex streams %.2f; pass targets %.2f, pipeline look-up %.2f, pass begin %.2f; set 0 allocate %.2f, build %.2f, send %.2f; set 1 look-up %.2f, make %.2f\n",
            g_dpp[DPP_TEXT_BX] * us, g_dpp[DPP_TEXT_RES] * us, g_dpp[DPP_BUF_REF] * us, g_dpp[DPP_RING_PUT] * us, g_dpp[DPP_CB_ASM] * us, g_dpp[DPP_VBUF] * us,
            g_dpp[DPP_PASS_TGT] * us, g_dpp[DPP_PASS_GET] * us, g_dpp[DPP_PASS_BEGIN] * us,
@@ -3847,6 +3885,9 @@ static void dprof_draw_done(void) {
     printf("nvn_vk_drawprof:   sampler resolve: memo hits %.2f us/draw, misses %.2f/draw costing %.2f us/draw (of it nvn_front_handle %.2f); textures window pre %.2f post %.2f\n",
            g_res_hit_t * us, (double)g_res_miss_n / (double)g_dprof_n, g_res_miss_t * us, g_res_handle_t * us, g_tex_pre_t * us, g_tex_post_t * us);
     g_res_hit_t = g_res_miss_t = g_res_handle_t = g_res_miss_n = 0; g_tex_pre_t = g_tex_post_t = 0;
+    printf("nvn_vk_drawprof:   resolve cross-batch memo: %.2f hits/draw costing %.2f us/draw\n",
+           (double)g_res_xb_n / (double)g_dprof_n, g_res_xb_t * us);
+    g_res_xb_n = g_res_xb_t = 0;
     printf("nvn_vk_drawprof:   resolve miss split us/draw: vt_get %.2f, eview %.2f, layout %.2f, view %.2f, sampler %.2f; outcomes/draw ok %.2f (stored %.2f), shadow %.3f, dummy %.3f, none %.2f\n",
            g_res_vtget_t * us, g_res_eview_t * us, g_res_layout_t * us, g_res_view_t * us, g_res_smp_t * us, (double)g_res_out_ok / (double)g_dprof_n, (double)g_res_out_store / (double)g_dprof_n, (double)g_res_out_shadow / (double)g_dprof_n, (double)g_res_out_dummy / (double)g_dprof_n, (double)g_res_out_none / (double)g_dprof_n);
     g_res_vtget_t = g_res_eview_t = g_res_layout_t = g_res_view_t = g_res_smp_t = g_res_out_store = g_res_out_ok = g_res_out_shadow = g_res_out_dummy = g_res_out_none = 0;
