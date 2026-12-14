@@ -1246,11 +1246,32 @@ uint64_t nvn_front_mem_newest(const void *p, size_t n) { return ww_newest(p, n);
 /* nvn_vk_draw.c ring_put, as arena_put_slow here: the range's newest write stamp, its chunks asked for at every scan from now
  * on. 0 = do not keep it: not write-watched, or a chunk the scan applied last did not ask for yet (a scan requested before
  * the chunk was marked says nothing about it: what the game wrote there would be missed for a batch). */
+/* ww_chunk_mark + ww_chunk_trusted in one probe loop per chunk (the same outcomes: a chunk found is used at the
+ * applied scan and trusted only when a scan asked for it before that one; a chunk inserted now is not trusted
+ * until a scan that asked for it has been applied). ring_put asks this ~2-3 times a draw. */
+static int ww_chunk_mark_trusted(uint64_t addr, uint64_t size) {
+    int trusted = 1;
+    for (uint64_t ch = addr >> WW_CHUNK_SHIFT, last = (addr + size - 1) >> WW_CHUNK_SHIFT; ch <= last; ch++) {
+        unsigned h = (unsigned)((ch * 0x9E3779B97F4A7C15ULL) >> 50);
+        for (;; h = (h + 1) & ((1u << 14) - 1)) {
+            if (g_wwc_set[h].chunk == ch) { g_wwc_set[h].used = g_wws_applied; if (g_wwc_set[h].asked >= g_wws_applied) trusted = 0; break; }
+            if (g_wwc_set[h].chunk) continue;
+            if (g_wwc_n >= (1u << 13)) { trusted = 0; break; }     /* (16 GB of chunks: the full scan below takes over, as in ww_chunk_mark) */
+            g_wwc_set[h].chunk = ch; g_wwc_set[h].asked = g_wws_asked; g_wwc_set[h].used = g_wws_applied;
+            AcquireSRWLockExclusive(&g_wwc_lock);
+            if (g_wwc_n == g_wwc_cap) { g_wwc_cap = g_wwc_cap ? g_wwc_cap * 2 : 256; g_wwc = realloc(g_wwc, g_wwc_cap * sizeof *g_wwc); }
+            g_wwc[g_wwc_n++] = ch; g_wwc_sorted = 0;
+            ReleaseSRWLockExclusive(&g_wwc_lock);
+            trusted = 0;      /* asked at the latest scan request, which no applied scan has covered yet */
+            break;
+        }
+    }
+    return trusted;
+}
 uint64_t nvn_front_range_keep(uint64_t addr, uint64_t size) {
     uint64_t now = ww_range_stamp(addr, size, 0);
     if (!now) return 0;
-    ww_chunk_mark(addr, size);
-    return ww_chunk_trusted(addr, size) ? now : 0;
+    return ww_chunk_mark_trusted(addr, size) ? now : 0;
 }
 uint64_t nvn_front_ww_stamp(void) { return g_ww_stamp; }      /* a write stamped later gets a larger one */
 void nvn_front_ww_note(uint64_t addr, uint64_t size) { ww_note(addr, size); }      /* the render thread wrote guest memory */
@@ -1461,10 +1482,21 @@ static GLuint twin_copy(Tex *t, uint64_t key) {   /* the GL texture copied from,
  * submission, ww_scan_apply stamps them at the batch start), table lookups: no GetWriteWatch call of its own, which cost
  * about 12 us a texture on the render thread (1 ms a frame on the island, 2-4 ms at the title: 370-660 checks). The
  * first look asks itself and marks the chunks. TOMO_TEX_WWSCAN=0: every look asks, as before. */
+static LONG64 g_tc_ww_t, g_tc_stripes_t, g_tc_hash_t, g_tc_calls, g_tc_checked, g_tc_syscall, g_tc_fast;   /* SSBU_TEXPROF: nvn_front_tex_changed segments */
+static int g_tc_on = -1;
+static int tc_on(void) { if (g_tc_on < 0) g_tc_on = getenv("SSBU_TEXPROF") && atoi(getenv("SSBU_TEXPROF")); return g_tc_on; }
+void nvn_front_texprof_dump(void) {
+    if (!tc_on()) return;
+    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); double ms = 1000.0 / (double)fq.QuadPart;
+    printf("nvn_front_texprof: tex_changed calls %lld (checked-skip %lld), ww-walk %.3f ms (syscall %lld, stamp-fast %lld), stripes %.3f ms, hash %.3f ms\n",
+           (long long)g_tc_calls, (long long)g_tc_checked, (double)g_tc_ww_t * ms, (long long)g_tc_syscall, (long long)g_tc_fast, (double)g_tc_stripes_t * ms, (double)g_tc_hash_t * ms);
+    g_tc_ww_t = g_tc_stripes_t = g_tc_hash_t = g_tc_calls = g_tc_checked = g_tc_syscall = g_tc_fast = 0;
+}
 static uint64_t tex_ww_newest(Tex *t, const uint8_t *src) {
     static int on = -1;
     if (on < 0) on = !(getenv("TOMO_TEX_WWSCAN") && getenv("TOMO_TEX_WWSCAN")[0] == '0');
-    if (on && t->ww_marked && !g_wws_sync && ww_chunk_trusted((uint64_t)(uintptr_t)src, t->data_size)) { uint64_t s = ww_range_stamp((uint64_t)(uintptr_t)src, t->data_size, t->uploaded && !t->dirty && t->ww_hashed ? t->ww_seen : 0); if (s) return s; }
+    if (on && t->ww_marked && !g_wws_sync && ww_chunk_trusted((uint64_t)(uintptr_t)src, t->data_size)) { uint64_t s = ww_range_stamp((uint64_t)(uintptr_t)src, t->data_size, t->uploaded && !t->dirty && t->ww_hashed ? t->ww_seen : 0); if (s) { if (tc_on()) g_tc_fast++; return s; } }
+    if (tc_on()) g_tc_syscall++;
     uint64_t r = ww_newest(src, t->data_size);
     if (on && r && !g_wws_sync && !t->b.packaged) { ww_chunk_mark((uint64_t)(uintptr_t)src, t->data_size); t->ww_marked = 1; }
     return r;
@@ -10426,7 +10458,8 @@ static int tex_stripes_changed(Tex *t, const uint8_t *src, const Fmt *f, int wat
 /* The decision of tex_sync without its OpenGL calls (the same rule, the same fields of Tex). */
 int nvn_front_tex_changed(Tex *t) {
     Fmt f;
-    if (t->checked == g_serial) return 0;
+    if (t->checked == g_serial) { if (tc_on()) g_tc_checked++; return 0; }
+    if (tc_on()) g_tc_calls++;
     t->checked = g_serial;
     const uint8_t *src = tex_source(t);
     if ((t->gpu_written && !t->cb_landed) || !src || t->b.samples > 1 || !fmt_get(t->b.format, &f) || (f.kind >= 1 && f.kind <= 3)) return 0;
@@ -10434,7 +10467,9 @@ int nvn_front_tex_changed(Tex *t) {
     if (!t->b.packaged && t->limit && src + t->data_size > t->limit) return 0;
     if (t->b.packaged && t->uploaded) return 0;
     LONG64 pf0 = pf_now();
+    LONG64 tc0 = tc_on() ? pf_now() : 0;
     uint64_t newest = tex_ww_newest(t, src);      /* table lookups once its chunks are in the scan: no system call per texture */
+    if (tc_on()) g_tc_ww_t += pf_now() - tc0;
     if (newest) {
         if (t->uploaded && !t->dirty && t->ww_hashed && newest <= t->ww_seen) { g_ww_clean++; pf_add(PF_TEXHASH, pf0); return 0; }
         t->ww_seen = newest;
@@ -10446,9 +10481,13 @@ int nvn_front_tex_changed(Tex *t) {
          * One that did change (a glyph atlas, say) is looked at every time from then on. */
         if (t->uploaded && !t->dirty && t->cold_skip) { t->cold_skip--; pf_add(PF_TEXHASH, pf0); return 0; }
     }
+    tc0 = tc_on() ? pf_now() : 0;
     int st = tex_stripes_changed(t, src, &f, newest != 0);
+    if (tc_on()) g_tc_stripes_t += pf_now() - tc0;
     if (st >= 0) { pf_add(PF_TEXHASH, pf0); if (st) g_st.tex_uploads++; return st; }
+    tc0 = tc_on() ? pf_now() : 0;
     uint64_t h = mem_hash(src, t->data_size, newest != 0 || (t->b.flags & 0x10) != 0 || t->cb_landed);
+    if (tc_on()) g_tc_hash_t += pf_now() - tc0;
     int same = t->uploaded && !t->dirty && h == t->hash && (!newest || t->ww_hashed);
     t->ww_hashed = newest != 0;
     pf_add(PF_TEXHASH, pf0); g_pf_hash_bytes += (LONG64)t->data_size;

@@ -363,7 +363,11 @@ static struct { int n, fight, last_what; uint8_t kind[PT_MAX]; LONG64 d0; } g_pt
  * libraries; made = compiled at the draw or waited for; newsig = the pass signature (render-target formats) was new. */
 static LONG64 g_fu_fr_n, g_fu_fr_linked, g_fu_fr_made, g_fu_fr_tk, g_fu_fr_newsig;
 static LONG64 g_fu_frames, g_fu_total, g_fu_linked, g_fu_made, g_fu_newsig, g_fu_tk, g_fu_slow, g_fu_fight_frames, g_fu_fight_slow, g_fu_slow_tex;
-#define VK_SPLIT_DEFAULT 0
+/* Submit at pass boundaries once this many draws are recorded, so the GPU works while the CPU prepares the
+ * rest of the frame (2026-12-14: at ~4,200 draws/frame the wait for the GPU at batch end fell 12.6 -> 3.5 ms
+ * and fps rose 19.1 -> 24.4 at the same draw count and preparation cost; 125 differed from 250 by <1%).
+ * SSBU_VK_SPLIT=0: one submission per pass run, as before. */
+#define VK_SPLIT_DEFAULT 250
 static LONG64 g_tl_t0, g_tl_first, g_tl_last, g_tl_sum[8], g_tl_n;      /* sums: 0 first submission, 1 last submission, 2 present job, 3 fence waits (count), 4 fence wait ticks, 5 end of a fence wait after the batch start */
 static void slot_wait(Slot *s) {
     if (!s->pending) return;
@@ -502,7 +506,12 @@ uint64_t nvn_front_ww_stamp(void);
 void nvn_front_ww_note(uint64_t addr, uint64_t size);
 static uint32_t g_ring_kgen;                       /* raised when this thread wrote guest memory somewhere it cannot name */
 static LONG64 g_dprof_kept;
+/* (A per-range snap+keep cache was tried here 2026-12-14: validation — the range's chunk stamp plus our own
+ * writes overlapping it — cost about half a query and only ~35% of queries repeated, so look-ups did not move
+ * (0.60-0.77 us/draw with it, 0.63-0.76 without). The fused ww_chunk_mark_trusted probe in nvn_gl.c stays.) */
+static LONG64 g_rp_total;   /* DRAWPROF: ring_put whole (probe + look-ups + copies) */
 static uint64_t ring_put(uint64_t addr, uint64_t size) {
+    LONG64 rp0 = g_dprof > 0 ? tk() : 0;
     static int mode = -1;
     if (mode < 0) mode = getenv("SSBU_VK_RINGKEEP") ? atoi(getenv("SSBU_VK_RINGKEEP")) : 1;
     if (g_dprof > 0) g_dprof_puts++;
@@ -512,7 +521,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
     if (R.arlast.valid && R.arlast.probe >= 2 && R.arlast.addr == addr && R.arlast.size == size && R.arlast.gen == R.gen && R.arlast.wraps == R.ring_wraps &&
         R.arlast.slot < 8192 && R.acache[R.arlast.slot].addr == addr && R.acache[R.arlast.slot].size == size &&
         R.acache[R.arlast.slot].off == R.arlast.off && R.acache[R.arlast.slot].gen == R.gen && R.acache[R.arlast.slot].wraps == R.ring_wraps) {
-        if (g_dprof > 0) { g_dprof_hits++; g_dprof_fast++; }
+        if (g_dprof > 0) { g_dprof_hits++; g_dprof_fast++; g_rp_total += tk() - rp0; }
         return R.arlast.off;
     }
     const unsigned h = (unsigned)(((addr >> 4) ^ (size * 0x9E3779B1u)) * 2654435761u) >> 19;
@@ -523,7 +532,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
             if (R.acache[i].gen == R.gen) {
                 R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = R.acache[i].off;
                 R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = i; R.arlast.probe = (uint8_t)probe; R.arlast.valid = 1;
-                if (g_dprof > 0) g_dprof_hits++;
+                if (g_dprof > 0) { g_dprof_hits++; g_rp_total += tk() - rp0; }
                 return R.acache[i].off;
             }
             found = i;
@@ -539,7 +548,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
         R.acache[found].gen = R.gen;
         R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = R.acache[found].off;
         R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = found; R.arlast.probe = (uint8_t)((found - h) & 8191); R.arlast.valid = 1;
-        if (g_dprof > 0) { g_dprof_kept++; g_dprof_snap += t1 - t0; }
+        if (g_dprof > 0) { g_dprof_kept++; g_dprof_snap += t1 - t0; g_rp_total += tk() - rp0; }
         return R.acache[found].off;
     }
     const unsigned to = found < 8192 ? found : pick < 8192 ? pick : h & 8191;
@@ -550,6 +559,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
     R.acache[to].stamp = stamp; R.acache[to].wraps = R.ring_wraps; R.acache[to].kgen = g_ring_kgen;
     R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = off;
     R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = to; R.arlast.probe = (uint8_t)((to - h) & 8191); R.arlast.valid = 1;
+    if (g_dprof > 0) g_rp_total += tk() - rp0;
     return off;
 }
 
@@ -2436,7 +2446,11 @@ static int resmemo_on(void) {
     if (mode < 0) mode = getenv("SSBU_VK_RESMEMO") ? atoi(getenv("SSBU_VK_RESMEMO")) : 1;
     return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
 }
+static LONG64 g_res_hit_t, g_res_miss_t, g_res_handle_t, g_res_miss_n;   /* DRAWPROF: memo hit vs miss cost in resolve_sampler */
+static LONG64 g_res_vtget_t, g_res_eview_t, g_res_layout_t, g_res_view_t, g_res_smp_t, g_res_out_store, g_res_out_ok, g_res_out_shadow, g_res_out_dummy, g_res_out_none;   /* DRAWPROF: miss-path segments + outcomes */
+static LONG64 g_tex_pre_t, g_tex_post_t;   /* DRAWPROF: textures window before/after resolve_stage */
 static void resolve_sampler(int s, VStage *v, int i) {
+    LONG64 rt0 = g_dprof > 0 ? tk() : 0;
     if (g_dprof > 0) g_dprof_smp++;
     unsigned u = v->smp[i].unit;
     Tex *t = NULL;
@@ -2449,11 +2463,13 @@ static void resolve_sampler(int s, VStage *v, int i) {
         if (rm->gen == R.gen && rm->nh == rm_nh && rm->dim == (int)v->smp[i].dim && rm->tp == R.tpool && rm->sp == R.spool && rm->vt->layout == rm->layout && !rm->t->alias_from && R.depth.tex != rm->t) {
             int at = 0;
             for (int k = 0; k < R.ncol; k++) at |= R.col[k].tex == rm->t;
-            if (!at) { g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_dtex[g_ndtex].id = rm->view_id; g_ndtex++; if (g_dprof > 0) g_dprof_smp_hit++; return; }
+            if (!at) { g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_dtex[g_ndtex].id = rm->view_id; g_ndtex++; if (g_dprof > 0) { g_dprof_smp_hit++; g_res_hit_t += tk() - rt0; } return; }
         }
     }
+    LONG64 ht0 = g_dprof > 0 ? tk() : 0;
     int r = u >= 128 ? (g_bx_force != 0xffffffffu ? nvn_front_handle(R.tpool, R.spool, g_bx_force, &t, &view, &sp) : 0)      /* TEX.B array slot (resolve_stage) */
           : u < 32 ? nvn_front_handle(R.tpool, R.spool, R.nvn_tex[s][u], &t, &view, &sp) : 0;
+    if (g_dprof > 0) { g_res_handle_t += tk() - ht0; g_res_miss_n++; }
     DTexInfo *di = D.has_ckpt ? &g_dtex_info[g_ndtex] : NULL;      /* PR #32: for the device loss report, only with the markers on */
     if (di) { memset(di, 0, sizeof *di); di->dim = v->smp[i].dim; di->unit = (uint8_t)u; di->stage = (uint8_t)s; di->dummy = 1; }
     g_dtex[g_ndtex].view = g_dummy.v[v->smp[i].dim]; g_dtex[g_ndtex].smp = g_smp_default; g_dtex[g_ndtex].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; g_dtex[g_ndtex].id = 0; /* dummy views live until device shutdown */
@@ -2465,11 +2481,15 @@ static void resolve_sampler(int s, VStage *v, int i) {
     }
     if (r & 1) {
         if (t->alias_from) alias_refresh_vk(t, 0);
+        LONG64 _mt = g_dprof > 0 ? tk() : 0;
         VTex *vt = vt_get(t);
+        if (g_dprof > 0) g_res_vtget_t += tk() - _mt;
         EView e;
         int attached = R.depth.tex == t, dim = v->smp[i].dim;
         for (int k = 0; k < R.ncol; k++) attached |= R.col[k].tex == t;
+        _mt = g_dprof > 0 ? tk() : 0;
         eview_of(t, vt, &view, &e);
+        if (g_dprof > 0) g_res_eview_t += tk() - _mt;
         int have = target_dim(e.target);
         if (di) { di->fmt = (uint16_t)t->b.format; di->w = (uint16_t)t->b.width; di->h = (uint16_t)t->b.height; di->d = (uint16_t)t->b.depth; di->lv = (uint8_t)nvn_front_tex_levels(t); di->target = (uint8_t)e.target; }
         int ok = have == dim || (dim == DIM_2D && (have == DIM_2DA || have == DIM_CUBE || have == DIM_CUBEA)) || (dim == DIM_2DA && (have == DIM_2D || have == DIM_CUBE || have == DIM_CUBEA)) ||
@@ -2477,13 +2497,14 @@ static void resolve_sampler(int s, VStage *v, int i) {
                  ((dim == DIM_CUBE || dim == DIM_CUBEA) && (have == DIM_2DA) && e.nlay >= 6 && vt->w == vt->h);
         if (ok && vt->samples == 1 && attached && R.depth.tex == t && vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT && !vt->is3d && have_targets_live() && depth_copy_on()) {
             VTex *sh = depth_shadow(vt);              /* (AMD render bugs) the copy, not the bound image */
-            { VView *vv = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0;
+            { VView *vv = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0; if (g_dprof > 0) g_res_out_shadow++;
         } else if (ok && vt->samples == 1 && attached && vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !vt->is3d && have_targets_live() && colour_copy_on() && bound_at_level0(t)) {
             if (R.ncol == 1) vt->shadow_ok = 0;
             VTex *sh = depth_shadow(vt);
             g_cc_used = 1;
-            { VView *vv = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0;
+            { VView *vv = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0; if (g_dprof > 0) g_res_out_shadow++;
         } else if (ok && vt->samples == 1) {
+            if (g_dprof > 0) g_res_out_ok++;
             if (attached && have_targets_live()) { if (!vt->feedback) { vt->feedback = 1; R.feedback++; pass_end();
                     {   /* 2026-10-20 (render bugs V): the first feedback passes in the log: which shader samples which bound target */
                         static int nfb;
@@ -2491,21 +2512,27 @@ static void resolve_sampler(int s, VStage *v, int i) {
                                                (long long)nvn_front_frame_next(), R.prog[s] ? R.prog[s]->serial : -1, s ? "fragment" : "vertex", u, R.depth.tex == t ? "DEPTH" : "COLOUR",
                                                t->b.format, t->b.width, t->b.height, dim, (int)(R.ds & 1), (int)((R.ds >> 1) & 1), (unsigned)R.chanmask, R.ncol);
                     } }
-                vt_layout(vt, VK_IMAGE_LAYOUT_GENERAL); }
-            else vt_layout(vt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                _mt = g_dprof > 0 ? tk() : 0; vt_layout(vt, VK_IMAGE_LAYOUT_GENERAL); if (g_dprof > 0) g_res_layout_t += tk() - _mt; }
+            else { _mt = g_dprof > 0 ? tk() : 0; vt_layout(vt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); if (g_dprof > 0) g_res_layout_t += tk() - _mt; }
+            _mt = g_dprof > 0 ? tk() : 0;
             { VView *vv = vt_view(vt, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = vt->layout; if (di) di->dummy = 0;
+            if (g_dprof > 0) g_res_view_t += tk() - _mt;
             if (rm && !attached && !t->alias_from) {
-                if (r & 2) g_dtex[g_ndtex].smp = sampler_get(&sp);
+                if (g_dprof > 0) g_res_out_store++;
+                if (r & 2) { _mt = g_dprof > 0 ? tk() : 0; g_dtex[g_ndtex].smp = sampler_get(&sp); if (g_dprof > 0) g_res_smp_t += tk() - _mt; }
                 rm->nh = rm_nh; rm->tp = R.tpool; rm->sp = R.spool; rm->t = t; rm->vt = vt; rm->view = g_dtex[g_ndtex].view; rm->smp = g_dtex[g_ndtex].smp; rm->layout = vt->layout; rm->view_id = g_dtex[g_ndtex].id; rm->gen = R.gen; rm->dim = dim;
                 g_ndtex++;
+                if (g_dprof > 0) g_res_miss_t += tk() - rt0;
                 return;
             }
-        } else { static int n; R.dummy_kind++;
+        } else { static int n; R.dummy_kind++; if (g_dprof > 0) g_res_out_dummy++;
             if (n < 3) printf("nvn_vk: (detail of the next line) frame %lld, program #%d, texture format 0x%x, %d x %d x %d, %d levels, draws so far with a dummy for a view-kind mismatch: %lld\n", (long long)nvn_front_frame_next(), R.prog[s] ? R.prog[s]->serial : -1, t->b.format, t->b.width, t->b.height, t->b.depth, nvn_front_tex_levels(t), (long long)R.dummy_kind);
             if (n++ < 20) printf("nvn_vk: texture unit %u of the %s stage: the shader declares view kind %d, the texture is kind %d (target %d, %d samples): a dummy is bound\n", u, s ? "fragment" : "vertex", dim, have, e.target, vt->samples); }
-        if (r & 2) g_dtex[g_ndtex].smp = sampler_get(&sp);
+        if (r & 2) { LONG64 _mt2 = g_dprof > 0 ? tk() : 0; g_dtex[g_ndtex].smp = sampler_get(&sp); if (g_dprof > 0) g_res_smp_t += tk() - _mt2; }
     }
+    if (!(r & 1) && g_dprof > 0) g_res_out_none++;
     g_ndtex++;
+    if (g_dprof > 0) g_res_miss_t += tk() - rt0;
 }
 static int have_targets_live(void);
 /* Track O: a rectangle of the game's pixels (scissor, clear) on the scaled images of the pass: every image pixel the
@@ -2910,6 +2937,9 @@ static void cb_landing_poll(void) {                /* at the start of a batch: l
  * bounds that are exact at the start of the batch. */
 static int16_t g_kept_idx[256];
 static int g_kept_n;
+static uint64_t g_kept_reach[256];   /* SSBU_VK_CBKEPTIDX (default on): g_kept_idx sorted by addr (cb_kept_index, once a batch); reach[n] = furthest end among entries 0..n, so buf_ref's scan (nvn_vk_draw.c buf_ref_inner) binary-searches instead of walking the whole list (~250 iterations a draw on the island). SSBU_VK_CBKEPTIDX=0: index order, linear scan, as before. */
+static int keptidx_on(void) { static int on = -1; if (on < 0) on = !(getenv("SSBU_VK_CBKEPTIDX") && !atoi(getenv("SSBU_VK_CBKEPTIDX"))); return on; }
+static int kept_addr_cmp(const void *a, const void *b) { uint64_t x = g_cb[*(const int16_t *)a].addr, y = g_cb[*(const int16_t *)b].addr; return x < y ? -1 : x > y; }
 static void cb_kept_index(void) {
     g_kept_n = 0; g_kept_lo = ~0ull; g_kept_hi = 0;
     if (!g_cb_nkept) return;
@@ -2919,9 +2949,30 @@ static void cb_kept_index(void) {
         if (g_cb[i].addr < g_kept_lo) g_kept_lo = g_cb[i].addr;
         if (g_cb[i].addr + g_cb[i].size > g_kept_hi) g_kept_hi = g_cb[i].addr + g_cb[i].size;
     }
+    if (keptidx_on()) {
+        if (g_kept_n > 1) qsort(g_kept_idx, (size_t)g_kept_n, sizeof g_kept_idx[0], kept_addr_cmp);
+        uint64_t reach = 0;
+        for (int n = 0; n < g_kept_n; n++) { uint64_t e = g_cb[g_kept_idx[n]].addr + g_cb[g_kept_idx[n]].size; if (e > reach) reach = e; g_kept_reach[n] = reach; }
+    }
 }
 static void cb_kept_range(uint64_t addr, uint64_t size, int cause) {
     if (!g_cb_nkept || addr >= g_kept_hi || addr + size <= g_kept_lo) return;
+    /* SSBU_VK_CBKEPTRANGE (default on; needs the sorted index, SSBU_VK_CBKEPTIDX): only entries starting before
+     * addr+size can overlap, and the reach prefix (furthest end up to each entry) ends the walk when nothing earlier
+     * reaches addr either. The landed set is the same; the order becomes address order instead of slot order (each
+     * landing is independent). SSBU_VK_CBKEPTRANGE=0: the linear walk over the whole list, as before. */
+    static int krange_on = -1;
+    if (krange_on < 0) krange_on = !(getenv("SSBU_VK_CBKEPTRANGE") && !atoi(getenv("SSBU_VK_CBKEPTRANGE")));
+    if (krange_on && keptidx_on()) {
+        int lo = 0, hi = g_kept_n;
+        while (lo < hi) { int mid = (lo + hi) >> 1; if (g_cb[g_kept_idx[mid]].addr < addr + size) lo = mid + 1; else hi = mid; }
+        for (int n = lo - 1; n >= 0 && g_kept_reach[n] > addr && g_cb_nkept; n--) {
+            int i = g_kept_idx[n];
+            if (g_cb[i].state < 3 || !(addr < g_cb[i].addr + g_cb[i].size && g_cb[i].addr < addr + size)) continue;
+            if (g_cb[i].state == 3) cb_kept_land(&g_cb[i], cause); else cb_land_force(&g_cb[i], cause);
+        }
+        return;
+    }
     for (int n = 0; n < g_kept_n && g_cb_nkept; n++) {
         int i = g_kept_idx[n];
         if (g_cb[i].state < 3 || !(addr < g_cb[i].addr + g_cb[i].size && g_cb[i].addr < addr + size)) continue;
@@ -3266,34 +3317,54 @@ typedef struct { uint64_t off, size; int zero; VkBuffer buf; } BufRef;
  * old path gave it after landing the buffers (compute's bytes inside them, guest memory outside), without the wait and
  * without the CPU reading device memory, and the buffers stay kept. Not when one of them is pending, landing, or kept
  * with a write of the game into its range: the old path then. */
+static LONG64 g_asm_l1_t, g_asm_raw_t, g_asm_l2_t, g_asm_rec_t, g_asm_calls, g_asm_early, g_asm_l2bad, g_asm_n0, g_asm_ok;   /* DRAWPROF: cb_assemble segments + outcomes */
 static int g_cb_asm = -1;
 static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) {
+    LONG64 a0 = g_dprof > 0 ? tk() : 0;
+    if (g_dprof > 0) g_asm_calls++;
     if (g_cb_asm < 0) g_cb_asm = !(getenv("SSBU_VK_CBASM") && !atoi(getenv("SSBU_VK_CBASM")));
     if (!g_cb_asm || g_cb_keep <= 0) return 0;
+    /* SSBU_VK_CBASM2 (default on; =0: the old two scans): one scan validates and collects. The second scan existed because
+     * ring_raw may wrap the ring (pending buffers become kept); with the wrap count unchanged no state can have moved, and
+     * with no overlap at all the streamed copy would only be thrown away (the caller streams the range itself). */
+    static int asm2 = -1;
+    if (asm2 < 0) asm2 = !(getenv("SSBU_VK_CBASM2") && !atoi(getenv("SSBU_VK_CBASM2")));
+    static int16_t idx[256];
+    int n = 0;
     for (int i = 0; i < g_cb_hi; i++) {                /* first, without side effects: can it be done? */
         CB *c = &g_cb[i];
         if (!c->state || !(addr < c->addr + c->size && c->addr < addr + size)) continue;
-        if (c->state == 2 || c->state == 4) return 0;
+        if (c->state == 2 || c->state == 4) { if (g_dprof > 0) { g_asm_l1_t += tk() - a0; g_asm_early++; } return 0; }
         if (c->state == 3) {
             if (c->wchk != g_cb_batch) { c->wchk = g_cb_batch; c->wrote = (uint8_t)(g_cb_ww > 0 && cb_guest_wrote(c)); }
-            if (c->wrote) return 0;
+            if (c->wrote) { if (g_dprof > 0) { g_asm_l1_t += tk() - a0; g_asm_early++; } return 0; }
         }
+        if (asm2) idx[n++] = (int16_t)i;
     }
+    if (g_dprof > 0) g_asm_l1_t += tk() - a0;
+    if (asm2 && !n) { if (g_dprof > 0) g_asm_n0++; return 0; }   /* nothing overlaps: no copy to throw away */
+    LONG64 a1 = g_dprof > 0 ? tk() : 0;
+    uint64_t wraps0 = R.ring_wraps;
     uint64_t off = ring_raw(P(addr), size);        /* may wrap the ring (wait for everything; pending buffers become kept): asked again below */
-    static int16_t idx[256];
-    int n = 0;
-    for (int i = 0; i < g_cb_hi; i++) {
-        CB *c = &g_cb[i];
-        if (!c->state || !(addr < c->addr + c->size && c->addr < addr + size)) continue;
-        if (c->state == 2 || c->state == 4) return 0;
-        if (c->state == 3) {
-            if (c->wchk != g_cb_batch) { c->wchk = g_cb_batch; c->wrote = (uint8_t)(g_cb_ww > 0 && cb_guest_wrote(c)); }
-            if (c->wrote) return 0;
+    if (g_dprof > 0) g_asm_raw_t += tk() - a1;
+    a1 = g_dprof > 0 ? tk() : 0;
+    if (!asm2 || R.ring_wraps != wraps0) {
+        n = 0;
+        for (int i = 0; i < g_cb_hi; i++) {
+            CB *c = &g_cb[i];
+            if (!c->state || !(addr < c->addr + c->size && c->addr < addr + size)) continue;
+            if (c->state == 2 || c->state == 4) { if (g_dprof > 0) { g_asm_l2_t += tk() - a1; g_asm_l2bad++; } return 0; }
+            if (c->state == 3) {
+                if (c->wchk != g_cb_batch) { c->wchk = g_cb_batch; c->wrote = (uint8_t)(g_cb_ww > 0 && cb_guest_wrote(c)); }
+                if (c->wrote) { if (g_dprof > 0) { g_asm_l2_t += tk() - a1; g_asm_l2bad++; } return 0; }
+            }
+            idx[n++] = (int16_t)i;
         }
-        idx[n++] = (int16_t)i;
     }
+    if (g_dprof > 0) g_asm_l2_t += tk() - a1;
     b->buf = R.ring; b->off = off; b->size = size;
-    if (!n) return 0;                              /* landed by a ring wrap meanwhile: the slot holds it all */
+    if (!n) { if (g_dprof > 0) g_asm_n0++; return 0; }                              /* landed by a ring wrap meanwhile: the slot holds it all */
+    if (g_dprof > 0) a1 = tk();
     pass_end(); cmd_begin();
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -3310,23 +3381,36 @@ static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) {
     mb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
     vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     g_ck_asm++;
+    if (g_dprof > 0) { g_asm_rec_t += tk() - a1; g_asm_ok++; }
     { static int lg; if (lg++ < 8) printf("nvn_vk_cbkeep: frame %lld: range %llx+%llu put together on the GPU from %d compute buffer(s) (first %llx+%llu) and guest memory, no landing\n", (long long)g_cur_frame, (unsigned long long)addr, (unsigned long long)size, n, (unsigned long long)g_cb[idx[0]].addr, (unsigned long long)g_cb[idx[0]].size); }
     return 1;
 }
 /* Where a command reads the guest range from: a CB of this batch that contains it, else the stream ring. align: the offset
  * alignment the use needs (storage descriptors), 1 = none. Returns 1 when a CB is bound. */
-static int buf_ref(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
+static LONG64 g_bufref_t, g_bufref_pre_t, g_c2_t, g_kept_iters, g_bufref_n;   /* DRAWPROF: buf_ref work before ring_put, c2_ring, kept-scan length */
+static LONG64 g_br_inside, g_br_overlap, g_br_asm, g_br_sync, g_br_kept, g_br_krange, g_br_inside_n, g_br_overlap_n, g_br_asm_n, g_br_sync_n, g_br_krange_n;   /* DRAWPROF: buf_ref pre-ring segments (independent tk() pairs, not the DPP chain) */
+static int buf_ref_inner(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
+    LONG64 bt0 = g_dprof > 0 ? tk() : 0;
     b->zero = 0; b->size = size;
     if (g_cb_bound < 0) g_cb_bound = !(getenv("SSBU_VK_CBBOUND") && !atoi(getenv("SSBU_VK_CBBOUND")));      /* round 16, default 1 (=0: cb_inside / cb_overlap are asked for every range as before): a range outside the bounds of the live buffers cannot be inside or overlap one. Proof of the picture: run p16_h_bf5 (old path + this) = p16_d_bfd (this off), all pixels, three frames. NOTE for picture tests on battle_field: the picture has two forms that alternate with the PRESENTED frame number (17-19 % of the pixels, small differences): compare shots whose "saved at presented frame" numbers have the same parity. */
     if (g_cb_live && (!g_cb_bound || (addr < g_live_hi && addr + size > g_live_lo))) {
+        LONG64 _t0 = g_dprof > 0 ? tk() : 0;
         CB *c = cb_inside(addr, size);
-        if (c && (addr - c->addr) % align == 0) { b->buf = c->buf; b->off = addr - c->addr; return 1; }
-        if (cb_overlap(addr, size)) {
+        if (g_dprof > 0) { g_br_inside += tk() - _t0; g_br_inside_n++; }
+        if (c && (addr - c->addr) % align == 0) { b->buf = c->buf; b->off = addr - c->addr; if (g_dprof > 0) { LONG64 _d = tk() - bt0; g_bufref_pre_t += _d; g_bufref_t += _d; g_bufref_n++; } return 1; }
+        _t0 = g_dprof > 0 ? tk() : 0;
+        int ov = cb_overlap(addr, size);
+        if (g_dprof > 0) { g_br_overlap += tk() - _t0; g_br_overlap_n++; }
+        if (ov) {
             DPP_BEG();
+            _t0 = g_dprof > 0 ? tk() : 0;
             int ok = cb_assemble(addr, size, b);
+            if (g_dprof > 0) { g_br_asm += tk() - _t0; g_br_asm_n++; }
             DPP_ADD(DPP_CB_ASM);
-            if (ok) return 1;
+            if (ok) { if (g_dprof > 0) { LONG64 _d = tk() - bt0; g_bufref_pre_t += _d; g_bufref_t += _d; g_bufref_n++; } return 1; }
+            _t0 = g_dprof > 0 ? tk() : 0;
             CB_WHY(c ? CBW_ALIGN : CBW_READ, addr, size); cb_sync();
+            if (g_dprof > 0) { g_br_sync += tk() - _t0; g_br_sync_n++; }
         }
     }
     if (g_cb_nkept && addr < g_kept_hi && addr + size > g_kept_lo) {
@@ -3336,22 +3420,52 @@ static int buf_ref(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
          * memory, up to 19 ms: runs p16_e_bfe / p16t_bf_d). Any other overlap: the buffer lands first. */
         static int on = -1;
         if (on < 0) on = !(getenv("SSBU_VK_CBDRAW") && !atoi(getenv("SSBU_VK_CBDRAW")));
-        if (on) for (int n = 0; n < g_kept_n; n++) {
-            CB *k = &g_cb[g_kept_idx[n]];
-            if (k->state != 3 || addr < k->addr || addr + size > k->addr + k->size || (addr - k->addr) % align) continue;
-            if (k->wchk != g_cb_batch) { k->wchk = g_cb_batch; k->wrote = (uint8_t)(g_cb_ww > 0 && cb_guest_wrote(k)); }
-            if (k->wrote) break;
-            b->buf = k->buf; b->off = addr - k->addr; k->touch = 1; g_ck_drawn++;
-            return 1;
-        }
-        if (on && cb_assemble(addr, size, b)) return 1;
+        LONG64 _t1 = g_dprof > 0 ? tk() : 0;
+        if (on) {
+            int kfound = 0;
+            if (keptidx_on()) {
+                /* sorted by addr (cb_kept_index): only entries starting at or before addr can contain it, and the
+                 * reach prefix ends the walk when nothing earlier reaches addr either. A candidate found written
+                 * is passed over (the old scan stopped): every bound candidate passed its own write check. */
+                int lo = 0, hi = g_kept_n;
+                while (lo < hi) { int mid = (lo + hi) >> 1; if (g_cb[g_kept_idx[mid]].addr <= addr) lo = mid + 1; else hi = mid; }
+                for (int n = lo - 1; n >= 0 && g_kept_reach[n] > addr; n--) {
+                    CB *k = &g_cb[g_kept_idx[n]];
+                    if (g_dprof > 0) g_kept_iters++;
+                    if (k->state != 3 || addr < k->addr || addr + size > k->addr + k->size || (addr - k->addr) % align) continue;
+                    if (k->wchk != g_cb_batch) { k->wchk = g_cb_batch; k->wrote = (uint8_t)(g_cb_ww > 0 && cb_guest_wrote(k)); }
+                    if (k->wrote) continue;
+                    b->buf = k->buf; b->off = addr - k->addr; k->touch = 1; g_ck_drawn++;
+                    kfound = 1; break;
+                }
+            } else for (int n = 0; n < g_kept_n; n++) {
+                CB *k = &g_cb[g_kept_idx[n]];
+                if (g_dprof > 0) g_kept_iters++;
+                if (k->state != 3 || addr < k->addr || addr + size > k->addr + k->size || (addr - k->addr) % align) continue;
+                if (k->wchk != g_cb_batch) { k->wchk = g_cb_batch; k->wrote = (uint8_t)(g_cb_ww > 0 && cb_guest_wrote(k)); }
+                if (k->wrote) break;
+                b->buf = k->buf; b->off = addr - k->addr; k->touch = 1; g_ck_drawn++;
+                kfound = 1; break;
+            }
+            if (g_dprof > 0) g_br_kept += tk() - _t1;
+            if (kfound) { if (g_dprof > 0) { LONG64 _d = tk() - bt0; g_bufref_pre_t += _d; g_bufref_t += _d; g_bufref_n++; } return 1; }
+        } else if (g_dprof > 0) g_br_kept += tk() - _t1;
+        _t1 = g_dprof > 0 ? tk() : 0;
+        int ok2 = on && cb_assemble(addr, size, b);
+        if (g_dprof > 0) { g_br_asm += tk() - _t1; if (on) g_br_asm_n++; }
+        if (ok2) { if (g_dprof > 0) { LONG64 _d = tk() - bt0; g_bufref_pre_t += _d; g_bufref_t += _d; g_bufref_n++; } return 1; }
+        _t1 = g_dprof > 0 ? tk() : 0;
         cb_kept_range(addr, size, 1);
+        if (g_dprof > 0) { g_br_krange += tk() - _t1; g_br_krange_n++; }
     }
+    if (g_dprof > 0) g_bufref_pre_t += tk() - bt0;
     DPP_BEG();
     b->off = ring_put(addr, size); b->buf = R.ring;      /* in this order: a ring wrap submits */
     DPP_ADD(DPP_RING_PUT);
+    if (g_dprof > 0) { g_bufref_t += tk() - bt0; g_bufref_n++; }
     return 0;
 }
+static int buf_ref(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) { return buf_ref_inner(addr, size, align, b); }
 static void compute_pipe_make(VStage *v);
 static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uint32_t gy, uint32_t gz);
 /* SSBU_VK_NODRAW=1 (tests): no draw or dispatch reaches the driver, so the game's logic runs at speed on a software driver, whose LLVM takes over an hour on some shaders. */
@@ -3543,15 +3657,33 @@ static void dprof_draw_done(void) {
            g_dpp[DPP_TEXT_BX] * us, g_dpp[DPP_TEXT_RES] * us, g_dpp[DPP_BUF_REF] * us, g_dpp[DPP_RING_PUT] * us, g_dpp[DPP_CB_ASM] * us, g_dpp[DPP_VBUF] * us,
            g_dpp[DPP_PASS_TGT] * us, g_dpp[DPP_PASS_GET] * us, g_dpp[DPP_PASS_BEGIN] * us,
            g_dpp[DPP_DESC_S0ALLOC] * us, g_dpp[DPP_DESC_S0WRITE] * us, g_dpp[DPP_DESC_S0SEND] * us, g_dpp[DPP_DESC_S1LOOK] * us, g_dpp[DPP_DESC_S1SEND] * us);
-    printf("nvn_vk_drawprof:   per draw: %.1f samplers (%.1f from the batch memo), %.1f TEX.B candidates (bx_scan ran for %.1f stage(s), skipped for %.1f); set 0 pushed %.1f, allocated %.1f; buffer bindings 0 / 1-16 / 17-32 / more: %lld / %lld / %lld / %lld\n",
+    printf("nvn_vk_drawprof:   per draw: %.1f samplers (%.1f from the batch memo), %.1f TEX.B candidates (bx_scan ran for %.3f stage(s), skipped for %.3f); set 0 pushed %.1f, allocated %.1f; buffer bindings 0 / 1-16 / 17-32 / more: %lld / %lld / %lld / %lld\n",
            (double)g_dprof_smp / (double)g_dprof_n, (double)g_dprof_smp_hit / (double)g_dprof_n, (double)g_dprof_bx_cand / (double)g_dprof_n,
            (double)g_dprof_bx_scans / (double)g_dprof_n, (double)g_dprof_bx_skips / (double)g_dprof_n,
            (double)g_dprof_push / (double)g_dprof_n, (double)g_dprof_set0 / (double)g_dprof_n,
            (long long)g_dprof_nb0[0], (long long)g_dprof_nb0[1], (long long)g_dprof_nb0[2], (long long)g_dprof_nb0[3]);
-    printf("nvn_vk_drawprof:   stream ring per draw: %.1f ranges (%.1f found in this batch's cache, %.2f fast repeats, %.2f kept from an earlier batch), %.0f bytes copied; look-ups %.2f us, copies %.2f us (with any ring-wrap wait)\n",
-           (double)g_dprof_puts / (double)g_dprof_n, (double)g_dprof_hits / (double)g_dprof_n, (double)g_dprof_fast / (double)g_dprof_n, (double)g_dprof_kept / (double)g_dprof_n, (double)g_dprof_bytes / (double)g_dprof_n, g_dprof_snap * us, g_dprof_copy * us);
+    printf("nvn_vk_drawprof:   stream ring per draw: %.1f ranges (%.1f found in this batch's cache, %.2f fast repeats, %.2f kept from an earlier batch), %.0f bytes copied; look-ups %.2f us, copies %.2f us (with any ring-wrap wait), ring_put whole %.2f us\n",
+           (double)g_dprof_puts / (double)g_dprof_n, (double)g_dprof_hits / (double)g_dprof_n, (double)g_dprof_fast / (double)g_dprof_n, (double)g_dprof_kept / (double)g_dprof_n, (double)g_dprof_bytes / (double)g_dprof_n, g_dprof_snap * us, g_dprof_copy * us, g_rp_total * us);
+    g_rp_total = 0;
     printf("nvn_vk_drawprof:   compute-buffer searches per draw: %.1f, entries walked %.1f (the old walk over g_cb_hi would have walked %.1f)\n",
            (double)g_dprof_cbq / (double)g_dprof_n, (double)g_dprof_cbit / (double)g_dprof_n, (double)g_dprof_cbold / (double)g_dprof_n);
+    printf("nvn_vk_drawprof:   sampler resolve: memo hits %.2f us/draw, misses %.2f/draw costing %.2f us/draw (of it nvn_front_handle %.2f); textures window pre %.2f post %.2f\n",
+           g_res_hit_t * us, (double)g_res_miss_n / (double)g_dprof_n, g_res_miss_t * us, g_res_handle_t * us, g_tex_pre_t * us, g_tex_post_t * us);
+    g_res_hit_t = g_res_miss_t = g_res_handle_t = g_res_miss_n = 0; g_tex_pre_t = g_tex_post_t = 0;
+    printf("nvn_vk_drawprof:   resolve miss split us/draw: vt_get %.2f, eview %.2f, layout %.2f, view %.2f, sampler %.2f; outcomes/draw ok %.2f (stored %.2f), shadow %.3f, dummy %.3f, none %.2f\n",
+           g_res_vtget_t * us, g_res_eview_t * us, g_res_layout_t * us, g_res_view_t * us, g_res_smp_t * us, (double)g_res_out_ok / (double)g_dprof_n, (double)g_res_out_store / (double)g_dprof_n, (double)g_res_out_shadow / (double)g_dprof_n, (double)g_res_out_dummy / (double)g_dprof_n, (double)g_res_out_none / (double)g_dprof_n);
+    g_res_vtget_t = g_res_eview_t = g_res_layout_t = g_res_view_t = g_res_smp_t = g_res_out_store = g_res_out_ok = g_res_out_shadow = g_res_out_dummy = g_res_out_none = 0;
+    nvn_front_texprof_dump();
+    printf("nvn_vk_drawprof:   buf_ref %.2f/draw: pre-ring %.2f us/draw, whole %.2f us/draw (ring_put of it); c2_ring %.2f us/draw; kept scan %.1f iters/draw\n",
+           (double)g_bufref_n / (double)g_dprof_n, g_bufref_pre_t * us, g_bufref_t * us, g_c2_t * us, (double)g_kept_iters / (double)g_dprof_n);
+    g_bufref_t = g_bufref_pre_t = g_c2_t = g_kept_iters = g_bufref_n = 0;
+    printf("nvn_vk_drawprof:   buf_ref pre-ring split us/draw: inside %.2f (%.2f/draw), overlap %.2f (%.2f), assemble %.2f (%.2f), sync %.2f (%.2f), kept-lookup %.2f, kept_range %.2f (%.2f)\n",
+           g_br_inside * us, (double)g_br_inside_n / (double)g_dprof_n, g_br_overlap * us, (double)g_br_overlap_n / (double)g_dprof_n, g_br_asm * us, (double)g_br_asm_n / (double)g_dprof_n, g_br_sync * us, (double)g_br_sync_n / (double)g_dprof_n, g_br_kept * us, g_br_krange * us, (double)g_br_krange_n / (double)g_dprof_n);
+    g_br_inside = g_br_overlap = g_br_asm = g_br_sync = g_br_kept = g_br_krange = g_br_inside_n = g_br_overlap_n = g_br_asm_n = g_br_sync_n = g_br_krange_n = 0;
+    printf("nvn_vk_drawprof:   assemble per draw: loop1 %.2f us, ring_raw %.2f, loop2 %.2f, record %.2f; calls %.2f (early %.2f, l2bail %.2f, empty %.2f, ok %.2f); g_cb_hi %d\n",
+           g_asm_l1_t * us, g_asm_raw_t * us, g_asm_l2_t * us, g_asm_rec_t * us, (double)g_asm_calls / (double)g_dprof_n, (double)g_asm_early / (double)g_dprof_n, (double)g_asm_l2bad / (double)g_dprof_n, (double)g_asm_n0 / (double)g_dprof_n, (double)g_asm_ok / (double)g_dprof_n, g_cb_hi);
+    g_asm_l1_t = g_asm_raw_t = g_asm_l2_t = g_asm_rec_t = g_asm_calls = g_asm_early = g_asm_l2bad = g_asm_n0 = g_asm_ok = 0;
+    { static int tkdone; if (!tkdone) { tkdone = 1; LONG64 a = tk(), b; for (int i = 0; i < 200000; i++) b = tk(); b = tk(); printf("nvn_vk_drawprof:   tk() costs %.1f ns per call\n", (double)(b - a) * us * (double)g_dprof_n * 1000.0 / 200000.0); } }
     memset(g_dprof_t, 0, sizeof g_dprof_t); g_dprof_n = 0; g_dprof_snap = g_dprof_copy = g_dprof_bytes = g_dprof_hits = g_dprof_puts = g_dprof_kept = g_dprof_fast = 0;
     g_dprof_cbq = g_dprof_cbit = g_dprof_cbold = 0;
     memset(g_dpp, 0, sizeof g_dpp); g_dprof_set0 = g_dprof_push = g_dprof_smp = g_dprof_smp_hit = g_dprof_bx_cand = g_dprof_bx_scans = g_dprof_bx_skips = 0;
@@ -3640,6 +3772,7 @@ static int draw_prepare(unsigned prim) {
     if (D.has_ckpt) { g_dvs = vs; g_dfs = fs; }    /* PR #32: for the device loss report's draw markers */
 
     /* 1. textures (may upload, change layouts, end the pass) */
+    LONG64 texw0 = g_dprof > 0 ? tk() : 0;
     g_ndtex = 0;
     DPP_BEG();
     /* The TEX.B candidates are only read by a stage that declares a TEX.B sampler (unit 128 +): bx_scan walked up to 15
@@ -3651,6 +3784,8 @@ static int draw_prepare(unsigned prim) {
     if (bxt1) bx_scan(1, fs); else g_bx_n[1] = 0;
     if (g_dprof > 0) { g_dprof_bx_scans += (LONG64)bxt0 + bxt1; g_dprof_bx_skips += (LONG64)!bxt0 + (fs && !bxt1); }
     DPP_ADD(DPP_TEXT_BX);
+    LONG64 texr1 = texw0;
+    if (g_dprof > 0) { texr1 = tk(); g_tex_pre_t += texr1 - texw0; }
     resolve_stage(0, vs);
     if (fs) resolve_stage(1, fs);
     DPP_ADD(DPP_TEXT_RES);
@@ -3658,6 +3793,7 @@ static int draw_prepare(unsigned prim) {
         if (!g_cc_used) for (int k = 0; k < R.ncol; k++) if (R.col[k].tex && R.col[k].tex->vk) ((VTex *)R.col[k].tex->vk)->shadow_ok = 0;
         g_cc_used = 0;
     }
+    if (g_dprof > 0) g_tex_post_t += tk() - texr1;
     DPROF(1);
     /* 2. buffers: every range the draw reads, into the ring (may wrap the ring = submit) */
     static BufRef bufs[80];
@@ -3671,7 +3807,7 @@ static int draw_prepare(unsigned prim) {
             if (!(v->cbufs >> n & 1)) continue;
             BufRef *b = &bufs[nbuf++];
             b->zero = 0; b->buf = R.ring;
-            if (n == 2) { b->off = c2_ring(s); b->size = sizeof R.c2[s]; }
+            if (n == 2) { LONG64 ct0 = g_dprof > 0 ? tk() : 0; b->off = c2_ring(s); if (g_dprof > 0) g_c2_t += tk() - ct0; b->size = sizeof R.c2[s]; }
             else if (n == 1 && st->cdata_copy && st->ctl[3]) { b->size = st->ctl[3]; b->off = ring_put((uint64_t)(uintptr_t)st->cdata_copy, b->size); }
             else if (n >= 3 && R.ubo[s][n - 3].addr && R.ubo[s][n - 3].size) buf_ref(R.ubo[s][n - 3].addr, R.ubo[s][n - 3].size, sal, b);
             else b->zero = 1;

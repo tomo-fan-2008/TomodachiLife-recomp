@@ -19,3 +19,6 @@
 - Run relevant tests where available.
 - Investigate build failures rather than ignoring them.
 - Report any untested changes.
+
+## Playtests
+- After every playtest run, update the README performance numbers per `PLAYTEST.md` (busy-island gameplay only, never menus).
