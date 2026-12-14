@@ -287,6 +287,7 @@ static struct {
     /* pass */
     int in_pass, pass_w, pass_h;
     int pass_rs; float pass_sx, pass_sy;           /* track O: the pass draws into scaled images (pass_w, pass_h are the images'; sx, sy = image / game) */
+    int pass_layers;                               /* 1: slice attachments; >1: a layered pass (gl_Layer writes past slice 0), see target_layers_of */
     /* NVN state as left by the commands executed so far */
     TexPool *tpool; SamplerPool *spool;
     Prog *prog[6];
@@ -824,6 +825,13 @@ static void garbage_add(VTex *vt) {
     if (g_ngarbage == g_garbage_cap) { g_garbage_cap = g_garbage_cap ? g_garbage_cap * 2 : 256; g_garbage = realloc(g_garbage, sizeof *g_garbage * (size_t)g_garbage_cap); }
     g_garbage[g_ngarbage].vt = vt; g_garbage[g_ngarbage++].serial = R.serial + 1;       /* the command buffer being recorded may still name it */
 }
+static int bdlog_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_BDLOG"); on = e ? atoi(e) : 0; } return on; }   /* TEST: who writes the 1920x1080 format-0x25 backdrop texture (the fountain-menu bug) */
+static int bd_tex(const Tex *t) { return t && !t->dead && t->b.format == 0x25 && t->b.width == 1920 && t->b.height == 1080; }
+static Tex *g_bd_fresh;              /* TEST: a bd texture just made with a fresh (non-pooled) image: its passes are the backdrop capture */
+static LONG64 g_bd_fresh_frame;
+static Tex *g_bd_dump;               /* dumped at the next present (flicker/bd_<frame>.bmp) */
+static Tex *g_thumb_tex;             /* TEST: first 240x135 format-0x25 pass target after frame 2500 (the #5390 thumbnail writer): logged, then dumped */
+static int g_flk_log;                /* (declared here: the F12 draw log below; the bd trigger at pass_begin turns it on) */
 static int vpool_put(VTex *vt, Tex *t) {
     static int on = -1;
     if (on < 0) on = getenv("SSBU_VK_IMGPOOL") ? atoi(getenv("SSBU_VK_IMGPOOL")) : 1;      /* 2: in-run A/B, off in the odd 300-frame windows */
@@ -861,6 +869,7 @@ static void vk_drop(int kind, void *host) {
     VTex *vt = t->vk;
     if (!vt) return;
     if (t->rt_tick) alias_handoff_vk(t);
+    if (bdlog_on() && bd_tex(t)) printf("bdlog: frame %lld drop mem %p guest %llx rt %lld at %lld gw %d\n", (long long)nvn_front_frame_next(), (void *)t->mem, (unsigned long long)t->guest, t->rt_tick, t->alias_tick, t->gpu_written);
     t->vk = NULL;
     for (int i = 0; i < 8; i++) if (R.col[i].tex == t) { pass_end(); R.col[i].tex = NULL; }
     if (R.depth.tex == t) { pass_end(); R.depth.tex = NULL; }
@@ -1436,6 +1445,8 @@ static VTex *vt_get2(Tex *t, int sync) {
         }
         {   static int il = -1; if (il < 0) { const char *e = getenv("SSBU_VK_IMGLOG"); il = e ? atoi(e) : 0; }      /* TEST: every image made (value matters: =0 is off, as a launcher would expect) */
             if (il) printf("imglog: frame %lld fmt 0x%x target %d %dx%dx%d levels %d layers %d samples %d mem %p guest %llx rt_tick %lld alias %d\n", (long long)nvn_front_frame_next(), b->format, b->target, vt->w, vt->h, vt->d, vt->levels, vt->layers, vt->samples, (void *)t->mem, (unsigned long long)t->guest, t->rt_tick, t->alias_from != NULL); }
+        if (bdlog_on() && bd_tex(t)) printf("bdlog: frame %lld made mem %p guest %llx pooled %d same_mem %d rt %lld at %lld gw %d target %d levels %d layers %d rs %d\n", (long long)nvn_front_frame_next(), (void *)t->mem, (unsigned long long)t->guest, pooled != NULL, same_mem, t->rt_tick, t->alias_tick, t->gpu_written, b->target, vt->levels, vt->layers, vt->rs);
+        if (bdlog_on() && bd_tex(t) && !pooled) { g_bd_fresh = t; g_bd_fresh_frame = nvn_front_frame_next(); }
         if (td) { td->makes++; td->make_tk += tk() - tu0; }
         if (!same_mem && (can_color || vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT)) {      /* an image nothing was written to reads as zero (the OpenGL driver's behaviour, which the comparison saw) */
             VkImageSubresourceRange sr = {vt->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
@@ -1494,16 +1505,19 @@ static int alias_copy(Tex *from, Tex *to) {          /* every level and layer of
     vt_layout(s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); vt_layout(d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdCopyImage(R.cmd, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)n, rg);
     to->gpu_written = 1; g_alias_copies++;
+    if (bdlog_on() && (bd_tex(from) || bd_tex(to))) printf("bdlog: frame %lld alias_copy %llx(rt%lld) -> %llx %dx%d fmt0x%x\n", (long long)nvn_front_frame_next(), (unsigned long long)from->guest, from->rt_tick, (unsigned long long)to->guest, to->b.width, to->b.height, (int)to->b.format);
     return 1;
 }
 static void alias_refresh_vk(Tex *t, int done) {     /* before t is sampled, copied from or shown (done: the frame is drawn, a bound target counts) */
     Tex *a = t->alias_from;
+    if (bdlog_on() && bd_tex(t)) printf("bdlog: frame %lld refresh mem %p from %llx a_rt %lld t_rt %lld at %lld a_vk %d t_vk %d dead %d done %d\n", (long long)nvn_front_frame_next(), (void *)t->mem, a ? (unsigned long long)a->guest : 0ull, a ? a->rt_tick : -1ll, t->rt_tick, t->alias_tick, a && a->vk ? 1 : 0, t->vk ? 1 : 0, a ? a->dead : -1, done);
     if (!a || !alias_on() || a->dead || a->rt_tick <= t->alias_tick || a->rt_tick <= t->rt_tick || !a->vk || !t->vk || a->vk == t->vk) return;
     if (!done) { if (R.depth.tex == a) return; for (int i = 0; i < R.ncol; i++) if (R.col[i].tex == a) return; }      /* still being drawn: later */
     if (alias_copy(a, t)) t->alias_tick = a->rt_tick;
 }
 static void alias_inherit_vk(Tex *t) {               /* a new image starts with the newest picture drawn over its memory */
     Tex *best = alias_on() && t->b.samples <= 1 ? nvn_front_alias_newest(t, 0, 1) : NULL;
+    if (bdlog_on() && bd_tex(t)) printf("bdlog: frame %lld inherit mem %p best %llx rt %lld alias_on %d samples %d\n", (long long)nvn_front_frame_next(), (void *)t->mem, best ? (unsigned long long)best->guest : 0ull, best ? best->rt_tick : -1ll, alias_on(), t->b.samples);
     if (best && alias_copy(best, t)) t->alias_tick = best->rt_tick;
 }
 static void alias_pull_vk(Tex *t) {                  /* before t becomes a render target: a newer picture drawn over its memory comes into it */
@@ -1618,6 +1632,7 @@ static VView *vt_view(VTex *vt, const EView *e, int dim, int attach) {
     if (attach) {
         ci.viewType = VK_IMAGE_VIEW_TYPE_2D; ci.subresourceRange.aspectMask = vt->aspect;
         ci.subresourceRange.baseMipLevel = (uint32_t)e->lvl0; ci.subresourceRange.levelCount = 1; ci.subresourceRange.baseArrayLayer = (uint32_t)e->lay0; ci.subresourceRange.layerCount = 1;      /* 3D: the slice (2D-array compatible image) */
+        if (e->nlay > 1) { ci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY; ci.subresourceRange.layerCount = (uint32_t)e->nlay; }      /* layered rendering: gl_Layer selects the slice (the Tomodachi colour-grade LUT build) */
     } else {
         int lay = e->nlay;
         if (dim == DIM_1D || dim == DIM_2D || dim == DIM_3D) lay = 1; else if (dim == DIM_CUBE) lay = 6; else if (dim == DIM_CUBEA) lay -= lay % 6;
@@ -2109,10 +2124,84 @@ static Pipe *pipe_get(const PKey *k, VStage *vs, VStage *fs) {
 #endif
 /* ---------------------------------------------------------------- passes */
 static int target_level(const TargetRef *r) { return (r->view.set & 0x81) == 0x81 ? r->view.lvl0 : 0; }
+/* The layer count this target wants as an attachment: >1 only for a layered draw (a 3D or 2D-array texture bound over
+ * several layers, the guest writing gl_Layer per slice), else 1 (the slice at lay0, as always before). Mirrors the
+ * OpenGL conditions (layered_rt / tex_view_obj in nvn_gl.c): a format-changing view, samples, a scaled or compressed
+ * image keep slices; SSBU_VK_LAYERED=0 restores the slice behaviour everywhere (A/B switch). */
+static int vk_layered_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_LAYERED"); on = !e || atoi(e); } return on; }   /* 0: slice attachments everywhere (A/B switch) */
+static int target_layers_of(const TargetRef *r, VTex *vt) {
+    Tex *t = r->tex;
+    int lvl0, lay0, nlay, tot;
+    if (!vk_layered_on() || !t || t->dead || !vt || vt->rs || vt->decode || vt->samples > 1) return 1;
+    if ((r->view.set & 0x84) == 0x84 && r->view.format && r->view.format != t->b.format) return 1;
+    lvl0 = target_level(r);
+    if (vt->is3d) {
+        Fmt f;
+        if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return 1;      /* a 3D depth target keeps slices */
+        if (!nvn_front_fmt(t->b.format, &f) || f.kind == 4 || !fmt_supported(vt->fmt, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return 1;      /* no 2D_ARRAY_COMPATIBLE_BIT was set for this image (vt_get) */
+        tot = lvl_(vt->d, lvl0);
+        lay0 = (r->view.set & 0x82) == 0x82 ? r->view.lay0 : 0;
+        if (lay0 > 0) return 1;      /* a genuine single slice at an offset keeps slices */
+        nlay = tot;      /* a 3D target bound at layer 0 is bound whole: its view carries no layer range (the wish-menu LUT view is lay0+1, yet one #9245 draw fills every slice through gl_Layer; eview_of likewise forces the whole texture for target 2) */
+    } else {
+        EView e;
+        eview_of(t, vt, &r->view, &e);
+        if (e.target != 4 && e.target != 6) return 1;      /* 2D arrays only (cubes keep their per-face slices for now) */
+        lay0 = e.lay0; nlay = e.nlay; tot = vt->layers;
+        if (lay0 < 0 || lay0 >= tot) lay0 = 0;
+        if (nlay <= 0 || lay0 + nlay > tot) nlay = tot - lay0;
+    }
+    return nlay > 1 ? nlay : 1;
+}
+/* target_layers_of without vt_get: pass_begin decides R.pass_layers BEFORE the attachment loop calls vt_get on every
+ * target, and vt_get may create/upload/submit mid-record (it changed the boot/island timing enough to lose the
+ * thumbnail chain on every run, kill-switch included, because the call happened before the env check). Everything
+ * target_layers_of reads off the VTex is derivable from the builder here, so the pre-pass creates nothing; the real
+ * vt_get in the loop below still does. A texture that already has an image just uses it. */
+static int target_layers_of_pure(const TargetRef *r) {
+    Tex *t = r->tex;
+    Fmt f;
+    int ex = 0, dec = 0, lvl0, lay0, nlay, tot, is3d;
+    VkFormat vkfmt;
+    VkFlags aspect;
+    if (!vk_layered_on() || !t || t->dead) return 1;
+    if (t->vk) return target_layers_of(r, (VTex *)t->vk);
+    if (t->b.samples > 1 || dec) return 1;
+    if ((r->view.set & 0x84) == 0x84 && r->view.format && r->view.format != t->b.format) return 1;
+    vkfmt = tex_vkfmt(t->b.format, &ex, &dec);
+    if (!vkfmt || dec || !nvn_front_fmt(t->b.format, &f)) return 1;      /* vt_get would fall back to RGBA8: stay slices */
+    aspect = fmt_aspect(vkfmt);
+    is3d = t->b.target == 2;
+    if (RS_ON && !dec && rs_screen_class(t->b.width > 0 ? t->b.width : 1, t->b.height > 0 ? t->b.height : 1) &&
+        (((t->b.target == 1 || t->b.target == 5) && nvn_front_tex_layers(t) == 1) || t->b.target == 4) &&
+        !(rs_ui_native() && wintex_is(t)) &&
+        (aspect != VK_IMAGE_ASPECT_COLOR_BIT || (f.kind != 4 && fmt_supported(vkfmt, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)))) return 1;   /* vt_get would scale it (vt->rs) */
+    lvl0 = target_level(r);
+    if (is3d) {
+        if (aspect != VK_IMAGE_ASPECT_COLOR_BIT) return 1;
+        if (f.kind == 4 || !fmt_supported(vkfmt, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return 1;
+        tot = lvl_(t->b.depth > 0 ? t->b.depth : 1, lvl0);
+        lay0 = (r->view.set & 0x82) == 0x82 ? r->view.lay0 : 0;
+        if (lay0 > 0) return 1;      /* a genuine single slice at an offset keeps slices */
+        nlay = tot;      /* a 3D target bound at layer 0 is bound whole (see target_layers_of) */
+    } else {
+        VTex probe;
+        EView e;
+        memset(&probe, 0, sizeof probe);
+        probe.levels = nvn_front_tex_levels(t);   /* eview_of reads only this from the VTex */
+        eview_of(t, &probe, &r->view, &e);
+        if (e.target != 4 && e.target != 6) return 1;
+        lay0 = e.lay0; nlay = e.nlay; tot = nvn_front_tex_layers(t);
+        if (lay0 < 0 || lay0 >= tot) lay0 = 0;
+        if (nlay <= 0 || lay0 + nlay > tot) nlay = tot - lay0;
+    }
+    return nlay > 1 ? nlay : 1;
+}
 static VkImageView target_view(const TargetRef *r, VTex *vt) {
     EView e;
     eview_of(r->tex, vt, &r->view, &e);
-    memset(e.swz, 0, 4); e.nlvl = 1; e.nlay = 1; e.format = r->tex->b.format; e.target = 1; e.dsmode = 0;
+    memset(e.swz, 0, 4); e.nlvl = 1; e.format = r->tex->b.format; e.target = 1; e.dsmode = 0;
+    { int nl = R.pass_layers > 1 ? target_layers_of(r, vt) : 1; e.nlay = nl == R.pass_layers ? nl : 1; }      /* layered pass: the array view; anything inconsistent falls back to the slice */
     if ((r->view.set & 0x84) == 0x84 && r->view.format) e.format = r->view.format;
     return vt_view(vt, &e, -1, 1)->view;
 }
@@ -2221,6 +2310,31 @@ static int pass_begin(void) {
     if (R.recording && R.slot[R.cur].ipool >= 16) { cmd_submit(NULL, NULL); g_pool_splits++; }
     cmd_begin();
     R.pass_rs = 0;
+    R.pass_layers = 1;
+    {   /* a layered pass (gl_Layer over several slices of a 3D/2D-array target): every attachment bound below must
+         * agree on the same layer count, or the pass keeps the slice attachments (and layerCount 1). Pure (no vt_get):
+         * the attachment loop below makes/uploads the images as it always did. */
+        int want = 0, single = 0, bad = 0;
+        for (int i = 0; i < R.ncol; i++) {
+            Tex *t = R.col[i].tex;
+            int li;
+            if (!t || t->dead) continue;
+            li = target_layers_of_pure(&R.col[i]);
+            if (li > 1) { if (!want) want = li; else if (li != want) bad = 1; } else single = 1;
+        }
+        if (R.depth.tex && !R.depth.tex->dead) {
+            int ex2 = 0, dec2 = 0;
+            VkFormat dfmt = tex_vkfmt(R.depth.tex->b.format, &ex2, &dec2);
+            if (!dfmt || fmt_aspect(dfmt) != VK_IMAGE_ASPECT_COLOR_BIT) {   /* a colour format bound as depth is reported (and not made an attachment) below, as before */
+                int li = target_layers_of_pure(&R.depth);
+                if (li > 1) { if (!want) want = li; else if (li != want) bad = 1; } else single = 1;
+            }
+        }
+        if (want > 1 && !single && !bad) {
+            R.pass_layers = want;
+            if (bdlog_on()) { static int nl; Tex *c0 = R.ncol ? R.col[0].tex : NULL; if (nl++ < 20) { View *tv = R.ncol ? &R.col[0].view : NULL; printf("bdlog: layered pass: %d layers, first target %p %dx%dx%d format 0x%x tg%d vset%x lvl%d+%d lay%d+%d, %d colour, depth %d\n", want, c0 ? (void *)c0->mem : NULL, c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? c0->b.depth : 0, c0 ? (int)c0->b.format : 0, c0 ? (int)c0->b.target : 0, tv ? (int)tv->set : 0, tv ? (int)tv->lvl0 : 0, tv ? (int)tv->nlvl : 0, tv ? (int)tv->lay0 : 0, tv ? (int)tv->nlay : 0, R.ncol, R.depth.tex && !R.depth.tex->dead); fflush(stdout); } }
+        }
+    }
     memset(ca, 0, sizeof ca); memset(&da, 0, sizeof da);
     for (int i = 0; i < R.ncol; i++) {
         Tex *t = R.col[i].tex;
@@ -2230,6 +2344,8 @@ static int pass_begin(void) {
         if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { nvn_vk_missing("a depth format bound as colour target"); continue; }
         alias_pull_vk(t); nvn_front_rt_note(t); rt_note_cpu_read_vk(t, target_level(&R.col[i]));
         t->gpu_written = 1;
+        if (bdlog_on() && bd_tex(t)) { static LONG64 bf = -1; static Tex *bt; LONG64 bf_now = nvn_front_frame_next(); if (bf_now != bf || bt != t) { bf = bf_now; bt = t; printf("bdlog: frame %lld pass target%d mem %p guest %llx level %d rt %lld\n", (long long)bf_now, i, (void *)t->mem, (unsigned long long)t->guest, target_level(&R.col[i]), t->rt_tick); if (t == g_bd_fresh && bf_now > 2500 && bf_now - g_bd_fresh_frame < 30) { g_bd_dump = t; if (!g_flk_log) { CreateDirectoryA("flicker", NULL); printf("bdlog: frame %lld fresh-capture draw log on%c", (long long)bf_now, 10); fflush(stdout); g_flk_log = 3; } } } }
+        if (bdlog_on() && t->b.format == 0x25 && t->b.width == 240 && t->b.height == 135 && nvn_front_frame_next() > 2500) { static int thumb_done; if (!thumb_done) { thumb_done = 1; g_thumb_tex = t; CreateDirectoryA("flicker", NULL); printf("bdlog: frame %lld thumbnail writer pass mem %p guest %llx: draw log on%c", (long long)nvn_front_frame_next(), (void *)t->mem, (unsigned long long)t->guest, 10); fflush(stdout); if (!g_flk_log) g_flk_log = 2; } }
         VTex *bc = bc_rt(&R.col[i], vt);
         if (bc) {                                  /* a compressed texture: its scratch is the attachment */
             vt_layout(bc, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -2282,7 +2398,7 @@ static int pass_begin(void) {
         }
     }
     cmd_begin();                                   /* vt_get may have submitted (ring wrap) */
-    ri.renderArea.extent.width = (uint32_t)w; ri.renderArea.extent.height = (uint32_t)h; ri.layerCount = 1; ri.colorAttachmentCount = (uint32_t)R.ncol; ri.pColorAttachments = ca;
+    ri.renderArea.extent.width = (uint32_t)w; ri.renderArea.extent.height = (uint32_t)h; ri.layerCount = (uint32_t)(R.pass_layers > 1 ? R.pass_layers : 1); ri.colorAttachmentCount = (uint32_t)R.ncol; ri.pColorAttachments = ca;
     if (g_pt_on > 0) { Tex *c0 = R.ncol ? R.col[0].tex : NULL; pt_mark(w, h, R.ncol, c0 ? (int)c0->b.format : 0, ri.pDepthAttachment != NULL, c0 && wintex_is(c0), 0); }
     CKPT_OP("pass begin (first colour view, w, h, colour count)", ca[0].imageView, w, h, R.ncol);
     vkCmdBeginRendering(R.cmd, &ri);
@@ -4126,16 +4242,63 @@ static VkCommandBuffer g_b0_cmd;
 static uint64_t g_b0_epoch;
 static int g_b0_valid;
 /* F12 (vk_present2): one line a draw: its target, programs and the fragment stage's bound textures (memory addresses: what stays the same between frames) */
-static int g_flk_log;
+static Tex *g_flk_tex;               /* TEST: the 1920x1080 format-0x25 texture sampled by program #295 in a logged frame: dumped at its present */
+static Tex *g_5390_tex[4];           /* TEST: inputs of program #5390 (the backdrop capture) in a logged frame: dumped at its present */
+static void save_bmp_vk(const char *path, VTex *vt);   /* fwd (defined below) */
+static Tex *g_step_prev_tgt, *g_step_prev_t0;          /* TEST: previous logged draw's target/tex0 (thumb-chain step dumps) */
+static int g_step_prev_prog, g_step_armed, g_step_done, g_step_seq;
+static LONG64 g_step_prev_frame;
 static void flk_log_draw(void) {
     Tex *c0 = R.ncol ? R.col[0].tex : NULL, *d = R.depth.tex;
+    Tex *step_t0 = NULL;
+    {   /* TEST (SSBU_VK_BDLOG): dump the PREVIOUS draw's target now (it is recorded, nothing since overwrites it yet),
+         * for each step of the 240x135 thumbnail chain (#9243 -> 9600/9601 ping-pong -> 9248 LUT -> 9250 -> #5390),
+         * in the first frame the chain is seen whole (armed by a 240 target sampling the 960x540 scene). One-shot:
+         * the #5390 1920 output ends the sequence. save_bmp_vk/read_region submits and waits mid-stream. */
+        LONG64 fr = nvn_front_frame_next();
+        if (g_step_prev_frame != fr) { g_step_armed = 0; g_step_seq = 0; }
+        if (bdlog_on() && !g_step_done && g_step_armed && g_step_prev_tgt && !g_step_prev_tgt->dead && g_step_prev_tgt->vk && g_step_prev_frame == fr) {
+            Tex *pt = g_step_prev_tgt;
+            int is240 = pt->b.format == 0x25 && pt->b.width == 240 && pt->b.height == 135;
+            int islut = pt->b.format == 0x3f && pt->b.width == 8 && pt->b.height == 8 && g_step_prev_t0 && g_step_prev_t0->b.width == 240 && g_step_prev_t0->b.height == 135;
+            int isbig = pt->b.format == 0x25 && pt->b.width == 1920 && pt->b.height == 1080 && g_step_prev_t0 && g_step_prev_t0->b.width == 240 && g_step_prev_t0->b.height == 135;
+            if (is240 || islut || isbig) {
+                char path[96];
+                snprintf(path, sizeof path, "flicker/step%lld_%02d_p%d.bmp", (long long)fr, g_step_seq, g_step_prev_prog);
+                printf("bdlog: step dump frame %lld seq %d prog #%d target %p %dx%d fmt 0x%x -> %s%c", (long long)fr, g_step_seq, g_step_prev_prog, (void *)pt->mem, pt->b.width, pt->b.height, (int)pt->b.format, path, 10);
+                fflush(stdout);
+                save_bmp_vk(path, (VTex *)pt->vk);
+                if (isbig || ++g_step_seq > 24) g_step_done = 1;
+            }
+        }
+    }
     printf("draw: frame %lld target %p %dx%d format 0x%x depth %p vs #%d fs #%d textures:", (long long)nvn_front_frame_next(), c0 ? (void *)c0->mem : NULL, c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? (int)c0->b.format : 0,
            d ? (void *)d->mem : NULL, R.prog[0] ? R.prog[0]->serial : -1, R.prog[1] ? R.prog[1]->serial : -1);
+    if (c0) {   /* TEST (SSBU_VK_BDLOG): the target's view and whether the stages touch gl_Layer (the LUT-build draw) */
+        View *tv = &R.col[0].view;
+        int glv = 0, glf = 0;
+        for (int s2 = 0; s2 < 2; s2++) {
+            Stage *st = R.prog[s2] ? &R.prog[s2]->st[s2] : NULL;
+            if (!st || !st->text || st->len <= 0) continue;
+            for (int i2 = 0; i2 + 8 <= st->len; i2++) if (!memcmp(st->text + i2, "gl_Layer", 8)) { if (s2 == 0) glv = 1; else glf = 1; break; }
+        }
+        printf("[tgt0 %dx%dx%d tg%d vset%x vfmt%x lvl%d+%d lay%d+%d passlay%d glayer vs%d fs%d]", c0->b.width, c0->b.height, c0->b.depth, (int)c0->b.target,
+               (int)tv->set, (int)tv->format, (int)tv->lvl0, (int)tv->nlvl, (int)tv->lay0, (int)tv->nlay, R.pass_layers, glv, glf);
+    }
     for (int u = 0; u < 32; u++) if (R.nvn_tex[1][u]) {
         Tex *t = NULL; View v; SamplerParams sp;
-        printf(" %d:%p", u, (nvn_front_handle(R.tpool, R.spool, R.nvn_tex[1][u], &t, &v, &sp) & 1) && t ? (void *)t->mem : NULL);
+        int ok = (nvn_front_handle(R.tpool, R.spool, R.nvn_tex[1][u], &t, &v, &sp) & 1) && t;
+        printf(" %d:%p", u, ok ? (void *)t->mem : NULL);
+        if (ok && u < 4) printf("[%x %dx%dx%d g%llx v%x s%d%d%d%d l%d+%d]", (int)t->b.format, t->b.width, t->b.height, t->b.depth, (unsigned long long)t->guest, (int)v.format, v.swz[0], v.swz[1], v.swz[2], v.swz[3], v.lvl0, v.nlvl);
+        if (ok && u < 4) printf("[A %llx rt%lld at%lld gw%d win%d vk%d d%d]", t->alias_from ? (unsigned long long)t->alias_from->guest : 0ull, t->rt_tick, t->alias_tick, t->gpu_written, wintex_is(t), t->vk ? (int)((VTex *)t->vk)->fmt : -1, t->dirty);
+        if (ok && u == 0 && t->b.format == 0x25 && t->b.width == 1920 && t->b.height == 1080 && R.prog[1] && R.prog[1]->serial == 295) g_flk_tex = t;
+        if (ok && u < 4 && R.prog[1] && R.prog[1]->serial == 5390) g_5390_tex[u] = t;
+        if (ok && u == 0) step_t0 = t;
     }
     printf("%c", 10);
+    g_step_prev_tgt = c0; g_step_prev_t0 = step_t0; g_step_prev_frame = nvn_front_frame_next();
+    g_step_prev_prog = R.prog[1] ? R.prog[1]->serial : -1;
+    if (c0 && c0->b.format == 0x25 && c0->b.width == 240 && c0->b.height == 135 && step_t0 && step_t0->b.width == 960 && step_t0->b.height == 540) g_step_armed = 1;   /* first thumb-chain draw: 960x540 -> 240 */
 }
 static int draw_prepare(unsigned prim) {
     if (g_vk_exiting || vk_nodraw()) return 0;
@@ -4824,6 +4987,7 @@ static void vk_present_movie(void *arg) {
 static void blit_tex(Tex *s, const View *sv, const int *sr, Tex *d, const View *dv, const int *dr, int linear) {
     if (s->alias_from) { vt_get(s); alias_refresh_vk(s, 0); }
     VTex *vs = vt_get(s), *vd = vt_get(d);
+    if (bdlog_on() && (bd_tex(d) || bd_tex(s))) printf("bdlog: frame %lld blit src %llx fmt0x%x %dx%d mem %p -> dst %llx fmt0x%x %dx%d mem %p rect_s %d,%d,%d,%d rect_d %d,%d,%d,%d lin %d\n", (long long)nvn_front_frame_next(), (unsigned long long)s->guest, (int)s->b.format, s->b.width, s->b.height, (void *)s->mem, (unsigned long long)d->guest, (int)d->b.format, d->b.width, d->b.height, (void *)d->mem, sr[0], sr[1], sr[3], sr[4], dr[0], dr[1], dr[3], dr[4], linear);
     VkImageBlit b;
     d->gpu_written = 1; d->cb_landed = 0;
     const int same = vs == vd;                     /* a copy inside one texture (another level or layer): both ends in the GENERAL layout */
@@ -5719,6 +5883,10 @@ static void vk_present2(void *arg, int progress) {
             char path[64]; snprintf(path, sizeof path, "flicker/f%lld.bmp", (long long)frame); save_bmp_vk(path, vt);
             if (!--left) { fflush(stdout); setvbuf(stdout, NULL, _IOFBF, 1 << 20); g_flk_log = 2; }      /* (~1000 writes a draw otherwise: stdout is unbuffered, boot.c) */
         }
+        if (g_flk_tex && g_flk_tex->vk && !g_flk_tex->dead) { VTex *bv = g_flk_tex->vk; g_flk_tex = NULL; save_bmp_vk("flicker/backdrop.bmp", bv); printf("flicker sample: backdrop texture dumped at frame %lld%c", (long long)frame, 10); }
+        if (g_bd_dump && g_bd_dump->vk && !g_bd_dump->dead) { VTex *bv2 = g_bd_dump->vk; g_bd_dump = NULL; char path[64]; snprintf(path, sizeof path, "flicker/bd_%lld.bmp", (long long)frame); save_bmp_vk(path, bv2); printf("bdlog: fresh texture dumped at frame %lld%c", (long long)frame, 10); }
+        for (int s39 = 0; s39 < 4; s39++) if (g_5390_tex[s39] && g_5390_tex[s39]->vk && !g_5390_tex[s39]->dead) { VTex *bv3 = g_5390_tex[s39]->vk; g_5390_tex[s39] = NULL; char path[64]; snprintf(path, sizeof path, "flicker/in5390_%d.bmp", s39); save_bmp_vk(path, bv3); printf("bdlog: #5390 input %d dumped at frame %lld%c", s39, (long long)frame, 10); }
+        if (g_thumb_tex && g_thumb_tex->vk && !g_thumb_tex->dead) { VTex *bv4 = g_thumb_tex->vk; g_thumb_tex = NULL; char path[64]; snprintf(path, sizeof path, "flicker/thumbfirst_%lld.bmp", (long long)frame); save_bmp_vk(path, bv4); printf("bdlog: thumbnail dumped at frame %lld%c", (long long)frame, 10); }
     }
     {   /* session 9, SSBU_SHOT_BATTLE=<n>: one picture at the n-th battle frame (dispatches and more than 120 draws), i.e. at the
          * same moment of the fight whatever the loading took: battle_<n>.bmp in SSBU_SHOT_DIR */

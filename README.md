@@ -60,6 +60,11 @@ RTX 3070, 1280x720, vsync off) are summarized in [docs/RENDERER_PERFORMANCE_LOG.
   stamp-validated arena front-cache, `TOMO_AFRONT=2`): in a same-binary A/B, vertex-buffer
   preparation fell 9-19% per draw with no whole-frame change, because busy OpenGL frames are
   SyncWait-bound rather than preparation-bound (details in the log).
+- Vulkan layered render targets (`SSBU_VK_LAYERED=0` restores the previous slice behaviour): a 3D or 2D-array
+  colour target bound over several layers now gets a layered attachment, so fragments written through
+  `gl_Layer` land in every slice instead of collapsing into slice 0. This targets the wishing-fountain
+  wishes-menu backdrop, which flickered to a blue mask: its 240x135 thumbnail chain builds an 8x8x8
+  colour-grade LUT in a single layered draw, and the slices past the first were left unwritten.
 - Full per-window tables for both renderers, caveats, and how to reproduce a run:
   [docs/RENDERER_PERFORMANCE_LOG.md](docs/RENDERER_PERFORMANCE_LOG.md),
   [docs/VULKAN_PERFORMANCE_PLAN.md](docs/VULKAN_PERFORMANCE_PLAN.md),
