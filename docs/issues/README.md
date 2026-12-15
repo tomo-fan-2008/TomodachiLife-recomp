@@ -3,10 +3,8 @@
 Snapshot of the issue tracker at https://github.com/josiahg2502-glitch/TomodachiLife-recomp/issues, captured 2026-12-15 via the GitHub API.
 One Markdown file per issue (report + comments, verbatim), named `<number>-<slug>.md`.
 
-**75 issues included.** Relevance screening: every tracker issue is a report, question, or 
-feature request about this project (the port, its installer/tooling, or running it on Windows/Linux/
-Steam Deck/Android), so all are kept — including duplicates (e.g. the repeated malware false-positive
-reports) and the internal technical issues (#64–#67).
+**43 open issues included.** (The 32 closed issues from the capture were removed on 2026-12-15 at the maintainer's request; the tracker remains the source of truth for their status.)
+Relevance screening: every tracker issue is a report, question, or feature request about this project (the port, its installer/tooling, or running it on Windows/Linux/Steam Deck/Android).
 
 **Excluded (2 PRs — not issues — and 1 non-issue):**
 - PR #2 [closed]: Add lz4 to requirements — https://github.com/josiahg2502-glitch/TomodachiLife-recomp/pull/2
@@ -15,42 +13,10 @@ reports) and the internal technical issues (#64–#67).
 
 | # | Issue | State | Comments | Opened |
 |---|---|---|---|---|
-| 1 | [Tool keeps saying wrong folder.](001-tool-keeps-saying-wrong-folder.md) | closed | 1 | 2026-10-29 |
-| 3 | [60fps](003-60fps.md) | closed | 2 | 2026-10-29 |
-| 4 | [Error During Converting Game Code Phase.](004-error-during-converting-game-code-phase.md) | closed | 1 | 2026-10-29 |
-| 5 | [linux support?](005-linux-support.md) | closed | 12 | 2026-10-29 |
-| 6 | [American English](006-american-english.md) | closed | 2 | 2026-10-29 |
-| 7 | [Perfomance issues on 30+ residents save](007-perfomance-issues-on-30-residents-save.md) | closed | 7 | 2026-10-29 |
-| 8 | [Audio Issues](008-audio-issues.md) | closed | 6 | 2026-10-29 |
-| 9 | [Custom Mii Uploader from tomodachishare](009-custom-mii-uploader-from-tomodachishare.md) | closed | 2 | 2026-10-29 |
-| 10 | [Shader Precompilation Status Unknown.](010-shader-precompilation-status-unknown.md) | closed | 1 | 2026-10-30 |
-| 11 | [Button prompts for other controllers.](011-button-prompts-for-other-controllers.md) | closed | 2 | 2026-10-30 |
-| 12 | [Resident Menu Black Face Paint](012-resident-menu-black-face-paint.md) | closed | 1 | 2026-10-30 |
-| 13 | [Installer fails at "Build tools" due to SSL Certificate Verification Error](013-installer-fails-at-build-tools-due-to-ssl-certificate-verifi.md) | closed | 1 | 2026-10-30 |
-| 14 | [Why the screen stay like this?](014-why-the-screen-stay-like-this.md) | closed | 1 | 2026-10-30 |
-| 15 | [Windows detects the file as a Trojan](015-windows-detects-the-file-as-a-trojan.md) | closed | 1 | 2026-10-30 |
-| 16 | [Pallete House Textures](016-pallete-house-textures.md) | closed | 1 | 2026-10-31 |
 | 17 | [Raise Resident Cap Mod?](017-raise-resident-cap-mod.md) | open | 1 | 2026-10-31 |
-| 18 | [1fps performance on a previous savegame](018-1fps-performance-on-a-previous-savegame.md) | closed | 2 | 2026-10-31 |
-| 19 | [The games freezes 💔](019-the-games-freezes.md) | closed | 1 | 2026-10-31 |
-| 21 | [Windows detects the file as a Trojan](021-windows-detects-the-file-as-a-trojan.md) | closed | 1 | 2026-11-02 |
-| 22 | [pip could not install zstandart pillow pycryptodome lz4 during install](022-pip-could-not-install-zstandart-pillow-pycryptodome-lz4-duri.md) | closed | 3 | 2026-11-03 |
-| 23 | [AMD crash issue](023-amd-crash-issue.md) | closed | 1 | 2026-11-03 |
-| 24 | [Black screen followed by a crash](024-black-screen-followed-by-a-crash.md) | closed | 1 | 2026-11-03 |
-| 25 | [Mouse Glitching](025-mouse-glitching.md) | closed | 1 | 2026-11-03 |
-| 26 | [Marked as trojan?](026-marked-as-trojan.md) | closed | 1 | 2026-11-03 |
-| 27 | [settings not synced, no controller gui, & time and date is apparently different or not right (time and date issues)](027-settings-not-synced-no-controller-gui-time-and-date-is-appar.md) | closed | 2 | 2026-11-04 |
-| 28 | ["open logs folder" brings you to the "work" folder instead](028-open-logs-folder-brings-you-to-the-work-folder-instead.md) | closed | 1 | 2026-11-04 |
 | 29 | [glowing mii faces seem to flash rapidly on the mii quirks screen (gifting)](029-glowing-mii-faces-seem-to-flash-rapidly-on-the-mii-quirks-sc.md) | open | 8 | 2026-11-04 |
-| 30 | [Mii volume randomly goes loud and quiet, also sometimes changes ears too](030-mii-volume-randomly-goes-loud-and-quiet-also-sometimes-chang.md) | closed | 1 | 2026-11-04 |
 | 31 | [Setup file is still detected as malware](031-setup-file-is-still-detected-as-malware.md) | open | 3 | 2026-11-05 |
-| 32 | [transferring save game from emulator causes time penalty](032-transferring-save-game-from-emulator-causes-time-penalty.md) | closed | 1 | 2026-11-05 |
-| 33 | ["Cannot find the controllers.ini file" error](033-cannot-find-the-controllers-ini-file-error.md) | closed | 1 | 2026-11-05 |
 | 34 | [Shadow flickering](034-shadow-flickering.md) | open | 11 | 2026-11-05 |
-| 35 | [mouse desynced with ingame cursor in mii facepaint editor](035-mouse-desynced-with-ingame-cursor-in-mii-facepaint-editor.md) | closed | 1 | 2026-11-05 |
-| 36 | [Mii face paints don’t update during mii creation](036-mii-face-paints-don-t-update-during-mii-creation.md) | closed | 1 | 2026-11-05 |
-| 37 | [F12 (flicker sample) freezes the game: its draw log takes 8-20 minutes](037-f12-flicker-sample-freezes-the-game-its-draw-log-takes-8-20.md) | closed | 0 | 2026-11-05 |
-| 39 | [Install failure on Steam deck](039-install-failure-on-steam-deck.md) | closed | 2 | 2026-11-05 |
 | 40 | [False Positive On Windows Defender - Quarantine](040-false-positive-on-windows-defender-quarantine.md) | open | 2 | 2026-11-06 |
 | 41 | [Graphical Issues on integrated graphics](041-graphical-issues-on-integrated-graphics.md) | open | 2 | 2026-11-06 |
 | 42 | [Can't input text on Steam Deck](042-can-t-input-text-on-steam-deck.md) | open | 3 | 2026-11-06 |
@@ -92,4 +58,4 @@ reports) and the internal technical issues (#64–#67).
 | 78 | [can't compile the game with update](078-can-t-compile-the-game-with-update.md) | open | 0 | 2026-12-07 |
 
 ---
-*Captured 2026-12-15 from https://github.com/josiahg2502-glitch/TomodachiLife-recomp/issues (GitHub API, state=all). Numbers with no file: #2 and #38 are pull requests (above); #20 excluded as a non-issue.*
+*Captured 2026-12-15 from https://github.com/josiahg2502-glitch/TomodachiLife-recomp/issues (GitHub API, state=all). Closed issues removed 2026-12-15; numbers with no file: #2 and #38 are pull requests (above), #20 excluded as a non-issue, and the 32 closed issues listed in git history (commit bb67dd7).*
