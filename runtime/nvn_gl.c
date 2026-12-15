@@ -750,29 +750,41 @@ static float rs_factor(void) {
  * k times wider than the game's (k = the aspect / 16:9; the resolution scale's per-axis mapping does the rest), the vertex
  * stages multiply the clip-space x of their positions by 1/k on such targets (mx_translate.c mx_wide_fix: hor+, the 3D
  * scene shows more at the sides, menus stay 16:9 in the middle; full-screen passes keep covering the picture), and the
- * present fits the wider picture to the window. */
-static float g_wide_k = -1.0f;
+ * present fits the wider picture to the window. With widescreen = auto the window may be stretched freely at any time:
+ * nvn_wide_poll (at every present) follows its aspect and remakes the screen-sized targets at the new width, so the
+ * resolution adjusts on the fly, not only the picture's fit. */
+static volatile float g_wide_k = -1.0f;              /* volatile: the game's cameras read it (nvn_wide_k) from guest threads while the render thread re-widens the targets */
+static int g_wide_live;                            /* widescreen = auto (and no fixed TOMO_WIDESCREEN): the window's aspect is followed live */
+static float wide_k_from_aspect(float a) {
+    if (a > 4.0f) a = 4.0f;                         /* sanity cap only: ultrawide and onwards (21:9, 32:9, ...) */
+    float k = a > 0 ? a / (16.0f / 9.0f) : 1.0f;
+    return k > 1.01f ? k : 1.0f;
+}
+static float wide_compute(void) {                  /* the widening of the window/monitor as it is now */
+    float a = gfx_widescreen();
+    const char *e = getenv("TOMO_WIDESCREEN");
+    if (e) a = !_stricmp(e, "auto") ? -1.0f : strchr(e, ':') && atof(strchr(e, ':') + 1) > 0 ? (float)(atof(e) / atof(strchr(e, ':') + 1)) : (float)atof(e);
+    g_wide_live = a < 0;
+    if (a < 0) {
+        const GfxOptions *o = gfx_options();
+#ifdef _WIN32
+        MONITORINFO mi;
+        memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi;
+        float ca = display_client_aspect();         /* the window as it is (stretched wider than configured counts) */
+        if (o->window_mode && GetMonitorInfoA(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi) && mi.rcMonitor.bottom > mi.rcMonitor.top)
+            a = (float)(mi.rcMonitor.right - mi.rcMonitor.left) / (float)(mi.rcMonitor.bottom - mi.rcMonitor.top);
+        else a = ca > 0 ? ca : (float)o->width / (float)o->height;
+#else
+        float display_screen_aspect(void);          /* display.c: the screen of the SDL window */
+        float sa = o->window_mode ? display_screen_aspect() : display_client_aspect();
+        a = sa > 0 ? sa : (float)o->width / (float)o->height;
+#endif
+    }
+    return wide_k_from_aspect(a);
+}
 static float wide_k(void) {
     if (g_wide_k < 0) {
-        float a = gfx_widescreen();
-        const char *e = getenv("TOMO_WIDESCREEN");
-        if (e) a = !_stricmp(e, "auto") ? -1.0f : strchr(e, ':') && atof(strchr(e, ':') + 1) > 0 ? (float)(atof(e) / atof(strchr(e, ':') + 1)) : (float)atof(e);
-        if (a < 0) {
-            const GfxOptions *o = gfx_options();
-#ifdef _WIN32
-            MONITORINFO mi;
-            memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi;
-            if (o->window_mode && GetMonitorInfoA(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi) && mi.rcMonitor.bottom > mi.rcMonitor.top)
-                a = (float)(mi.rcMonitor.right - mi.rcMonitor.left) / (float)(mi.rcMonitor.bottom - mi.rcMonitor.top);
-            else a = (float)o->width / (float)o->height;
-#else
-            float display_screen_aspect(void);          /* display.c: the screen of the SDL window */
-            float sa = o->window_mode ? display_screen_aspect() : 0.0f;
-            a = sa > 0 ? sa : (float)o->width / (float)o->height;
-#endif
-        }
-        float k = a > 0 ? a / (16.0f / 9.0f) : 1.0f;
-        g_wide_k = k > 1.01f ? (k > 1.35f ? 1.35f : k) : 1.0f;      /* 21:9 (2.4:1) at most: no 32:9 (user 2026-11-01) */
+        g_wide_k = wide_compute();
         if (g_wide_k != 1.0f) printf("nvn_gl: widescreen: %.3f:1, the screen-sized targets %.3f times as wide as the game's (OpenGL)%c", 16.0f / 9.0f * g_wide_k, g_wide_k, 10);
     }
     return g_wide_k;
@@ -780,6 +792,7 @@ static float wide_k(void) {
 float nvn_wide_k(void) { return wide_k(); }
 static int g_wide_camera;                         /* the game's cameras are given the wide aspect (tomo.c): the squeeze is for 2D only */
 void nvn_wide_camera(void) { g_wide_camera = 1; }
+int nvn_wide_camera_on(void) { return g_wide_camera; }      /* nvn_vk_draw.c: its vertex stages are translated with the same wide mode */
 static int rs_on(void) { return rs_factor() != 1.0f || wide_k() != 1.0f; }
 static int rs_class(const TexBuilder *b) {
     Fmt f;
@@ -798,6 +811,7 @@ static struct { TexBuilder b; TexObj o; VNode *views; int glevels; Tex *crop, *s
 static int g_spare_n;
 static LONG64 g_spare_hits, g_spare_kept, g_spare_full;
 static LONG64 g_spare_same_mem, g_spare_cleared;
+static int g_wide_drop;                            /* nvn_wide_poll: tex_free_gl must not keep a spare (keyed by the builder, not the storage width) at a live resize */
 /* The game remakes a render target over the same pool memory and may read what the last one there held (a UI layer
  * kept from frame to frame): a spare made at the same memory is taken first, its texels are the right ones. A spare from
  * other memory holds another target's picture: it is cleared to zero (a new GL texture would start out that way). */
@@ -1780,7 +1794,7 @@ static void tex_free_gl(Tex *t) {
         }
         g_freed_n++;
     }
-    if (t->gpu_written && t->o.gl && !t->o.alias && g_rb != &rb_vk) {
+    if (t->gpu_written && t->o.gl && !t->o.alias && g_rb != &rb_vk && !g_wide_drop) {
         /* dynamic resolution (the game lowers its render size while frames are slow, a new size every frame): at most a few
          * spares of one shape and SPARE_MAX in all; the oldest goes (freed for real) to make room */
         int same = 0, oldest_same = -1;
@@ -1810,6 +1824,87 @@ static void tex_free_gl(Tex *t) {
     tex_crop_free(t->crop); t->crop = NULL;
     tex_crop_free(t->scratch); t->scratch = NULL;    /* (once never freed: a texture and its handles per remade target, until the driver's residency limit) */
     tex_release_packaged(t);
+}
+
+/* Live widescreen (nvn_wide_poll, at every present): the screen-sized targets are remade at the new width (their GL
+ * storage is made again here, and the picture the old storage held is blitted into the new one, centred, so the resize
+ * does not flash black; the game redraws the rest within the frame). The spare list is keyed by the builder alone, not
+ * the storage width, so spares of the dropped shapes go for real instead of being retaken at the wrong width. */
+static void rs_blit(GLuint from, int fl, GLuint to, int tl, GLenum att, const int *a, const int *b, GLbitfield mask);   /* below */
+static int rs_dims(const TexBuilder *b) {          /* rs_class without the on/off gate: what would be widened/scaled at k != 1 or a scale != 1 */
+    Fmt f;
+    if ((b->target != 1 && b->target != 4) || b->samples > 1 || (b->target == 1 && b->depth > 1) || (b->flags & 0x10) || !fmt_get(b->format, &f) || f.kind == 4) return 0;
+    for (int k = 0; k < 7; k++) if (b->width == 1920 >> k && b->height == 1080 >> k) return 1;
+    return 0;
+}
+static void gl_wide_drop(void) {
+    for (int i = g_spare_n - 1; i >= 0; i--) {
+        if (!rs_dims(&g_spare[i].b)) continue;
+        for (VNode *n = g_spare[i].views, *next; n; n = next) { next = n->next; texobj_free(&n->o, 1); free(n); }
+        texobj_free(&g_spare[i].o, 0);
+        tex_crop_free(g_spare[i].crop); tex_crop_free(g_spare[i].scratch);
+        memmove(&g_spare[i], &g_spare[i + 1], sizeof g_spare[0] * (size_t)(g_spare_n - 1 - i)); g_spare_n--;
+    }
+    g_wide_drop = 1;
+    int n = 0;
+    for (Tex *t = nvn_front_tex_first(); t; t = t->all_next) {
+        if (t->dead || !t->o.gl || !rs_dims(&t->b)) continue;
+        GLuint old = t->o.gl;
+        int ow = tw(t), oh = th(t);
+        TexObj oo = t->o;                          /* the old storage: kept (not freed) until its picture is blitted into the new one */
+        alias_handoff(t);
+        if (g_rbp_n) rb_tex_gone(t);
+        if (t->frz_snap) { glDeleteTextures(1, &t->frz_snap); t->frz_snap = 0; }
+        for (VNode *vn = t->views, *next; vn; vn = next) { next = vn->next; texobj_free(&vn->o, 1); free(vn); }
+        t->views = NULL;
+        tex_crop_free(t->crop); t->crop = NULL;
+        tex_crop_free(t->scratch); t->scratch = NULL;
+        memset(&t->o, 0, sizeof t->o); t->glevels = 0;
+        tex_realize(t);                            /* made again at the new width (g_wide_k was switched first, in wide_apply) */
+        if (t->o.gl && t->o.gl != old && !oo.alias) {
+            Fmt f;
+            GLenum att = GL_COLOR_ATTACHMENT0_; GLbitfield mask = GL_COLOR_BUFFER_BIT;
+            if (fmt_get(t->b.format, &f)) {
+                mask = f.kind == 0 ? GL_COLOR_BUFFER_BIT : f.kind == 1 ? GL_DEPTH_BUFFER_BIT : f.kind == 2 ? GL_STENCIL_BUFFER_BIT : GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
+                att = f.kind == 0 ? GL_COLOR_ATTACHMENT0_ : f.kind == 1 ? GL_DEPTH_ATTACHMENT_ : f.kind == 2 ? GL_STENCIL_ATTACHMENT_ : GL_DEPTH_STENCIL_ATTACHMENT_;
+            }
+            int nw = tw(t), nh = th(t), cw = ow < nw ? ow : nw, ch = oh < nh ? oh : nh;
+            if (cw > 0 && ch > 0) {
+                int a[4] = {(ow - cw) / 2, (oh - ch) / 2, (ow + cw) / 2, (oh + ch) / 2}, b[4] = {(nw - cw) / 2, (nh - ch) / 2, (nw + cw) / 2, (nh + ch) / 2};
+                rs_blit(old, 0, t->o.gl, 0, att, a, b, mask);
+            }
+        }
+        texobj_free(&oo, 0);                       /* to the grave: deleted once the blit is done with it */
+        n++;
+    }
+    g_wide_drop = 0;
+    printf("nvn_gl: widescreen resize: %d screen-sized targets remade at the new width, the picture carried over (OpenGL)\n", n);
+}
+static void wide_apply(float nk) {                 /* render thread, from nvn_wide_poll: switch first, so the remakes build at the new width */
+    g_wide_k = nk;
+    if (g_rb == &rb_vk) nvn_vk_wide_drop(); else gl_wide_drop();
+    printf("nvn_gl: widescreen: %.3f:1, the screen-sized targets %.3f times as wide as the game's (window stretched, on the fly)%c", 16.0f / 9.0f * nk, nk, 10);
+}
+/* At every present (both back ends): with widescreen = auto, follow the window's aspect. Remaking every screen-sized
+ * target flashes the picture they held and hitches, so during a stretch it waits for the aspect to stand still for
+ * 15 presents (~250 ms: the drag is over), differs by more than 2%, and at most once every 45 frames. While an
+ * interactive drag runs (display_sizing) it does not apply at all: the release is the settle, one remake per drag. */
+void nvn_wide_poll(void) {
+    static float cand = -1.0f;
+    static int stable;
+    static long long last_apply = -1000000;
+    if (!g_wide_live) { (void)wide_k(); return; }
+    if (display_sizing()) { cand = -1.0f; stable = 0; return; }
+    float a = display_client_aspect();
+    if (a <= 0) return;
+    if (cand < 0 || (a > cand ? a - cand : cand - a) > 0.005f * cand) { cand = a; stable = 0; return; }
+    if (++stable < 15) return;
+    stable = 0;
+    float cur = wide_k(), ka = wide_k_from_aspect(a), d = ka > cur ? ka - cur : cur - ka;
+    if (d <= 0.02f * cur) return;
+    if ((long long)g_st.frames - last_apply < 45) return;
+    last_apply = g_st.frames;
+    wide_apply(ka);
 }
 
 /* GL sampler objects are shared by value and never deleted. */
@@ -4011,8 +4106,9 @@ static int stage_glsl(Prog *p, int s, const uint32_t *key) {
     if (!st->code || s > 1) return 0;
     if (!st->dumped) { st->dumped = 1; g_st.binary_used++; dump_binary(p, s); }
     if (st->glsl_state == 2) return 0;
+    const int wmode = wide_k() != 1.0f ? 1 + g_wide_camera : 0;      /* live widescreen: the stage must have been translated in today's mode (mx_wide_fix / vec2 mx_fcs) */
     uint32_t dep_a = s == 0 ? st->glsl_dep : 0;
-    if (st->glsl_state == 1 && ((key[0] ^ st->glsl_key[0]) & dep_a) == 0 && ((key[1] ^ st->glsl_key[1]) & dep_a) == 0 &&
+    if (st->glsl_state == 1 && st->glsl_wide == wmode && ((key[0] ^ st->glsl_key[0]) & dep_a) == 0 && ((key[1] ^ st->glsl_key[1]) & dep_a) == 0 &&
         ((key[2] ^ st->glsl_key[2]) & st->glsl_tex) == 0 && ((key[3] ^ st->glsl_key[3]) & st->glsl_tex) == 0) return 1;
     if (g_shc_off < 0) g_shc_off = getenv("SSBU_NO_SHADERCACHE") != NULL;
     if (st->glsl && g_shc_off) gl_delete_program(st->glsl);
@@ -4026,9 +4122,10 @@ static int stage_glsl(Prog *p, int s, const uint32_t *key) {
         if (in.cdata) h1 = sh_hash(h1 ^ in.cdata_size, in.cdata, in.cdata_size);
         h0 = h1 ? h1 : 1;                           /* the workers' name for this stage (shd_prewarm) */
         h1 = sh_hash(h1, key, 16);
+        h1 = sh_hash(h1, &wmode, 4);                /* the cache entry is mode-specific now (live widescreen: one code, two translations) */
         for (ShEnt *e = g_shc[h1 & 4095]; e; e = e->next)
             if (e->h == h1 && e->stage == s && e->code_len == st->code_len && !memcmp(e->key, key, 16)) {
-                st->glsl = e->prog; st->glsl_state = 1;
+                st->glsl = e->prog; st->glsl_state = 1; st->glsl_wide = wmode;
                 memcpy(st->glsl_key, key, sizeof st->glsl_key);
                 st->glsl_cbufs = e->cbufs; st->glsl_ssbos = e->ssbos; st->glsl_dep = e->in_attr; st->glsl_tex = e->tex_units; st->glsl_alpha = e->uses_alpha; st->glsl_fcs = e->uses_fcs; st->glsl_ubo = e->ubo; st->glsl_ssbo_w = e->ssbo_written;
                 g_shc_hit++;
@@ -4073,7 +4170,7 @@ static int stage_glsl(Prog *p, int s, const uint32_t *key) {
             GLuint q = hit ? hit->prog : shader_binary_load(m->h2, m->src_len, &mok);
             if (q && (hit || mok)) {
                 if (!hit) { ShSrc *e = calloc(1, sizeof *e); e->h = m->h2; e->len = m->src_len; e->prog = q; e->next = g_shs[m->h2 & 4095]; g_shs[m->h2 & 4095] = e; if (q < 65536) g_prog_src[q] = e; }
-                st->glsl = q; st->glsl_state = 1;
+                st->glsl = q; st->glsl_state = 1; st->glsl_wide = wmode;
                 memcpy(st->glsl_key, key, sizeof st->glsl_key);
                 st->glsl_cbufs = m->cbufs; st->glsl_ssbos = m->ssbos; st->glsl_dep = m->in_attr; st->glsl_tex = m->tex_units; st->glsl_alpha = m->uses_alpha; st->glsl_fcs = m->uses_fcs; st->glsl_ubo = m->ubo; st->glsl_ssbo_w = m->ssbo_written;
                 ShEnt *e = calloc(1, sizeof *e);
@@ -4177,7 +4274,7 @@ static int stage_glsl(Prog *p, int s, const uint32_t *key) {
         return 0;
     }
     free(src);
-    st->glsl_state = 1;
+    st->glsl_state = 1; st->glsl_wide = wmode;
     memcpy(st->glsl_key, key, sizeof st->glsl_key);
     st->glsl_cbufs = out.cbufs; st->glsl_ssbos = out.ssbos; st->glsl_dep = out.in_attr; st->glsl_tex = out.tex_units; st->glsl_alpha = out.uses_alpha; st->glsl_fcs = out.uses_fcs; st->glsl_ubo = out.ubo; st->glsl_ssbo_w = out.ssbo_written;
     if (out.ssbo_written) { static int nw; logf_limited(&nw, 5, "nvn_gl: program #%d %s stage writes storage buffers (mask 0x%x): kept in GL buffers and copied back to guest memory\n", p->serial, k_stage_name[s], out.ssbo_written); }
@@ -8531,6 +8628,7 @@ static void job_present(void *arg) {
     input_frame_draws((int)g_frame_draws);        /* nnhid.c: scripted input can wait for a screen by its draw count */
     g_frame_draws = g_frame_skipped = g_frame_clears = 0;
     g_frame_draw_index = 0;
+    nvn_wide_poll();                               /* live widescreen: a stretched window re-widens the targets (after this frame's picture is on screen) */
     list_collect();
 }
 

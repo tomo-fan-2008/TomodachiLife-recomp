@@ -17,7 +17,7 @@ typedef struct { uint8_t unit, dim, shadow; uint16_t binding; } VSmp;
 typedef struct VStage {
     uint64_t h, hb;                                /* h: this variant (code, constants, canonical key, forced outputs); hb: code and constants only */
     int stage, code_len, ok; volatile LONG state, cp_state;      /* state: 1 being made, 2 made (ok says how it went); cp_state: compute pipeline 0 none, 1 being made, 2 made */
-    uint32_t key[4], fo, in_attr, out_attr, id, cbufs, ssbos, ssbo_w, images, dep, tex_units; int uses_alpha, nsmp, cp_recorded, from_rec, fragonly, temp;      /* fragonly (session 9): handed over by a program without a vertex stage */
+    uint32_t key[4], fo, in_attr, out_attr, id, cbufs, ssbos, ssbo_w, images, dep, tex_units; int uses_alpha, nsmp, cp_recorded, from_rec, fragonly, temp, wide;      /* fragonly (session 9): handed over by a program without a vertex stage; wide: translated with MxIn.wide (stages 0/1 only, ssrc_of) */
     VkPipeline cp; VkPipelineLayout cl; VkDescriptorSetLayout cdl[2];      /* compute stage: its pipeline */
     uint32_t local[3];
     VSmp smp[64];
@@ -25,11 +25,11 @@ typedef struct VStage {
     VkPipeline lib, lib2; volatile LONG lib_state, lib2_state;      /* session 9 (SSBU_VK_GPL=2): the stage's pipeline library; lib2: a vertex stage with the empty fragment shader state */
     uint32_t bx_hint[8];                           /* TEX.B: where its handles are loaded from (MxOut.bx_hint; nvn_vk_draw.c bx_scan) */
 } VStage;
-#define MX_VK_VERSION 12u                        /* part of every hash: change it when mx_translate's Vulkan text or these records change */
-typedef struct { uint32_t magic; int32_t stage, code_len; uint32_t key[4], fo; uint64_t spv, hb; uint32_t cbufs, ssbos, ssbo_w, images, dep, tex_units, in_attr, out_attr; int32_t uses_alpha, nsmp; VSmp smp[64];  uint32_t bx_hint[8];} StageRec;
+#define MX_VK_VERSION 13u                        /* part of every hash: change it when mx_translate's Vulkan text or these records change */
+typedef struct { uint32_t magic; int32_t stage, code_len; uint32_t key[4], fo; uint64_t spv, hb; uint32_t cbufs, ssbos, ssbo_w, images, dep, tex_units, in_attr, out_attr; int32_t uses_alpha, wide, nsmp; VSmp smp[64];  uint32_t bx_hint[8];} StageRec;      /* wide: the record's stages 0/1 were translated with MxIn.wide (live widescreen: pw_stage stamps it, never today's mode) */
 typedef struct { uint32_t magic, key[4], fo, dep, tex; uint64_t vh; } VarRec;      /* ..\cache\vk\stage\<stage>_<hb>.var: the variants of one code */
 #define STAGEREC_MAGIC (0x52545356u + MX_VK_VERSION)
-typedef struct { int stage, code_len, serial; const uint8_t *code, *cdata; uint32_t cdata_size, local[3], smem, lmem; } SSrc;
+typedef struct { int stage, code_len, serial, wide; const uint8_t *code, *cdata; uint32_t cdata_size, local[3], smem, lmem; } SSrc;      /* wide: stages 0/1 are translated with MxIn.wide (captured once in ssrc_of: a live toggle must not restamp a queued copy) */
 static CRITICAL_SECTION g_sh_lock;
 static CONDITION_VARIABLE g_sh_cv, g_jq_cv;        /* g_sh_cv: something was finished; g_jq_cv: a job was queued */
 /* ---- Session 12: the freeze watchdog's wait registry (nvn_vk_wd.c writes the report). Every wait of ours that has no
@@ -119,7 +119,7 @@ static int ssrc_of(SSrc *o, const Prog *p, int s) {
     const Stage *st = &p->st[s];
     memset(o, 0, sizeof *o);
     if (!st->code || st->code_len <= 0) return 0;
-    o->stage = s; o->code = st->code; o->code_len = st->code_len; o->serial = p->serial;
+    o->stage = s; o->code = st->code; o->code_len = st->code_len; o->serial = p->serial; o->wide = (s == 0 || s == 1) && wide_on();
     if (st->cdata_copy && st->ctl[3]) { o->cdata = st->cdata_copy; o->cdata_size = st->ctl[3]; }      /* the front end's copy (relative to the data section, wherever the code starts) */
     memcpy(o->local, st->local, sizeof o->local); o->smem = st->smem_bytes; o->lmem = st->lmem_bytes;
     return 1;
@@ -131,6 +131,8 @@ static uint64_t ssrc_hb(const SSrc *o) {
     if (o->cdata) h = fnv(h ^ o->cdata_size, o->cdata, o->cdata_size);
     if (o->stage == 0 && !(nvn_front_clip_modes() >> 8 & 0xff)) h = fnv(h, "dm1", 3);      /* the game's depth mode -1..1: another translation of the vertex stage (MxIn.depth_m1) */
     if (o->stage == 1 && RS_ON) h = fnv(h, "rs1", 3);      /* track O: the fragment stages of a run with an internal resolution scale are another translation (MxIn.screen_scale); at 1.0 the hash is the one it always was */
+    if (o->wide && o->stage == 0) h = fnv(h, "wv0", 3);  /* widescreen: the vertex squeeze (MxIn.wide); a run without it keeps its records */
+    if (o->wide && o->stage == 1) h = fnv(h, "wv1", 3);  /* widescreen: the fragment stages read a vec2 mx_fcs */
     return fnv(h, &ver, 4);
 }
 static VkShaderModule module_from_spv(uint64_t h) {              /* any thread; NULL when the file is not there */
@@ -189,7 +191,7 @@ static void vstage_from_rec(VStage *v, const StageRec *r, uint64_t vh, VkShaderM
     v->h = vh; v->hb = r->hb; v->code_len = r->code_len; memcpy(v->key, r->key, 16); v->fo = r->fo;
     memcpy(v->bx_hint, r->bx_hint, sizeof v->bx_hint);
     v->cbufs = r->cbufs; v->ssbos = r->ssbos; v->ssbo_w = r->ssbo_w; v->images = r->images; v->dep = r->dep; v->tex_units = r->tex_units; v->in_attr = r->in_attr; v->out_attr = r->out_attr;
-    v->uses_alpha = r->uses_alpha; v->nsmp = r->nsmp; memcpy(v->smp, r->smp, sizeof v->smp);
+    v->uses_alpha = r->uses_alpha; v->wide = r->wide; v->nsmp = r->nsmp; memcpy(v->smp, r->smp, sizeof v->smp);      /* the record's own wide mode, not today's: a wide stage loaded at a narrow start must not pass vstage_get's fast path in narrow mode */
     v->mod = mod; v->ok = 1;
 }
 static int key_fits(int s, const uint32_t *want, const uint32_t *have, uint32_t dep, uint32_t tex) {
@@ -208,9 +210,9 @@ static VStage *vstage_find(uint64_t hb, int s, int code_len, const uint32_t *key
     }
     return NULL;
 }
-static VStage *vstage_new(uint64_t hb, int s, int code_len, const uint32_t *key, uint32_t fo) {      /* g_sh_lock held */
+static VStage *vstage_new(uint64_t hb, int s, int code_len, const uint32_t *key, uint32_t fo, int wide) {      /* g_sh_lock held */
     VStage *v = calloc(1, sizeof *v);
-    v->hb = hb; v->stage = s; v->code_len = code_len; memcpy(v->key, key, 16); v->fo = fo; v->id = ++g_vstage_ids; v->state = 1;
+    v->hb = hb; v->stage = s; v->code_len = code_len; memcpy(v->key, key, 16); v->fo = fo; v->id = ++g_vstage_ids; v->state = 1; v->wide = wide;
     v->next = g_vstage[hb & 4095]; g_vstage[hb & 4095] = v;
     return v;
 }
@@ -243,7 +245,8 @@ static void vstage_build(VStage *v, const SSrc *src) {
             memcpy(in.local_size, src->local, sizeof in.local_size); in.smem_bytes = src->smem; in.lmem_bytes = src->lmem;
         }
         snprintf(what, sizeof what, "program #%d %s stage", src->serial, s == 5 ? "compute" : s ? "fragment" : "vertex");
-        if (s == 1 && RS_ON) in.screen_scale = 1;
+        if (s == 1 && RSX_ON) in.screen_scale = 1;
+        if ((s == 0 || s == 1) && src->wide) in.wide = 1 + nvn_wide_camera_on();      /* widescreen, as nvn_gl.c translates (the mode captured with the stage, not today's: live resize) */
         if (s == 0) in.depth_m1 = !(nvn_front_clip_modes() >> 8 & 0xff);
         if (!mx_translate(&in, &out)) {
             printf("nvn_vk: %s: machine code not translated: %s\n", what, out.why); fflush(stdout);
@@ -280,7 +283,7 @@ static void vstage_build(VStage *v, const SSrc *src) {
                 r.magic = STAGEREC_MAGIC; r.stage = s; r.code_len = v->code_len; memcpy(r.key, v->key, 16); r.fo = v->fo; r.spv = spv_hash; r.hb = v->hb;
                 memcpy(r.bx_hint, v->bx_hint, sizeof r.bx_hint);
                 r.cbufs = v->cbufs; r.ssbos = v->ssbos; r.ssbo_w = v->ssbo_w; r.images = v->images; r.dep = v->dep; r.tex_units = v->tex_units; r.in_attr = v->in_attr; r.out_attr = v->out_attr;
-                r.uses_alpha = v->uses_alpha; r.nsmp = v->nsmp; memcpy(r.smp, v->smp, sizeof r.smp);
+                r.uses_alpha = v->uses_alpha; r.wide = v->wide; r.nsmp = v->nsmp; memcpy(r.smp, v->smp, sizeof r.smp);
                 snprintf(path, sizeof path, "%s/stage/%d_%016llx.st", vkc_dir(), s, (unsigned long long)v->h);
                 if ((fp = fopen(path, "wb")) != NULL) { fwrite(&r, 1, sizeof r, fp); fclose(fp); }
                 memset(&e, 0, sizeof e);
@@ -308,7 +311,7 @@ static VStage *stage_ensure(const SSrc *src, uint64_t hb, const uint32_t *key, u
         if (v && v->state == 2) break;
         if (!v) v = busy;
         if (v) { if (!*how) { *how = 2; workers_boost(); } while (v->state < 2) WD_SLEEP(&g_sh_cv, &g_sh_lock, INFINITE); continue; }
-        v = vstage_new(hb, src->stage, src->code_len, key, fo);
+        v = vstage_new(hb, src->stage, src->code_len, key, fo, src->wide);
         LeaveCriticalSection(&g_sh_lock);
         vstage_build(v, src);
         *how = 1;
@@ -339,7 +342,7 @@ static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo) {
     SSrc src;
     int how;
     if (!st->code) return NULL;
-    if (v && v->state == 2 && v->fo == fo && key_fits(s, key, v->key, v->dep, v->tex_units)) return v->ok ? v : NULL;
+    if (v && v->state == 2 && v->fo == fo && v->wide == ((s == 0 || s == 1) && wide_on()) && key_fits(s, key, v->key, v->dep, v->tex_units)) return v->ok ? v : NULL;      /* the wide stamp: at a live resize the other mode's variant must be made (its hb differs, stage_ensure finds it) */
     if (!ssrc_of(&src, p, s)) return NULL;
     if (s != 5 && skip_active()) {                 /* shader_wait = skip: only what is ready */
         VStage *busy = NULL;
@@ -479,7 +482,7 @@ static PairLib *pairlib_ensure(VStage *vs, VStage *fs, int samples, int sshade, 
         if (i == 0 && D.has_push && l->nb[0] <= 32) { li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR; l->push0 = 1; }
         VKC(vkCreateDescriptorSetLayout(V.device, &li, NULL, &l->dl[i]));
     }
-    VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 24};      /* always 24 (the vec2 mx_fcs at 16): a layout made before a live widescreen toggle must take the wider push */
     VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 2; pl.pSetLayouts = l->dl; pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &pc;
     VKC(vkCreatePipelineLayout(V.device, &pl, NULL, &l->layout));
@@ -605,7 +608,7 @@ static void gpl_universal(void) {
             li.bindingCount = (uint32_t)(i ? n1 : n0); li.pBindings = i ? b1 : b0;
             VKC(vkCreateDescriptorSetLayout(V.device, &li, NULL, &g_udl[i]));
         }
-        VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+        VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 24};      /* always 24 (the vec2 mx_fcs at 16): a layout made before a live widescreen toggle must take the wider push */
         VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pl.setLayoutCount = 2; pl.pSetLayouts = g_udl; pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &pc;
         VKC(vkCreatePipelineLayout(V.device, &pl, NULL, &g_ulayout));
@@ -791,7 +794,7 @@ static double pipe_build(Pipe *p) {
         if (i == 0 && D.has_push && p->nb[0] <= 32) { li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR; p->push0 = 1; }      /* 32: the smallest maxPushDescriptors a device may have */
         VKC(vkCreateDescriptorSetLayout(V.device, &li, NULL, &p->dl[i]));
     }
-    VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 24};      /* always 24 (the vec2 mx_fcs at 16): a layout made before a live widescreen toggle must take the wider push */
     VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 2; pl.pSetLayouts = p->dl; pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &pc;
     VKC(vkCreatePipelineLayout(V.device, &pl, NULL, &p->layout));
@@ -1156,7 +1159,7 @@ static VStage *pw_stage(int s, uint64_t vh) {
     }
     if (!mod) v = pw_stage_find(s, vh);            /* the load failed: the game's path may have made it meanwhile */
     else if (!v) {
-        v = vstage_new(r.hb, s, r.code_len, r.key, r.fo);
+        v = vstage_new(r.hb, s, r.code_len, r.key, r.fo, (s == 0 || s == 1) && r.wide);      /* the record's own wide mode (vstage_from_rec stamps it too): with today's wide_on() a wide record loaded at a narrow start passed as a narrow stage and its mx_wide_fix collapsed every x to 0 after a shrink back to 16:9 */
         vstage_from_rec(v, &r, vh, mod);
         v->next_h = g_vh[vh & 4095]; g_vh[vh & 4095] = v; v->state = 2;      /* published whole: nobody sees it in the making */
         mod = NULL;                                /* the published stage owns it */
@@ -1479,7 +1482,7 @@ static PrepSt prep_stage(const SSrc *src, uint32_t fo, int alone) {
     }
     VStage *t = calloc(1, sizeof *t);
     LONG64 t0 = tk();
-    t->hb = hb; t->stage = src->stage; t->code_len = src->code_len; t->fo = fo; t->state = 1; t->temp = 1;
+    t->hb = hb; t->stage = src->stage; t->code_len = src->code_len; t->fo = fo; t->state = 1; t->temp = 1; t->wide = src->wide;
     vstage_build(t, src);
     LONG64 t1 = tk();
     InterlockedIncrement64(&g_prep_stages); if (t->from_rec) InterlockedIncrement64(&g_prep_fromrec);
@@ -2658,7 +2661,7 @@ static void prep_start_inner(void) {
 #define VK_KEYS_VERSION 1
     char kv[16] = "";
     if (VK_KEYS_VERSION > 1) snprintf(kv, sizeof kv, "_k%d", VK_KEYS_VERSION);
-    snprintf(g_prep_marker, sizeof g_prep_marker, "%s/prepared_v%u%s_s%d_%s_%04x_%04x_%08x.txt", vkc_dir(), MX_VK_VERSION, kv, RS_ON ? 1 : 0, D.has_gpl && gpl_sep() ? "lib" : D.has_vids ? "nolib" : "novi" /* a pass without libraries (SSBU_VK_PREP=1, run s10n0) must not make a later run with libraries skip theirs */, (unsigned)V.props.vendorID, (unsigned)V.props.deviceID, (unsigned)V.props.driverVersion);
+    snprintf(g_prep_marker, sizeof g_prep_marker, "%s/prepared_v%u%s_s%d_%s_%04x_%04x_%08x.txt", vkc_dir(), MX_VK_VERSION, kv, (RS_ON ? 2 : 0) | (wide_on() ? 1 : 0), D.has_gpl && gpl_sep() ? "lib" : D.has_vids ? "nolib" : "novi" /* a pass without libraries (SSBU_VK_PREP=1, run s10n0) must not make a later run with libraries skip theirs */, (unsigned)V.props.vendorID, (unsigned)V.props.deviceID, (unsigned)V.props.driverVersion);
     if (on && GetFileAttributesA(g_prep_marker) != INVALID_FILE_ATTRIBUTES && !(e && atoi(e) == 2)) {
         /* 2026-10-16, the owner's order ("all of them during the white screen at the start, with a small loading screen"):
          * graphics.ini shader_load = start (default; SSBU_VK_LOAD_AT_START=0/1 wins, SSBU_VK_PREP_KEEP=<n> too): EVERY

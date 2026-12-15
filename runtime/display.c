@@ -377,7 +377,7 @@ static double win_aspect(void) {                      /* the window's shape: 16:
     const GfxOptions *go = gfx_options();
     double a = gfx_widescreen();
     if (a < 0) a = (double)go->width / (double)go->height;
-    if (a > 2.4) a = 2.4;                             /* (21:9 at most: no 32:9, user 2026-11-01; nvn_gl.c wide_k the same) */
+    if (a > 4.0) a = 4.0;                             /* (ultrawide and onwards: 21:9, 32:9 and wider; sanity cap only, nvn_gl.c wide_k the same) */
     return a > (double)ASPECT_W / ASPECT_H * 1.01 ? a : (double)ASPECT_W / ASPECT_H;
 }
 static volatile LONG g_pic[4];                    /* where the picture was last placed in the window (display_mouse) */
@@ -496,6 +496,14 @@ static HWND g_hwnd_menu;                               /* g_hwnd, for the functi
 void display_set_window_mode(int mode) { if (g_hwnd_menu) PostMessageA(g_hwnd_menu, WM_APP + 0x51, (WPARAM)mode, 0); }
 void display_set_client_size(int w, int h) { if (g_hwnd_menu) PostMessageA(g_hwnd_menu, WM_APP + 0x52, (WPARAM)w, (LPARAM)h); }
 int display_window_mode(void) { return g_full ? (g_topmost ? 2 : 1) : 0; }
+/* nvn_gl.c wide_k (auto): the actual client shape of the window (0: not known yet), so a window stretched wider than its
+ * configured size widens the picture to the same shape */
+float display_client_aspect(void) {
+    RECT rc;
+    return g_hwnd && GetClientRect(g_hwnd, &rc) && rc.bottom > rc.top && rc.right > rc.left ? (float)(rc.right - rc.left) / (float)(rc.bottom - rc.top) : 0.0f;
+}
+static volatile LONG g_sizing;                     /* an interactive resize/move drag is running (WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE): live widescreen waits for the release before remaking its targets, or every pause in the drag flashes the picture */
+int display_sizing(void) { return (int)g_sizing; }
 #include "loading_anim.c"                            /* U3: the loading animation until the game's first present */
 /* closing the window: a game that does not end within 4 s (an exit handler or a thread that never returns: testers saw the
  * window freeze after the X while closing the console window worked) is ended here, its log flushed first */
@@ -544,7 +552,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!g_frames) { RECT rc; GetClientRect(h, &rc); FillRect((HDC)w, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH)); }
         return 1;
     }
-    if (m == WM_SIZING && !g_full) { sizing_keep_aspect(h, w, (RECT *)l); return TRUE; }
+    if (m == WM_ENTERSIZEMOVE) InterlockedExchange(&g_sizing, 1);          /* live widescreen: no target remakes until the drag ends (nvn_gl.c nvn_wide_poll) */
+    if (m == WM_EXITSIZEMOVE) InterlockedExchange(&g_sizing, 0);
+    if (m == WM_SIZING && !g_full) {        /* widescreen = auto (fit): the window stretches freely to any shape and the picture is fitted to it (display_fit); otherwise keep the picture's shape while dragging */
+        if (gfx_widescreen() < 0) return TRUE;
+        sizing_keep_aspect(h, w, (RECT *)l); return TRUE; }
     if (m == 0x02E0 /* WM_DPICHANGED */ && !g_full) {      /* moved to a monitor of another scale: the size Windows proposes */
         const RECT *r = (const RECT *)l;
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
@@ -709,6 +721,12 @@ float display_screen_aspect(void) {
     SDL_Rect r;
     return g_hwnd && SDL_GetDisplayBounds(SDL_GetDisplayForWindow((SDL_Window *)g_hwnd), &r) && r.h > 0 ? (float)r.w / (float)r.h : 0.0f;
 }
+/* nvn_gl.c wide_k (auto): the actual shape of the window (0: not known yet) */
+float display_client_aspect(void) {
+    int cw = 0, ch = 0;
+    return g_hwnd && SDL_GetWindowSize((SDL_Window *)g_hwnd, &cw, &ch) && ch > 0 && cw > 0 ? (float)cw / (float)ch : 0.0f;
+}
+int display_sizing(void) { return 0; }             /* SDL: no interactive-drag signal (nvn_gl.c's settle debounce still applies) */
 static void window_mode_service(SDL_Window *w) {
     LONG m = InterlockedExchange(&g_mode_req, -1);
     if (m >= 0) {

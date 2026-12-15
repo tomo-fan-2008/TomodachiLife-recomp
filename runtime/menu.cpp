@@ -371,12 +371,12 @@ static const char *const k_onoff[] = {"off", "on"};
 static const char *const k_lang[] = {"auto", "ja", "en-US", "en-GB", "fr", "fr-CA", "de", "it", "es", "es-419", "zh-Hans", "zh-Hant", "ko", "nl"};
 static const char *const k_lang_name[] = {"auto (Windows display language)", "Japanese", "English (US)", "English (UK)", "French", "French (Canada)", "German", "Italian",
                                           "Spanish (Spain)", "Spanish (Latin America)", "Chinese (simplified)", "Chinese (traditional)", "Korean", "Dutch"};
-static const int k_sizes[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
-static const char *const k_size_name[] = {"1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
+static const int k_sizes[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}, {2560, 1080}, {3440, 1440}, {5120, 1440}};
+static const char *const k_size_name[] = {"1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160", "2560 x 1080 (21:9)", "3440 x 1440 (21:9)", "5120 x 1440 (32:9)"};
 #define N(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 struct Settings {
-    int window, size, vsync, latency, renderer, aniso, profile, wait, prepare, load, console, overlay, volume, runahead, lang, kb_player, stats;
+    int window, size, vsync, latency, renderer, aniso, profile, wait, prepare, load, console, overlay, volume, runahead, lang, kb_player, stats, wide;
     float scale;
     char gpu[64];
 };
@@ -396,6 +396,7 @@ static void settings_init(int cw, int ch) {
     S.lang = idx_of(k_lang, N(k_lang), gfx_language()[0] ? gfx_language() : "auto");
     snprintf(g_lang_start, sizeof g_lang_start, "%s", k_lang[S.lang]);
     S.size = -1; for (int i = 0; i < N(k_sizes); i++) if (k_sizes[i][0] == o->width && k_sizes[i][1] == o->height) S.size = i;
+    S.wide = gfx_widescreen() < 0 ? 1 : 0;
     S.kb_player = nnpad_kb_player_cfg();
     S.stats = gfx_stats_overlay();
     S0 = S;
@@ -404,7 +405,7 @@ static void settings_init(int cw, int ch) {
 static void ini(const char *key, const char *value) { gfx_ini_set(key, value); }
 static int restart_pending(void) {
     return S.vsync != S0.vsync || S.latency != S0.latency || S.renderer != S0.renderer || S.aniso != S0.aniso || S.profile != S0.profile || S.wait != S0.wait ||
-           S.prepare != S0.prepare || S.load != S0.load || S.console != S0.console || S.runahead != S0.runahead || S.lang != S0.lang ||
+           S.prepare != S0.prepare || S.load != S0.load || S.console != S0.console || S.runahead != S0.runahead || S.lang != S0.lang || S.wide != S0.wide ||
            fabsf(S.scale - S0.scale) > 0.001f || strcmp(S.gpu, S0.gpu);
 }
 static void apply_stats(int on) {            /* live: the stats box (F2) */
@@ -651,6 +652,10 @@ static void sec_display(int cw, int ch) {
     }
     tag(0, 0);
     ImGui::TextDisabled("now %d x %d (the windowed size is kept for later when borderless)", cw, ch);
+    { static const char *const k_wide2[] = {"off", "auto"};
+      if (combo("Widescreen", &S.wide, k_wide2, N(k_wide2))) ini("widescreen", k_wide2[S.wide]);
+      tag(1, S.wide != S0.wide);
+      help("auto ('Fit the screen' in PC Settings): the 3D picture widens to the window or monitor, 21:9, 32:9 and wider; menus stay 16:9 in the middle. Applies at the next start."); }
     ImGui::Separator();
     if (combo("Vsync / pacing", &S.vsync, k_vsync, N(k_vsync))) ini("vsync", k_vsync[S.vsync]);
     tag(1, S.vsync != S0.vsync);

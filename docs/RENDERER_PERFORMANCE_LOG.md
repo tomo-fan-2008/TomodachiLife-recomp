@@ -741,6 +741,27 @@ look-ahead scan read 5,096 ms in all over the run (~0.5 ms/frame) while sending 
 0 holds — both are candidates for the next cut, but neither explains the 50-160 ms outlier frames; a
 `TOMO_BATCHLOG=1` + `SSBU_HITCH` diagnostic run is the next step before coding.
 
+## 2026-12-15 (10) — invalidate gate + live ultrawide fit: steady windows 43.9-50.9 fps, one hitchy window remains
+
+Clean 240 s Vulkan run, visible window: `game_20261215_204913.log`, pristine save copy, `SSBU_RENDERER=vk`
+(no DRAWPROF), exit 0, 10,270 frames presented, 0 Vulkan call failures, machine idle. Since entry (9) the
+texture-invalidate gate landed (synchronous `gl_run` only on GPU-written overlap or an exact compute-buffer
+overlap; the unconditional invalidate had cost up to 166 ms stalls in the diagnostic capture), and this run
+also carries live ultrawide fit: borderless on the 3440x1440 monitor with `widescreen = auto`, the
+screen-sized targets are widened 1.344x (2.389:1) to fill the monitor.
+
+Steady-state windows from frame 3000 (24 windows): **43.9-50.9 fps at 738-3,974 draws/frame**. The busiest
+windows average 45.7 fps @ 3,974 draws (frames 7200-7500), 46.5 @ 3,968, 47.9 @ 3,013 and 47.3 @ 3,012;
+every steady window averages above 30 fps, up from entry (9)'s 37.6-48.6. Batch replay is 8.9-13.3 ms/frame
+with draw preparation 4.0-7.2 ms and wait-for-GPU 0.8-3.3 ms.
+
+Honest caveat: window 6900-7200 still hitches badly (p99 97.06 ms, max 158.79 ms, 1% low 10.3 fps, though
+its average is 43.9 fps); outside it the steady windows' p99 is mostly 24-37 ms with 1% lows of 26-42 fps.
+So this is **not** yet a stable 30 fps at all times — the remaining hitch class needs a fresh stack capture
+before further cuts. Live window stretching itself was validated separately the same day (scripted
+grow/shrink/regrow sequences on both back ends: the picture refits undistorted at each settled size, targets
+are remade only after the drag ends, with the previous picture carried into the remade targets).
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS

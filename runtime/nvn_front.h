@@ -73,7 +73,7 @@ Tex **nvn_front_tex_overlaps(uint64_t addr, uint64_t size, size_t *count); /* li
 typedef struct { Tex *tex; View view; } TexPoolEnt;
 typedef struct { int count; TexPoolEnt *e; uint64_t mempool, offset; } TexPool;
 typedef struct { int count; SamplerParams *e; uint8_t *used; uint64_t mempool, offset; } SamplerPool;
-typedef struct { char *text; int len, state, nbuf; GLuint gl; uint8_t map[16]; uint32_t storage, storage_w, glsl_ssbo_w, local[3], smem_bytes, lmem_bytes, glsl_images, glsl_images_w, glsl_images_r; uint16_t glsl_img_key[8], glsl_img_fmt[8]; const uint8_t *code; int code_len, dumped, glsl_state, glsl_alpha, glsl_fcs, glsl_ubo; uint32_t code_tag; GLuint glsl; uint32_t glsl_cbufs, glsl_ssbos, glsl_dep, glsl_tex, glsl_key[4], ctl[8]; int c1_logged; uint8_t *cdata_copy; void *vk; } Stage;   /* cdata_copy: the stage's constant block (jump tables), copied when the program is set */   /* state: 0 none, 1 text ready, 2 compiled, 3 rejected, 4 machine code only; vk: the Vulkan back end's last variant of this stage */
+typedef struct { char *text; int len, state, nbuf; GLuint gl; uint8_t map[16]; uint32_t storage, storage_w, glsl_ssbo_w, local[3], smem_bytes, lmem_bytes, glsl_images, glsl_images_w, glsl_images_r; uint16_t glsl_img_key[8], glsl_img_fmt[8]; const uint8_t *code; int code_len, dumped, glsl_state, glsl_alpha, glsl_fcs, glsl_ubo, glsl_wide;      /* glsl_wide: the MxIn.wide mode the GL stage was translated in (live widescreen toggles it) */ uint32_t code_tag; GLuint glsl; uint32_t glsl_cbufs, glsl_ssbos, glsl_dep, glsl_tex, glsl_key[4], ctl[8]; int c1_logged; uint8_t *cdata_copy; void *vk; } Stage;   /* cdata_copy: the stage's constant block (jump tables), copied when the program is set */   /* state: 0 none, 1 text ready, 2 compiled, 3 rejected, 4 machine code only; vk: the Vulkan back end's last variant of this stage */
 typedef struct { Stage st[6]; int serial, sample_shading, label_dirty; volatile LONG dead; uint64_t guest; } Prog;
 typedef struct { uint32_t op, size; uint64_t a[7]; } Cmd;                                                    /* a blob may follow */
 typedef struct {
@@ -137,6 +137,8 @@ extern const RBackend *g_rb;
 void nvn_vk_memory_retire(void *arg);        /* PR #41: Range, render thread: drain compute copies before guest storage is freed or reused */
 void nvn_vk_memory_invalidate(void *arg);    /* render thread: land GPU-written textures and compute ranges before the CPU reads them */
 int nvn_vk_cb_hint(uint64_t addr, uint64_t size);    /* guest thread: may a compute buffer hold writes to this range? (bounds hint for the invalidate gate) */
+void nvn_wide_poll(void);                        /* render thread, at every present: follow a stretched window's aspect (live widescreen, nvn_gl.c) */
+void nvn_vk_wide_drop(void);                     /* render thread: drop the widened Vulkan images before the live k changes (nvn_gl.c wide_apply) */
 void nvn_front_memory_invalidate(uint64_t addr, uint64_t size); /* route mapped-memory invalidation to the active renderer */
 void nvn_vk_container_seen(uint64_t control, uint64_t prog);      /* Vulkan, GUEST thread, from nvnProgramSetShaders: the "BNSH" container around this control section / variation program is scanned when new (nvn_vk_m4.c) */
 /* Session 8: where one nvnProgramSetShaders call spent its time, in performance-counter ticks, per calling thread:

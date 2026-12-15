@@ -27,6 +27,8 @@ int gfx_frame_rate(void);                 /* frame_rate = 30 | 60 (display.c: th
 int gfx_frame_rate_auto(void);            /* frame_rate = auto: 60, and 30 for a while when the PC cannot hold it */
 int gfx_present_api(void);               /* present_api = auto 0 | dxgi 1 | opengl 2 (nvn_gl_dxgi.c: how the picture reaches the screen) */
 float gfx_widescreen(void);               /* widescreen = off 0 | auto -1 (nvn_gl.c wide_k, display.c) */
+float display_client_aspect(void);        /* display.c: the actual client shape of the window, 0 = not known yet (nvn_gl.c wide_k) */
+int display_sizing(void);                 /* display.c: an interactive window drag is running (live widescreen waits for its end) */
 int gfx_ff_speed(void);                   /* fast_forward = 2 | 3 | 4: the speed while the fast-forward key is held */
 void gfx_ff_set(int n);                   /* changed while running (PC Settings) */
 int gfx_mouse(void);                      /* mouse = off 0 | on 1 (nnhid.c: the mouse steers the hand) */

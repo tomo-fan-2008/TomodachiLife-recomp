@@ -23,15 +23,17 @@ especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. Th
 | Renderer | Menus (~10 draws/frame) | Busy island (~2,000-5,000 draws/frame) | Log |
 |---|---|---|---|
 | OpenGL | ~59 fps | 50.9-56.9 fps at 2,515-3,216 draws/frame (steady-state windows from frame 3000; worst 50.9 fps at 3,149 sampled draws/frame) | `build/logs/game_20261214_151442.log` |
-| Vulkan | 60.0 fps | 37.6-48.6 fps at 1,050-4,208 draws/frame (steady-state windows from frame 3000 in the 2026-12-15 HEAD capture; worst 37.6 fps at 3,714 draws/frame; 1% lows still 11-38 fps in places) | `build/logs/game_20261215_175146.log` |
+| Vulkan | 60.0 fps | 43.9-50.9 fps at 738-3,974 draws/frame (steady-state windows from frame 3000 in the 2026-12-15 capture, borderless on a 3440x1440 ultrawide monitor with the picture fitted live; worst 43.9 fps at 2,692 draws/frame in one hitchy window, otherwise at least 45.7 fps at up to 3,974 draws/frame; 1% lows 10-42 fps) | `build/logs/game_20261215_204913.log` |
 
 - In the 2026-12-14 paired captures, at matched draw counts OpenGL delivered roughly **1.2x** Vulkan's
   busy-scene frame rate at ~2,600-2,800 draws/frame (54.4 fps OpenGL at 2,759 draws vs 44.2 fps Vulkan at
-  2,696 draws—and 48.1 fps at 2,725 draws). The newest Vulkan capture (HEAD, after the STXR watcher gate,
-  the lock-free sync-object look-up and the set-1 key/bind cuts) averages 37.6-48.6 fps across every steady
-  window from frame 3000 — the two earlier 2026-12-15 captures ranged 28.7-38.3 fps — but the 1% lows are
-  still 11-38 fps and p99 spikes to 87 ms in the worst window, so busy Vulkan is above 30 fps on average yet
-  not yet a stable 30 at all times (see the performance log). The Vulkan gap is CPU
+  2,696 draws—and 48.1 fps at 2,725 draws). The newest Vulkan capture (after the STXR watcher gate, the
+  lock-free sync-object look-up, the set-1 key/bind cuts and the texture-invalidate gate; borderless on a
+  3440x1440 ultrawide monitor, targets widened 1.344x to fit) averages 43.9-50.9 fps across every steady
+  window from frame 3000 — at least 45.7 fps in the busiest windows (up to 3,974 draws/frame) — up from
+  37.6-48.6 fps in the earlier 2026-12-15 capture. One window still hitches badly (p99 97 ms, 1% low 10.3 fps),
+  so busy Vulkan is above 30 fps on average in every steady window yet not yet a stable 30 at all times
+  (see the performance log). The Vulkan gap is CPU
   draw-preparation cost per draw (about 4.0-5.1 us/draw instrumented depending on scene, ~13-15 ms/frame at 3,000 draws), not GPU
   throughput (GPU work is ~6-8 ms/frame busy; wait-for-GPU is now ~2.4-3.5 ms/frame after submission
   splitting, down from ~12.6 ms). OpenGL's equivalent submit cost is about 2-3 us/draw including in-submit waits (preparation alone
@@ -187,7 +189,8 @@ from then on.
 - **PLAY** starts the game.
 - **GAME** shows the game version (1.0.0 or 1.0.4) and lets you choose another game folder.
 - **SETTINGS**: window or full screen, resolution (540p to 4K and above), widescreen (*Off*, 16:9 by default; *Fit the
-  screen* for ultrawide monitors up to 21:9), frame rate (60 fps by default), vsync, volume, language, and Local Play
+  screen* for ultrawide monitors — 21:9, 32:9 and wider; in a window the picture also follows the window freely when
+  it is stretched), frame rate (60 fps by default), vsync, volume, language, and Local Play
   online (saved in `build\config\graphics.ini`).
 - **SAVE DATA**: back up and restore your save, or import a save dumped from your Switch.
 - **CONTROLS**: the controller it sees and the keyboard keys (`build\config\controllers.ini`).

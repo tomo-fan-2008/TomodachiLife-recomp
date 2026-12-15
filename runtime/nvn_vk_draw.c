@@ -751,6 +751,15 @@ static float rs_scale(void) {
     return g_rs;
 }
 #define RS_ON (rs_scale() != 1.0f)
+/* Widescreen (graphics.ini widescreen = auto, nvn_gl.c wide_k, tomo.c's camera hooks): a screen-class target is made
+ * wide_k times wider (sx carries it, sy does not: the per-axis plumbing of track O does the rest), the game's cameras
+ * already project the wider view, and only the 2D vertex squeeze (mx_translate.c, mx_wide push member) and the
+ * per-axis mx_fcs remain here. wide_on() is a cached float compare, like RS_ON. */
+float nvn_wide_k(void);                        /* nvn_gl.c */
+int nvn_wide_camera_on(void);                  /* nvn_gl.c: tomo.c's camera hooks installed */
+static float vk_wide_k(void) { return nvn_wide_k(); }
+static int wide_on(void) { return vk_wide_k() != 1.0f; }
+#define RSX_ON (RS_ON || wide_on())            /* a screen-class image is made at another size (scale and/or width) */
 static int rs_screen_class(int w, int h) { for (int k = 0; k < 7; k++) if (w == 1920 >> k && h == 1080 >> k) return 1; return 0; }
 /* A coordinate of the game's grid on a scaled image (nearest image texel edge, inside 0..max). */
 static int rs_edge(int v, float s, int max) { int r = (int)floorf((float)v * s + 0.5f); return r < 0 ? 0 : r > max ? max : r; }
@@ -1448,10 +1457,10 @@ static VTex *vt_get2(Tex *t, int sync) {
         vt->levels = nvn_front_tex_levels(t); vt->layers = nvn_front_tex_layers(t); vt->samples = b->samples > 1 ? b->samples : 1; vt->is3d = b->target == 2;
         if (b->target == 0 || b->target == 3) { ci.imageType = VK_IMAGE_TYPE_1D; vt->h = 1; if (b->target == 3) vt->layers = b->height > 0 && b->depth <= 1 ? b->height : vt->layers; }
         else ci.imageType = vt->is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
-        if (RS_ON && (((b->target == 1 || b->target == 5) && vt->layers == 1) || b->target == 4) && !vt->decode && rs_screen_class(vt->w, vt->h) && !(rs_ui_native() && wintex_is(t)) &&      /* (target 4, an array: drawn with a scaled depth target) */
+        if (RSX_ON && (((b->target == 1 || b->target == 5) && vt->layers == 1) || b->target == 4) && !vt->decode && rs_screen_class(vt->w, vt->h) && !(rs_ui_native() && wintex_is(t)) &&      /* (target 4, an array: drawn with a scaled depth target) */
             (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT || (f.kind != 4 && fmt_supported(vt->fmt, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)))) {      /* track O: a screen-class target */
             int gw = vt->w, gh = vt->h, lv = 1;
-            vt->w = (int)((float)gw * rs_scale() + 0.5f); vt->h = (int)((float)gh * rs_scale() + 0.5f);
+            vt->w = (int)((float)gw * rs_scale() * vk_wide_k() + 0.5f); vt->h = (int)((float)gh * rs_scale() + 0.5f);
             if (vt->w < 1) vt->w = 1; if (vt->h < 1) vt->h = 1;
             vt->rs = 1; vt->sx = (float)vt->w / (float)gw; vt->sy = (float)vt->h / (float)gh;
             while ((vt->w >> lv) || (vt->h >> lv)) lv++;
@@ -1989,6 +1998,9 @@ static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo) {
     h = fnv(h, key, 16); h = fnv(h, &fo, 4);
     { uint32_t ver = MX_VK_VERSION; h = fnv(h, &ver, 4); }
     if (s == 0 && !(nvn_front_clip_modes() >> 8 & 0xff)) h = fnv(h, "dm1", 3);      /* the game's depth mode -1..1 (MxIn.depth_m1) */
+    if (wide_on() && s == 0) h = fnv(h, "wv0", 3);   /* widescreen: as ssrc_hb (nvn_vk_m4.c) */
+    if (wide_on() && s == 1) h = fnv(h, "wv1", 3);
+    if (s == 1 && RS_ON) h = fnv(h, "rs1", 3);
     for (v = g_vstage[h & 4095]; v; v = v->next) if (v->h == h && v->stage == s && v->code_len == st->code_len && v->fo == fo && !memcmp(v->key, key, 16)) { st->vk = v; memcpy(v->local, st->local, sizeof v->local); return v->ok ? v : NULL; }
     {   LONG64 t_mod = tk();
         v = vstage_from_rec(s, h);                 /* met in an earlier run: no translator, no glslang */
@@ -2002,6 +2014,8 @@ static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo) {
     in.stage = s; in.code = st->code; in.code_len = st->code_len; in.cdata = cdata; in.cdata_size = cdata ? st->ctl[3] : 0;
     in.int_attrs = key[0]; in.sint_attrs = key[1]; in.int_tex = key[2]; in.sint_tex = key[3]; in.force_out = fo;
     in.depth_m1 = s == 0 && !(nvn_front_clip_modes() >> 8 & 0xff);
+    if (s == 1 && RSX_ON) in.screen_scale = 1;       /* as vstage_build (nvn_vk_m4.c) */
+    if ((s == 0 || s == 1) && wide_on()) in.wide = 1 + nvn_wide_camera_on();
     in.target = 1; in.binding_base = 40u * (unsigned)s; in.ssbo_base = 40u * (unsigned)s + 20; in.tex_base = 40u * (unsigned)s; in.image_base = 40u * (unsigned)s + 32; in.wmask_binding = 40u * (unsigned)s + 38;
     if (s == 5) {                                  /* compute has a layout of its own (design, section 4): the bindings of stage 0 */
         in.binding_base = 0; in.ssbo_base = 20; in.tex_base = 0; in.image_base = 32; in.wmask_binding = 38; in.track_writes = 1;
@@ -2084,7 +2098,7 @@ static Pipe *pipe_make(const PKey *k, VStage *vs, VStage *fs, double *took) {
         if (i == 0 && D.has_push && p->nb[0] <= 32) { li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR; p->push0 = 1; }      /* 32: the smallest maxPushDescriptors a device may have */
         VKC(vkCreateDescriptorSetLayout(V.device, &li, NULL, &p->dl[i]));
     }
-    VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 24};      /* always 24 (the vec2 mx_fcs at 16): a layout made before a live widescreen toggle must take the wider push; unread words are ignored */
     VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 2; pl.pSetLayouts = p->dl; pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &pc;
     VKC(vkCreatePipelineLayout(V.device, &pl, NULL, &p->layout));
@@ -2214,7 +2228,7 @@ static int target_layers_of_pure(const TargetRef *r) {
     if (!vkfmt || dec || !nvn_front_fmt(t->b.format, &f)) return 1;      /* vt_get would fall back to RGBA8: stay slices */
     aspect = fmt_aspect(vkfmt);
     is3d = t->b.target == 2;
-    if (RS_ON && !dec && rs_screen_class(t->b.width > 0 ? t->b.width : 1, t->b.height > 0 ? t->b.height : 1) &&
+    if (RSX_ON && !dec && rs_screen_class(t->b.width > 0 ? t->b.width : 1, t->b.height > 0 ? t->b.height : 1) &&
         (((t->b.target == 1 || t->b.target == 5) && nvn_front_tex_layers(t) == 1) || t->b.target == 4) &&
         !(rs_ui_native() && wintex_is(t)) &&
         (aspect != VK_IMAGE_ASPECT_COLOR_BIT || (f.kind != 4 && fmt_supported(vkfmt, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)))) return 1;   /* vt_get would scale it (vt->rs) */
@@ -4912,23 +4926,88 @@ static int draw_prepare(unsigned prim) {
         }
     }
     DPROF(5);
-    {   uint32_t pc[4] = {(uint32_t)R.alpha_func, 0, 0, 0};
+    {   uint32_t pc[6] = {(uint32_t)R.alpha_func, 0, 0, 0, 0, 0};
+        const int wpc = 24;                        /* always: mx_fcs is a vec2 at offset 16 for a wide stage (mx_translate.c) and every layout's range is 24; a narrow stage reads only its words */
         memcpy(&pc[1], &R.alpha_ref, 4); memcpy(&pc[2], &R.point_size, 4);
-        if (RS_ON) {                               /* track O: mx_fcs = game pixels per image pixel of this pass (fragment stages translated with screen_scale); points shrink with the image */
-            float fcs = R.pass_rs ? 1.0f / R.pass_sx : 1.0f, ps = R.pass_rs ? R.point_size * R.pass_sx : R.point_size;
-            memcpy(&pc[3], &fcs, 4); memcpy(&pc[2], &ps, 4);
+        if (RSX_ON) {                              /* track O: mx_fcs = game pixels per image pixel of this pass (fragment stages translated with screen_scale); points shrink with the image */
+            float fcsx = R.pass_rs ? 1.0f / R.pass_sx : 1.0f, fcsy = R.pass_rs ? 1.0f / R.pass_sy : 1.0f, ps = R.pass_rs ? R.point_size * R.pass_sx : R.point_size;
+            memcpy(&pc[2], &ps, 4);
+            if (wide_on()) { memcpy(&pc[4], &fcsx, 4); memcpy(&pc[5], &fcsy, 4); }
+            else memcpy(&pc[3], &fcsx, 4);
+        }
+        if (!wide_on()) {                          /* narrow: the vec2 mx_fcs (offset 16) and pc[3] as mx_wide stay sane even for a wide stage (live resize across a toggle; normally stages are picked by mode): a pass on an unscaled target reads 1.0, never 0 */
+            float fcsx = R.pass_rs ? 1.0f / R.pass_sx : 1.0f, fcsy = R.pass_rs ? 1.0f / R.pass_sy : 1.0f;
+            memcpy(&pc[4], &fcsx, 4); memcpy(&pc[5], &fcsy, 4);
+            if (!RSX_ON) { float one = 1.0f; memcpy(&pc[3], &one, 4); }
+        }
+        if (wide_on()) {                           /* widescreen (nvn_gl.c's draw): the vertex squeeze on this pass's targets, negative when the draw samples a widened texture (a full-screen pass keeps the whole width) */
+            float q = 1.0f;
+            if (R.pass_rs && R.pass_sx > 0.0f) {
+                q = R.pass_sy / R.pass_sx;
+                if (q != 1.0f && fs)
+                    for (int i = 0; i < fs->nsmp; i++) {
+                        unsigned u = fs->smp[i].unit; Tex *t = NULL; View vv; SamplerParams sp;
+                        if (u >= 32 || !(nvn_front_handle(R.tpool, R.spool, R.nvn_tex[1][u], &t, &vv, &sp) & 1) || !t || t->dead || !t->vk) continue;
+                        VTex *sv = (VTex *)t->vk;
+                        if (sv->rs && sv->sx != sv->sy) { q = -q; break; }      /* (screen-class but not widened: sx == sy at scale 1... a scaled-only image has sx == sy too) */
+                    }
+            }
+            memcpy(&pc[3], &q, 4);
         }
         /* the same values on the same layout in this command buffer were already pushed: not sent again (SSBU_VK_PUSHSKIP=0: every draw, as before; =2: in-run A/B). Push state is per layout and survives binds and passes; the epoch guards command-buffer reuse. */
-        static uint32_t pc_last[4]; static VkPipelineLayout pc_layout; static VkCommandBuffer pc_cmd; static uint64_t pc_epoch; static int pc_valid, pushskip = -1;
+        static uint32_t pc_last[6]; static VkPipelineLayout pc_layout; static VkCommandBuffer pc_cmd; static uint64_t pc_epoch; static int pc_valid, pushskip = -1;
         if (pushskip < 0) { const char *e = getenv("SSBU_VK_PUSHSKIP"); pushskip = e ? atoi(e) : 1; }
-        const int pskip = fast && (pushskip == 1 || (pushskip == 2 && !((nvn_front_frame_next() / 300) & 1))) && pc_valid && pc_cmd == R.cmd && pc_epoch == g_cmd_epoch && pc_layout == p->layout && !memcmp(pc_last, pc, sizeof pc);
+        const int pskip = fast && (pushskip == 1 || (pushskip == 2 && !((nvn_front_frame_next() / 300) & 1))) && pc_valid && pc_cmd == R.cmd && pc_epoch == g_cmd_epoch && pc_layout == p->layout && !memcmp(pc_last, pc, (size_t)wpc);
         if (!pskip) {
-            vkCmdPushConstants(R.cmd, p->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
+            vkCmdPushConstants(R.cmd, p->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, (uint32_t)wpc, pc);
             memcpy(pc_last, pc, sizeof pc); pc_layout = p->layout; pc_cmd = R.cmd; pc_epoch = g_cmd_epoch; pc_valid = 1;
         }
     }
     if (g_dprof > 0) { dprof_mark(6); dprof_draw_done(); }
     return 1;
+}
+
+/* Live widescreen (nvn_gl.c nvn_wide_poll, at the end of a present; g_wide_k already switched by wide_apply): each
+ * widened image is remade at the new width (vt_get2) and the picture the old image held is copied into it, centred
+ * (the overlap only: a widening gains black side bands, a narrowing centre-crops), so the resize does not flash black;
+ * the old image then goes to garbage, deleted once the copy has run. The descriptor memo and every set generation are
+ * dropped with them, so no set naming a dropped view is handed out again; command buffers in flight keep the images
+ * they name alive (garbage serial). */
+void nvn_vk_wide_drop(void) {
+    memset(g_rsm, 0, sizeof g_rsm);
+    for (int i = 0; i < NSLOT; i++) g_tset_gen[i]++;
+    g_b0_valid = g_b1_valid = 0;
+    int n = 0;
+    for (Tex *t = nvn_front_tex_first(); t; t = t->all_next) {
+        VTex *old = t->vk;
+        if (t->dead || !old || old->decode || t->b.samples > 1 || (t->b.target == 1 && t->b.depth > 1)) continue;
+        if (!(((t->b.target == 1 || t->b.target == 5) && old->layers == 1) || t->b.target == 4)) continue;      /* vt_get2's widening gate, without RSX_ON: the new width must remake them either way */
+        if (!rs_screen_class(t->b.width > 0 ? t->b.width : 1, t->b.height > 0 ? t->b.height : 1)) continue;
+        if (rs_ui_native() && wintex_is(t)) continue;    /* kept native while the UI is native, as in vt_get2 */
+        if (t->rt_tick) alias_handoff_vk(t);
+        t->vk = NULL;
+        for (int i = 0; i < 8; i++) if (R.col[i].tex == t) { pass_end(); R.col[i].tex = NULL; }
+        if (R.depth.tex == t) { pass_end(); R.depth.tex = NULL; }
+        VTex *nw = vt_get2(t, 0);                  /* made again at the new width */
+        if (nw && nw != old && nw->fmt == old->fmt && nw->aspect == old->aspect && nw->samples == old->samples && (old->w != nw->w || old->h != nw->h)) {
+            VkImageCopy rg;
+            memset(&rg, 0, sizeof rg);
+            rg.srcSubresource.aspectMask = rg.dstSubresource.aspectMask = old->aspect;
+            rg.srcSubresource.layerCount = rg.dstSubresource.layerCount = (uint32_t)(old->is3d || nw->is3d ? 1 : old->layers < nw->layers ? old->layers : nw->layers);
+            int cw = old->w < nw->w ? old->w : nw->w, ch = old->h < nw->h ? old->h : nw->h;
+            rg.srcOffset.x = (old->w - cw) / 2; rg.dstOffset.x = (nw->w - cw) / 2;
+            rg.srcOffset.y = (old->h - ch) / 2; rg.dstOffset.y = (nw->h - ch) / 2;
+            rg.extent.width = (uint32_t)cw; rg.extent.height = (uint32_t)ch;
+            rg.extent.depth = (uint32_t)(old->is3d ? old->d < nw->d ? old->d : nw->d : 1);
+            pass_end(); cmd_begin();
+            vt_layout(old, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); vt_layout(nw, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            vkCmdCopyImage(R.cmd, old->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, nw->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+            nw->shadow_ok = 0;                     /* the destination's texels just changed */
+        }
+        garbage_add(old);
+        n++;
+    }
+    printf("nvn_vk: widescreen resize: %d screen-sized targets remade at the new width, the picture carried over (Vulkan)\n", n);
 }
 
 /* The pass formats of a target set as the pipeline key holds them (also used by the look-ahead of nvn_vk_m4.c on targets
@@ -6288,10 +6367,10 @@ swap: ;
             }
             memcpy(fl_s4, s4, sizeof fl_s4);           /* PR #8: taken BEFORE rs_reduce: fl_capture reads this rectangle of vt itself, not of a reduction step */
             VTex *src = vt;
-            /* PR #24 (v1Ta44): the picture keeps its shape (display.c display_fit): black bars when the window is not 16:9 */
+            /* PR #24 (v1Ta44): the picture keeps its shape (display.c display_fit): black bars when the window is not the picture's shape (16:9, or wider with widescreen: the crop's own aspect) */
             void display_fit(int sw, int sh, int dw, int dh, int out[4]);
             int d4[4];
-            display_fit(16, 9, (int)V.extent.width, (int)V.extent.height, d4);
+            display_fit(s4[2], s4[3], (int)V.extent.width, (int)V.extent.height, d4);
             if (vt->rs && vt->sx > 1.0f) rs_reduce(&src, s4, d4[2], d4[3]);      /* PR #8 (stephenjayakar): track O, supersampling: halved in 2:1 steps to at most twice the picture */
             memset(&b, 0, sizeof b);
             b.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; b.srcSubresource.layerCount = 1; b.dstSubresource = b.srcSubresource;
@@ -6458,6 +6537,7 @@ swap: ;
             }
         }
     }
+    nvn_wide_poll();                               /* live widescreen: a stretched window re-widens the targets (after this frame's picture is on screen; the progress presents returned above) */
 }
 /* L1 round 2 (pipe, test): save the picture of a window texture without presenting it (SSBU_SHOT_FIGHT with SSBU_L1_PIPE) */
 void nvn_vk_shot_job(void *arg) {
@@ -6663,6 +6743,7 @@ static void vkd_init(void) {
     }
     wd_start();
     printf("nvn_vk: drawing part ready: %d command buffers in flight, stream ring %llu MB, %u memory types; debug checks %s\n", NSLOT, (unsigned long long)(R.ring_size >> 20), (unsigned)D.mp.memoryTypeCount, D.debug ? "on" : "off (SSBU_VK_DEBUG=1)");
+    if (wide_on()) printf("nvn_vk: widescreen: %.3f:1, the screen-sized targets %.3f times as wide as the game's (Vulkan)\n", 16.0f / 9.0f * vk_wide_k(), (double)vk_wide_k());
     if (RS_ON) printf("nvn_vk_scale: internal resolution scale %.3f (%s): screen-class targets are made at %d x %d instead of 1920 x 1080; fragment stages are another translation\n",
                       (double)rs_scale(), getenv("SSBU_VK_SCALE") ? "SSBU_VK_SCALE" : "graphics.ini", (int)(1920.0f * rs_scale() + 0.5f), (int)(1080.0f * rs_scale() + 0.5f));
     if (rs_scale() > 1.0f) {                       /* PR #8 review: above 1.0 the scaled targets take scale^2 times their memory; a failed allocation is fatal */
@@ -6720,9 +6801,9 @@ static void vkd_shutdown(void) {
     frstat_report();
     pass_why_report();
     if (RS_ON && rs_ui_native()) printf("nvn_vk_scale: SSBU_VK_UI_NATIVE=1: the window's textures are kept at the game's size; passes with such a colour target and a SCALED depth target (drawn without depth): %lld\n", (long long)g_rs_mixed);
-    if (RS_ON) printf("nvn_vk_scale: resolution scale %.3f: %lld images made scaled, %lld fragment stages translated in this run for it (%lld of them read the pixel position, %lld fetch texels by integer position), %lld uploads into and %lld read-backs from a scaled image, %lld copies / blits touching one\n",
-                      (double)rs_scale(), (long long)g_rs_images, (long long)g_rs_stages, (long long)g_rs_fcs, (long long)g_rs_tf, (long long)g_rs_up, (long long)g_rs_down, (long long)g_rs_blits);
-    if (RS_ON) printf("nvn_vk_scale: the scaled images made took %.0f MB of device memory in all\n", (double)g_rs_bytes / 1048576.0);      /* PR #8 review */
+    if (RSX_ON) printf("nvn_vk_scale: resolution scale %.3f%s: %lld images made scaled, %lld fragment stages translated in this run for it (%lld of them read the pixel position, %lld fetch texels by integer position), %lld uploads into and %lld read-backs from a scaled image, %lld copies / blits touching one\n",
+                      (double)rs_scale(), wide_on() ? " + widescreen" : "", (long long)g_rs_images, (long long)g_rs_stages, (long long)g_rs_fcs, (long long)g_rs_tf, (long long)g_rs_up, (long long)g_rs_down, (long long)g_rs_blits);
+    if (RSX_ON) printf("nvn_vk_scale: the scaled images made took %.0f MB of device memory in all\n", (double)g_rs_bytes / 1048576.0);      /* PR #8 review */
     if (RS_ON && rs_scale() > 1.0f) printf("nvn_vk_scale: supersampling: %lld 2:1 reduction steps at the present (rs_reduce, PR #8), %lld presents without them (format cannot be blitted linearly)\n", (long long)g_rs_reduce_steps, (long long)g_rs_reduce_skipped);
     m4_stop();
     pcache_save();

@@ -230,7 +230,7 @@ static const char *attr_in(Mx *e, unsigned a, int vertex_reg_ok) {
         return S(e, "U(in_attr%u[%u])", n, c);
     }
     if (st == MX_FRAGMENT) {
-        if (a >= 0x70 && a < 0x80 && c < 2 && e->in->screen_scale && e->in->stage == MX_FRAGMENT) { e->uses_fcs = 1; return e->in->wide && e->in->target != 1 ? S(e, "U(gl_FragCoord[%u] * mx_fcs[%u])", c, c) : S(e, "U(gl_FragCoord[%u] * mx_fcs)", c); }      /* track O: the game's pixel position */
+        if (a >= 0x70 && a < 0x80 && c < 2 && e->in->screen_scale && e->in->stage == MX_FRAGMENT) { e->uses_fcs = 1; return e->in->wide ? S(e, "U(gl_FragCoord[%u] * mx_fcs[%u])", c, c) : S(e, "U(gl_FragCoord[%u] * mx_fcs)", c); }      /* track O: the game's pixel position; widescreen: per-axis factors */
         if (a >= 0x70 && a < 0x80) return S(e, "U(gl_FragCoord[%u])", c);
         if (a == 0x3fc) return "(gl_FrontFacing ? 0xffffffffu : 0u)";
         if ((a == 0x2e0 || a == 0x2e4) && e->in->target == 1 && c == 1) return "U(1.0 - gl_PointCoord[1])";      /* Vulkan: t runs the other way (flipped viewport) */
@@ -1693,7 +1693,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
     if (in->stage != MX_VERTEX && in->stage != MX_FRAGMENT && in->stage != MX_COMPUTE) fail(e, in->stage == MX_GEOMETRY ? "geometry stage" : "tessellation stage", "stage %d is not supported", in->stage);
 
     /* the code that ends the shader (EXIT): fragment outputs from the registers, alpha test, depth; widescreen: the position */
-    if (in->stage == MX_VERTEX && in->wide && in->target != 1) snprintf(e->exitcode, sizeof e->exitcode, "mx_wide_fix(); ");
+    if (in->stage == MX_VERTEX && in->wide) snprintf(e->exitcode, sizeof e->exitcode, "mx_wide_fix(); ");
     if (in->stage == MX_FRAGMENT) {
         uint32_t omap, flags;
         unsigned reg = 0;
@@ -1757,7 +1757,11 @@ int mx_translate(const MxIn *in, MxOut *out) {
         if (e->uses_shfl && !vk) emit(&h, "#extension GL_NV_shader_thread_shuffle : enable\n");
         if (e->uses_layer_out || e->uses_vp_out) emit(&h, "#extension GL_ARB_shader_viewport_layer_array : require\n");
         emit(&h, "%s", k_prelude);
+        if (vk && in->stage == MX_FRAGMENT && in->screen_scale && e->uses_fcs && in->wide) emit(&h, "layout(push_constant) uniform MXPC { uvec2 mx_alpha; float mx_point_size; vec2 mx_fcs; };\n");      /* track O + widescreen: per-axis factors (offset 16, 24 bytes; the back end sizes its push range the same) */
+        else
         if (vk && in->stage == MX_FRAGMENT && in->screen_scale && e->uses_fcs) emit(&h, "layout(push_constant) uniform MXPC { uvec2 mx_alpha; float mx_point_size; float mx_fcs; };\n");      /* track O */
+        else
+        if (vk && in->stage == MX_VERTEX && in->wide) emit(&h, "layout(push_constant) uniform MXPC { uvec2 mx_alpha; float mx_point_size; float mx_wide; };\n");      /* widescreen: the squeeze factor (offset 12) */
         else
         if (vk && (in->stage == MX_VERTEX || (in->stage == MX_FRAGMENT && e->uses_alpha))) emit(&h, "layout(push_constant) uniform MXPC { uvec2 mx_alpha; float mx_point_size; };\n");
         if (!vk && in->stage == MX_FRAGMENT && in->screen_scale && e->uses_fcs) emit(&h, in->wide ? "layout(location = 1) uniform vec2 mx_fcs;\n" : "layout(location = 1) uniform float mx_fcs;\n");      /* resolution scale, OpenGL (nvn_gl.c) */
@@ -1807,7 +1811,15 @@ int mx_translate(const MxIn *in, MxOut *out) {
             for (unsigned n = 0; n < 32; n++)
                 if (e->in_attr >> n & 1) emit(&h, "layout(location = %u) in %s in_attr%u;\n", n, n < 16 && (in->int_attrs >> (16 + n) & 1) ? "uvec4" : n < 16 && (in->int_attrs >> n & 1) ? (in->sint_attrs >> n & 1 ? "ivec4" : "uvec4") : "vec4", n);
             for (unsigned n = 0; n < 32; n++) if (e->out_attr >> n & 1) emit(&h, "layout(location = %u) out vec4 out_attr%u;\n", n, n);
-            if (!vk && in->wide == 2)   /* 2D only (w = 1 give or take rounding); a full-screen quad keeps the width when mx_wide < 0.
+            if (vk && in->wide == 2)   /* Vulkan mirror of the OpenGL fix below, on mx_position (the entry point exports it): 2D only; a full-screen quad keeps the width when mx_wide < 0. The mx_wfill snap of a menu fill is not ported (v1). mx_wide == 0 (a wide stage handed a narrow push) is a no-op, never a collapse to x = 0 */
+                emit(&h, "void mx_wide_fix() { float x = mx_position.x, w = mx_position.w, q = mx_wide;\n"
+                         "  if (q == 1.0 || q == 0.0 || abs(w - 1.0) > 1e-4) return;\n"
+                         "  if (q < 0.0 && (abs(abs(x / w) - 1.0) < 1e-4 || abs(abs(x / w) - 3.0) < 1e-4)) return;\n"
+                         "  mx_position.x = x * abs(q); }\n");
+            else if (vk && in->wide)
+                emit(&h, "void mx_wide_fix() { float x = mx_position.x, w = mx_position.w;\n"
+                         "  if (mx_wide != 1.0 && mx_wide != 0.0 && !(w == 1.0 && (abs(abs(x) - 1.0) < 1e-5 || abs(abs(x) - 3.0) < 1e-5))) mx_position.x = x * mx_wide; }\n");
+            else if (!vk && in->wide == 2)   /* 2D only (w = 1 give or take rounding); a full-screen quad keeps the width when mx_wide < 0.
                                          * mx_wfill > 0 (nvn_gl.c: a menu fill on a widened target, the layout camera widened by
                                          * tomo.c): a corner at or past the 16:9 edge (|x / w| >= mx_wfill = 1 / k) goes to the
                                          * window's edge, so dims, fades and captured backdrops cover the sides too */
@@ -1815,13 +1827,13 @@ int mx_translate(const MxIn *in, MxOut *out) {
                          "layout(location = 3) uniform float mx_wfill = 0.0;\n"
                          "void mx_wide_fix() { float x = gl_Position.x, w = gl_Position.w, q = abs(mx_wide);\n"
                          "  if (mx_wfill > 0.0 && abs(w - 1.0) > 1e-4 && w > 0.0 && abs(x) >= (mx_wfill - 1e-3) * w && abs(gl_Position.y) >= 0.99 * w) { gl_Position.x = sign(x) * w; return; }\n"   /* issue #46: the y term keeps small near-edge art (Mii-location icons, the NEW bubble) from being stretched to the screen edge by the fill snap; fills/backdrops are full-height quads whose corners satisfy it */
-                         "  if (q == 1.0 || abs(w - 1.0) > 1e-4) return;\n"
+                         "  if (q == 1.0 || q == 0.0 || abs(w - 1.0) > 1e-4) return;\n"
                          "  if (mx_wide < 0.0 && (abs(abs(x / w) - 1.0) < 1e-4 || abs(abs(x / w) - 3.0) < 1e-4)) return;\n"
                          "  gl_Position.x = x * q; }\n");
             else if (!vk && in->wide)
                 emit(&h, "layout(location = 2) uniform float mx_wide = 1.0;\n"
                          "void mx_wide_fix() { float x = gl_Position.x, w = gl_Position.w;\n"
-                         "  if (mx_wide != 1.0 && !(w == 1.0 && (abs(abs(x) - 1.0) < 1e-5 || abs(abs(x) - 3.0) < 1e-5))) gl_Position.x = x * mx_wide; }\n");
+                         "  if (mx_wide != 1.0 && mx_wide != 0.0 && !(w == 1.0 && (abs(abs(x) - 1.0) < 1e-5 || abs(abs(x) - 3.0) < 1e-5))) gl_Position.x = x * mx_wide; }\n");
         } else if (in->stage == MX_FRAGMENT) {
             uint32_t omap;
             memcpy(&omap, in->code + 0x48, 4);
