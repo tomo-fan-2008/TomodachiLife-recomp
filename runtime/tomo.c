@@ -1840,7 +1840,7 @@ static void pointer_hook(Ctx *c, void *user) {
     dialog_mouse(c);
     save_now_step();
     fast_menus_update(*(const int *)(uintptr_t)(A0 + 0x1a0), *(const uint16_t *)(uintptr_t)(A0 + 0x14) & 1);
-    int nnhid_mouse(float xy[2]); void display_mouse_hand(void);
+    int nnhid_mouse(float xy[2]); int nnhid_mouse_left(void); void display_mouse_hand(void);
     float xy[2];
     (void)user;
     {   static int n; static const char *dbg = (const char *)-1; if (dbg == (const char *)-1) dbg = getenv("TOMO_MOUSE_DEBUG");      /* TEST ONLY: the pointer's state */
@@ -1862,9 +1862,11 @@ static void pointer_hook(Ctx *c, void *user) {
         if (have && (fabsf(xy[0] - 640.0f) > 2.0f || fabsf(xy[1] - 360.0f) > 2.0f)) centred = fabsf(pp[0] - 640.0f) < 0.5f && fabsf(pp[1] - 360.0f) < 0.5f;
         if (!have) centred = 1;
         if (centred) InterlockedExchange(&g_centred_tick, (LONG)GetTickCount());
-        else if (have) display_mouse_hand();                 /* (the pen is on the mouse: pen_place_hook) */
-    } else if (have && mode != 3) display_mouse_hand();      /* (the hand is on the mouse: no second pointer; in menus it jumps between buttons, so the
-                                                                * Windows pointer stays to show where the mouse is) */
+        else if (have && !nnhid_mouse_left()) display_mouse_hand();                 /* (the pen is on the mouse: pen_place_hook; while the button is down the
+                                                                * drag replaces the pen sprite, so the Windows pointer stays to show where the mouse is, issue #47) */
+    } else if (have && mode != 3 && !nnhid_mouse_left()) display_mouse_hand();      /* (the hand is on the mouse: no second pointer; in menus it jumps between buttons, so the
+                                                                * Windows pointer stays to show where the mouse is; while the button is down it stays too,
+                                                                * the box-select drag replaces the hand, issue #47) */
 }
 /* The Palette House pen. Its object keeps the position at +8 (1280 x 720 screen, x and y as floats). The stick moves it, then
  * [0x7101bc8588] (1.0.4 0x7101b6ee28; this, the input) clamps it to the screen and hands it to the hand pointer. The mouse's
@@ -1919,7 +1921,7 @@ static int isle_ground(uint64_t cam, float sx, float sy, float out[2]) {     /* 
 static int isle_on_hand(float x, float y) { return (fabsf(x - 640.0f) < 90.0f && y > 260.0f && y < 410.0f) || (fabsf(x - 640.0f) < 200.0f && y > 190.0f && y <= 260.0f); }      /* the hand or the name above it */
 static void isle_mouse(uint64_t cam, uint64_t tgt) {
     int nnhid_mouse(float xy[2]); int nnhid_mouse_buttons(void); void nnhid_tap_a(void); void nnhid_hold_a(int on);
-    static int down, drag, glide, hold; static float px, py, last[2], goal[2]; static DWORD pressed;
+    static int down, drag, glide, hold, glide_click, tap_after; static float px, py, last[2], goal[2]; static DWORD pressed;
     float xy[2], g0[2], g1[2];
     {   static const char *to = (const char *)-1; static long long done = -1, base = -1;      /* TEST ONLY: TOMO_ISLE_GOTO="<poll>:x,z ...": glide there
                                                                                                * that many input polls after the island first showed */
@@ -1930,7 +1932,7 @@ static void isle_mouse(uint64_t cam, uint64_t tgt) {
         for (const char *p = to; p && *p; p = strchr(p, ' '), p = p ? p + 1 : NULL) {
             long long at; float gx, gz;
             if (sscanf(p, "%lld:%f,%f", &at, &gx, &gz) != 3 || at > now) break;
-            if (at > done) { done = at; goal[0] = gx; goal[1] = gz; glide = 80; printf("island: glide to %g,%g (TOMO_ISLE_GOTO)%c", gx, gz, 10); }
+            if (at > done) { done = at; goal[0] = gx; goal[1] = gz; glide = 80; glide_click = 0; printf("island: glide to %g,%g (TOMO_ISLE_GOTO)%c", gx, gz, 10); }
         } }
     int got = nnhid_mouse(xy), b = got ? nnhid_mouse_buttons() : 0;
     {   static const char *dbg = (const char *)-1; static int was = -1; if (dbg == (const char *)-1) dbg = getenv("TOMO_MOUSE_DEBUG");      /* TEST ONLY */
@@ -1938,7 +1940,7 @@ static void isle_mouse(uint64_t cam, uint64_t tgt) {
             printf("island mouse: %g,%g buttons %d drag %d ground %d %g,%g target %g,%g%c", xy[0], xy[1], b, drag, h, g[0], g[1], rdf(tgt), rdf(tgt + 8), 10); }
         was = b; }
     if (b & 1) {
-        if (!down) { down = 1; drag = glide = hold = 0; px = last[0] = xy[0]; py = last[1] = xy[1]; pressed = GetTickCount(); }
+        if (!down) { down = 1; drag = glide = hold = glide_click = tap_after = 0; px = last[0] = xy[0]; py = last[1] = xy[1]; pressed = GetTickCount(); }
         if (!drag && !hold && isle_on_hand(px, py) && GetTickCount() - pressed >= 300) { hold = 1; nnhid_hold_a(1); InterlockedExchange(&g_carry, 1); }      /* held still on the hand: A held (the game's hold to grab) */
         if (!drag && fabsf(xy[0] - px) + fabsf(xy[1] - py) > 6.0f) drag = 1;
         if (drag && isle_ground(cam, last[0], last[1], g0) && isle_ground(cam, xy[0], xy[1], g1)) {
@@ -1950,7 +1952,12 @@ static void isle_mouse(uint64_t cam, uint64_t tgt) {
         if (hold) { hold = 0; nnhid_hold_a(0); }       /* (let go: dropped) */
         else if (!drag) {
             if (isle_on_hand(px, py)) nnhid_tap_a();
-            else if (isle_ground(cam, px, py, goal)) glide = 40;
+            else if (isle_ground(cam, px, py, goal)) { glide = 40; glide_click = 1; }
+            else {   /* a click on a building's upper body can miss the ground plane (its base is lower on screen): scan
+                      * down from the press for the ground under the building before giving up silently (issue #50) */
+                for (float sy = py + 30.0f; sy <= py + 120.0f && sy < 720.0f; sy += 30.0f)
+                    if (isle_ground(cam, px, sy, goal)) { glide = 40; glide_click = 1; break; }
+            }
         }
     }
     InterlockedExchange(&g_isle_busy, (down && drag) || glide);
@@ -1958,8 +1965,11 @@ static void isle_mouse(uint64_t cam, uint64_t tgt) {
     if (glide) {                                   /* a quarter of the way each frame */
         float dx = goal[0] - rdf(tgt), dz = goal[1] - rdf(tgt + 8);
         wrf(tgt, rdf(tgt) + dx * 0.25f); wrf(tgt + 8, rdf(tgt + 8) + dz * 0.25f);
-        if (--glide == 0 || fabsf(dx) + fabsf(dz) < 0.02f) glide = 0;
+        if (--glide == 0 || fabsf(dx) + fabsf(dz) < 0.02f) { glide = 0; if (glide_click) tap_after = 3; glide_click = 0; }
     }
+    if (tap_after && --tap_after == 0) nnhid_tap_a();   /* a click that glided its point to the middle presses A there a few frames
+                                                         * later, once the game has named what it picked: one click opens the building
+                                                         * (issue #50; at maximum zoom the free hand took the click directly already) */
 }
 static void isle_input_hook(Ctx *c, void *user) {   /* (work: +0 the controller, +8 the target, +0x60 the hand in the middle) */
     (void)user;

@@ -778,7 +778,7 @@ static void mouse_poll(uint64_t *buttons, int *lx, int *ly, int *rx, int *ry) {
         float dx = g_mouse_xy[0] - 640.0f, dy = g_mouse_xy[1] - 360.0f, d = sqrtf(dx * dx + dy * dy);
         if (carry && !*lx && !*ly && d > 40.0f) { float m = (d - 40.0f) / 260.0f; if (m > 1.0f) m = 1.0f; *lx = (int)(dx / d * m * STICK_MAX); *ly = (int)(-dy / d * m * STICK_MAX); } }
     if (flick && !*lx && !*ly) { flick--; *lx = flick_dir * STICK_MAX; }
-    else if (g_mouse_on && free_hand && !island && !carry && !*lx && !*ly) {
+    else if (g_mouse_on && free_hand && !island && !carry && !*lx && !*ly && !g_mouse_left) {   /* (not while the button is down: in the facepaint and studio editors the pushes moved what a box-select had grabbed, issue #59) */
         static DWORD last; static int sign = 1, hold;
         const DWORD now = GetTickCount();
         if (nudge > 0 && now - last >= 500) { last = now; sign = -sign; hold = 2; }

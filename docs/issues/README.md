@@ -3,7 +3,7 @@
 Snapshot of the issue tracker at https://github.com/josiahg2502-glitch/TomodachiLife-recomp/issues, captured 2026-12-15 via the GitHub API.
 One Markdown file per issue (report + comments, verbatim), named `<number>-<slug>.md`.
 
-**32 open issues included.** (The 32 closed issues from the capture were removed on 2026-12-15 at the maintainer's request; the tracker remains the source of truth for their status. #64 and #44 were also removed on 2026-12-15 as already resolved in this tree — #64 by `de2c5fd`, #44 confirmed fixed by its reporter — even though the tracker still shows them open; both remain in git history at `bb67dd7`. Nine more were removed the same day as resolved in this tree: #54 fail-soft (`d08da33`), #62 exit wait cut to 1.5 s (`33abaf9`), #66 timeout clamp/deadlines (`ac5ee66`), #67 sync validation counted by id (`18b4867`), #68 duplicate LoadFont (`94f04de`), #69 answered by continued releases and commits, #71/#76/#78 answered in the README (`18f7cf1`).)
+**30 open issues included.** (The 32 closed issues from the capture were removed on 2026-12-15 at the maintainer's request; the tracker remains the source of truth for their status. #64 and #44 were also removed on 2026-12-15 as already resolved in this tree — #64 by `de2c5fd`, #44 confirmed fixed by its reporter — even though the tracker still shows them open; both remain in git history at `bb67dd7`. Nine more were removed the same day as resolved in this tree: #54 fail-soft (`d08da33`), #62 exit wait cut to 1.5 s (`33abaf9`), #66 timeout clamp/deadlines (`ac5ee66`), #67 sync validation counted by id (`18b4867`), #68 duplicate LoadFont (`94f04de`), #69 answered by continued releases and commits, #71/#76/#78 answered in the README (`18f7cf1`).)
 Relevance screening: every tracker issue is a report, question, or feature request about this project (the port, its installer/tooling, or running it on Windows/Linux/Steam Deck/Android).
 
 **Excluded (2 PRs — not issues — and 1 non-issue):**
@@ -23,7 +23,6 @@ Relevance screening: every tracker issue is a report, question, or feature reque
 | 43 | [issues with face paint menu](043-issues-with-face-paint-menu.md) | open | 3 | 2026-11-06 |
 | 45 | [Steam Deck: Vulkan crashes with descriptor pool fatal error, OpenGL flickers](045-steam-deck-vulkan-crashes-with-descriptor-pool-fatal-error-o.md) | open | 7 | 2026-11-06 |
 | 46 | [21:9 has a few issues](046-21-9-has-a-few-issues.md) | open | 1 | 2026-11-06 |
-| 47 | [Invisible cursor when selecting things in facepaint and ugc creator/editor](047-invisible-cursor-when-selecting-things-in-facepaint-and-ugc.md) | open | 0 | 2026-11-06 |
 | 48 | [Same problem #19](048-same-problem-19.md) | open | 0 | 2026-11-06 |
 | 49 | [Game Crashes while loading into save](049-game-crashes-while-loading-into-save.md) | open | 0 | 2026-11-06 |
 | 50 | [Bug: Unable to interact with buildings in the overworld](050-bug-unable-to-interact-with-buildings-in-the-overworld.md) | open | 4 | 2026-11-06 |
@@ -34,7 +33,6 @@ Relevance screening: every tracker issue is a report, question, or feature reque
 | 56 | [visual clunks](056-visual-clunks.md) | open | 0 | 2026-11-07 |
 | 57 | [failed at "link the game"](057-failed-at-link-the-game.md) | open | 0 | 2026-11-07 |
 | 58 | [Crash after trying Mii gettin relationship or on some occasions](058-crash-after-trying-mii-gettin-relationship-or-on-some-occasi.md) | open | 0 | 2026-11-08 |
-| 59 | [Mouse seems to have stick drift](059-mouse-seems-to-have-stick-drift.md) | open | 0 | 2026-11-08 |
 | 60 | [Android version crashes on every device.](060-android-version-crashes-on-every-device.md) | open | 0 | 2026-11-09 |
 | 61 | [Steam Deck: Texture/Shader Flickering + Unstable FPS](061-steam-deck-texture-shader-flickering-unstable-fps.md) | open | 0 | 2026-11-10 |
 | 63 | [these lights are black at certain angles](063-these-lights-are-black-at-certain-angles.md) | open | 0 | 2026-11-10 |
@@ -47,4 +45,4 @@ Relevance screening: every tracker issue is a report, question, or feature reque
 | 77 | [Intel UHD 620 (Vulkan): missing letters, flat colors, blurry screen](077-intel-uhd-620-vulkan-missing-letters-flat-colors-blurry-scre.md) | open | 0 | 2026-11-30 |
 
 ---
-*Captured 2026-12-15 from https://github.com/josiahg2502-glitch/TomodachiLife-recomp/issues (GitHub API, state=all). Closed issues removed 2026-12-15; numbers with no file: #2 and #38 are pull requests (above), #20 excluded as a non-issue, #44/#64 resolved in this tree (above), and the 32 closed issues listed in git history (commit bb67dd7). #54, #62, #66, #67, #68, #69, #71, #76 and #78 were likewise removed as resolved in this tree (commits listed above). #65's STLR→LDAR half is fixed (2972edf); the STXR ABA half is still open. #50's likely cause predates the Nov 29 Vulkan-invalidate fix (941264c); copy-back verified landing on Vulkan 2026-12-15 (23b4b41) — needs an interactive mouse retest, kept open.*
+*Captured 2026-12-15 from https://github.com/josiahg2502-glitch/TomodachiLife-recomp/issues (GitHub API, state=all). Closed issues removed 2026-12-15; numbers with no file: #2 and #38 are pull requests (above), #20 excluded as a non-issue, #44/#64 resolved in this tree (above), and the 32 closed issues listed in git history (commit bb67dd7). #54, #62, #66, #67, #68, #69, #71, #76 and #78 were likewise removed as resolved in this tree (commits listed above). #65's STLR→LDAR half is fixed (2972edf); the STXR ABA half is still open. #47 (OS cursor hidden while the button was down and the drag had replaced the hand sprite) and #59 (hand-keepalive stick pushes firing mid box-select) are fixed in this tree; #50's original Vulkan reports predate the Nov 29 Vulkan-invalidate fix (941264c), copy-back verified landing on Vulkan 2026-12-15 (23b4b41), and the one-click glide-arrival tap + horizon-click ground scan are now in tomo.c — #50 stays until an interactive mouse retest confirms single-click building interaction.*
