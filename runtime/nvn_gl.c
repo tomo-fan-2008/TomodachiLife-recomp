@@ -10716,7 +10716,12 @@ void nvn_render_run(void (*fn)(void *), void *arg) { gl_run(fn, arg); }
 static void job_rb_land_range(void *arg) { Range *r = arg; if (g_rbp_n) rb_land_range(r->addr, r->size); }   /* read-backs must not land in memory the game released */
 void nvn_front_memory_retire(uint64_t addr, uint64_t size) {
     if (!addr || !size || !g_render_tid) return;
-    if (g_rb == &rb_vk) { Range range = {addr, size}; gl_run(nvn_vk_memory_retire, &range); }
+    if (g_rb == &rb_vk) { static int gate = -1; if (gate < 0) { const char *e = getenv("TOMO_VK_RETIRE_GATE"); gate = !(e && e[0] == '0'); }
+        /* Gate like OpenGL below (2026-12-16 hitch attribution): the retire job only does work when a compute buffer
+         * overlaps the range (its two loops land/sync exactly those), so with no overlap the synchronous FIFO wait
+         * (~106 calls a frame at ~20 us) bought nothing. nvn_vk_cb_hint is the same racy-but-safe hint the invalidate
+         * gate uses: a 0 can only race a buffer created this moment, which the game's fence orders. TOMO_VK_RETIRE_GATE=0: always run. */
+        if (!gate || nvn_vk_cb_hint(addr, size)) { Range range = {addr, size}; gl_run(nvn_vk_memory_retire, &range); } }
     else { static int on = -1; if (on < 0) { const char *e = getenv("TOMO_RETIRE_BARRIER"); on = e ? atoi(e) : 0; } if (on) gl_barrier();
         int hit = 0;                               /* a hint read from this thread: after the barrier only the render thread changes the list */
         for (int i = 0; i < g_rbp_n && i < RB_N && !hit; i++) hit = addr < g_rbp[i].addr + g_rbp[i].size && g_rbp[i].addr < addr + size;
@@ -11149,7 +11154,14 @@ void nvn_front_memory_invalidate(uint64_t addr, uint64_t size) {
      * writes to still takes the job, which lands them there as before. */
     if (g_rb == &rb_vk && !hit && nvn_vk_cb_hint(addr, size)) hit = 1;
     LONG64 w0 = pf_now();
-    if (hit) gl_run(g_rb == &rb_vk ? nvn_vk_memory_invalidate : job_invalidate, &j);
+    /* TOMO_VK_INVAL_DEFER=1 (TEST, 2026-12-16 hitch attribution): post the Vulkan invalidate instead of running it, so
+     * AppJob threads stop stalling behind batch replays (measured 6.3 ms/frame of guest wait, present in 97% of steady
+     * hitch frames). The job still lands in FIFO order, before any later fence/sync job the guest waits on. Default OFF:
+     * the NVN contract lets the CPU read mapped memory as soon as this returns, so synchronous remains the safe default
+     * until a busy-island capture shows the game's fence-before-read pattern holds. A/B control only. */
+    { static int defer = -1; if (defer < 0) { const char *e = getenv("TOMO_VK_INVAL_DEFER"); defer = e ? atoi(e) : 0; }
+      if (hit && defer && g_rb == &rb_vk) gl_post(nvn_vk_memory_invalidate, &j, sizeof j);
+      else if (hit) gl_run(g_rb == &rb_vk ? nvn_vk_memory_invalidate : job_invalidate, &j); }
     static int log = -1; if (log < 0) log = getenv("TOMO_COPYLOG") != NULL;
     if (log && hit) printf("invalidate: the game waited %.3f ms%c", (double)(pf_now() - w0) / 1e4, 10);
 }

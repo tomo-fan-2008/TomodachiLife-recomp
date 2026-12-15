@@ -5849,6 +5849,8 @@ static void vk_sync_wait(void *arg) {
         LONG64 tw0 = tk();
         VkResult r = vkWaitForFences(V.device, 1, &s->fence, VK_TRUE, j->timeout);
         if (g_tl_t0 && j->timeout) { LONG64 now = tk(); g_tl_sum[3]++; g_tl_sum[4] += now - tw0; g_tl_sum[5] += now - g_tl_t0; }
+        { static int sl = -1; if (sl < 0) sl = getenv("TOMO_SYNCLOG") != NULL;      /* TEST: the p99 tail correlates with fence waits (r=0.80, 2026-12-16) but no per-wait durations were logged; report the long ones */
+          if (sl) { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); double ms = (double)(tk() - tw0) * 1000.0 / (double)fq.QuadPart; if (ms > 20.0) printf("vk_sync_wait: frame %lld waited %.2f ms on serial %llu result %d\n", (long long)nvn_front_frame_next(), ms, (unsigned long long)want, (int)r); } }
         if (r == VK_SUCCESS) { if (s->serial > R.done) R.done = s->serial; j->result = 1; cb_poll(); } else j->result = r == VK_TIMEOUT ? 2 : 3;
         return;
     }
