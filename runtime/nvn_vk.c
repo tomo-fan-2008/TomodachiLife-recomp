@@ -13,6 +13,9 @@
  *   SSBU_VK_SELFTEST=<n>      present n cleared frames on the display clock, print the timing, shut down, exit 0
  *                             (exit 1 when a Vulkan call failed)
  *   SSBU_VK_VALIDATE=1        enable VK_LAYER_KHRONOS_validation and print its messages (says so if not installed)
+ *   SSBU_VK_VALIDATE=2        also enable synchronization validation (VK_EXT_layer_settings) with the layer's
+ *                             duplicate-message limit raised; messages past the first 200 are counted per
+ *                             message id and tabled at shutdown (issue #67)
  *   SSBU_VK_DEVICE=<i>        take physical device i of the printed list instead of the preferred one
  *   SSBU_VK_PRESENT=mailbox|immediate|fifo   present mode (default: mailbox, else immediate, else fifo: the pacing is ours)
  *   SSBU_VK_MISSING=warn      development only: an operation that is not implemented is reported once, counted and
@@ -188,12 +191,45 @@ void nvn_vk_missing(const char *what) {
     fflush(stdout);
 }
 
+/* issue #67: synchronization validation can emit ~200k hazards in a few hundred frames. Printing them all
+ * would flood the log and counting only the first 200 hid the totals, so every message is counted by its
+ * message id (the first 200 are still printed as they come) and the table is printed at shutdown. */
+#define VK_MSG_IDS_MAX 256
+static struct { char name[80]; LONG64 n; } g_vk_msg_ids[VK_MSG_IDS_MAX];
+static int g_vk_msg_nids;
+static LONG64 g_vk_msg_other;
+static void vk_msg_note(const char *id) {
+    static volatile LONG busy;
+    const char *name = id && id[0] ? id : "?";
+    int i, slot = -1;
+    while (InterlockedExchange(&busy, 1)) { /* spin: the section is a string compare, a copy and a count */ }
+    for (i = 0; i < g_vk_msg_nids; i++) if (!strcmp(g_vk_msg_ids[i].name, name)) { slot = i; break; }
+    if (slot < 0 && g_vk_msg_nids < VK_MSG_IDS_MAX) {
+        slot = g_vk_msg_nids++;
+        snprintf(g_vk_msg_ids[slot].name, sizeof g_vk_msg_ids[slot].name, "%s", name);
+    }
+    if (slot >= 0) g_vk_msg_ids[slot].n++; else g_vk_msg_other++;
+    InterlockedExchange(&busy, 0);
+}
+static void vk_msg_report(void) {
+    int idx[VK_MSG_IDS_MAX], n = g_vk_msg_nids, i, j;
+    if (!g_vk_messages) return;
+    printf("nvn_vk: validation messages by message id (%lld in all):\n", (long long)g_vk_messages);
+    for (i = 0; i < n; i++) idx[i] = i;
+    for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) if (g_vk_msg_ids[idx[j]].n > g_vk_msg_ids[idx[i]].n) { int t = idx[i]; idx[i] = idx[j]; idx[j] = t; }
+    for (i = 0; i < n; i++) if (g_vk_msg_ids[idx[i]].n) printf("nvn_vk:   %lld %s\n", (long long)g_vk_msg_ids[idx[i]].n, g_vk_msg_ids[idx[i]].name);
+    if (g_vk_msg_other) printf("nvn_vk:   %lld (message ids past the %d-entry table)\n", (long long)g_vk_msg_other, VK_MSG_IDS_MAX);
+    fflush(stdout);
+}
+
 static VkBool32 VKAPI_PTR vk_debug_cb(VkFlags severity, VkFlags types, const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
     (void)types; (void)user;
-    if (InterlockedIncrement64(&g_vk_messages) <= 200)
+    vk_msg_note(data && data->pMessageIdName ? data->pMessageIdName : "?");
+    if (InterlockedIncrement64(&g_vk_messages) <= 200) {
         printf("vk-validation: %s: %s: %s\n", severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "error" : "warning", data && data->pMessageIdName ? data->pMessageIdName : "?",
                data && data->pMessage ? data->pMessage : "");
-    fflush(stdout);
+        fflush(stdout);
+    }
     return VK_FALSE;
 }
 
@@ -363,7 +399,7 @@ int nvn_vk_init(void *hwnd) {
     VkInstanceCreateFlags iflags = 0;
     if (has_name(iext, niext, "VK_KHR_portability_enumeration")) { exts[next++] = "VK_KHR_portability_enumeration"; iflags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR; }
 #endif
-    { const char *e = getenv("SSBU_VK_VALIDATE"); V.validate = e && atoi(e) != 0; }
+    { const char *e = getenv("SSBU_VK_VALIDATE"); V.validate = e ? atoi(e) : 0; if (V.validate < 0) V.validate = 1; }
     if (V.validate) {
         static VkLayerProperties lp[64];
         uint32_t nlp = 64;
@@ -371,7 +407,25 @@ int nvn_vk_init(void *hwnd) {
         r = vkEnumerateInstanceLayerProperties(&nlp, lp);
         for (uint32_t i = 0; (r == VK_SUCCESS || r == VK_INCOMPLETE) && i < nlp; i++) found |= !strcmp(lp[i].layerName, "VK_LAYER_KHRONOS_validation");
         if (found && has_name(iext, niext, "VK_EXT_debug_utils")) { layers[nlayers++] = "VK_LAYER_KHRONOS_validation"; exts[next++] = "VK_EXT_debug_utils"; }
-        else { V.validate = 0; printf("nvn_vk: SSBU_VK_VALIDATE=1 but VK_LAYER_KHRONOS_validation is not installed on this PC (%u layers known to the loader): running WITHOUT validation\n", (unsigned)nlp); }
+        else { printf("nvn_vk: SSBU_VK_VALIDATE=%d but VK_LAYER_KHRONOS_validation is not installed on this PC (%u layers known to the loader): running WITHOUT validation\n", V.validate, (unsigned)nlp); V.validate = 0; }
+    }
+    /* issue #67: SSBU_VK_VALIDATE=2 asks the layer for synchronization validation (the SYNC-HAZARD-*
+     * messages this back end needs most) through VK_EXT_layer_settings, with the duplicate-message limit
+     * raised so repeats reach vk_debug_cb and are counted there instead of being hidden by the layer. */
+    VkBool32 vk_sync_on = VK_TRUE;
+    uint32_t vk_dup_limit = 1000000;
+    VkLayerSettingEXT vk_lset[2] = {
+        { "VK_LAYER_KHRONOS_validation", "validate_sync", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &vk_sync_on },
+        { "VK_LAYER_KHRONOS_validation", "duplicate_message_limit", VK_LAYER_SETTING_TYPE_UINT32_EXT, 1, &vk_dup_limit },
+    };
+    VkLayerSettingsCreateInfoEXT vk_lsi;
+    int vk_sync_applied = 0;
+    memset(&vk_lsi, 0, sizeof vk_lsi);
+    vk_lsi.sType = VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT;
+    vk_lsi.settingCount = 2; vk_lsi.pSettings = vk_lset;
+    if (V.validate >= 2) {
+        if (has_name(iext, niext, "VK_EXT_layer_settings")) { exts[next++] = "VK_EXT_layer_settings"; vk_sync_applied = 1; }
+        else printf("nvn_vk: SSBU_VK_VALIDATE=2 but the loader does not offer VK_EXT_layer_settings: synchronization validation stays off (enable validate_sync in VK_LAYER_SETTINGS_PATH if wanted)\n");
     }
     VkApplicationInfo app;
     memset(&app, 0, sizeof app);
@@ -380,6 +434,7 @@ int nvn_vk_init(void *hwnd) {
     memset(&ici, 0, sizeof ici);
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO; ici.pApplicationInfo = &app;
     ici.enabledLayerCount = nlayers; ici.ppEnabledLayerNames = layers; ici.enabledExtensionCount = next; ici.ppEnabledExtensionNames = exts;
+    if (vk_sync_applied) ici.pNext = &vk_lsi;
 #ifndef _WIN32
     ici.flags = iflags;
 #endif
@@ -395,7 +450,7 @@ int nvn_vk_init(void *hwnd) {
         mi.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
         mi.pfnUserCallback = vk_debug_cb;
         if (vkCreateDebugUtilsMessengerEXT) { r = vkCreateDebugUtilsMessengerEXT(V.instance, &mi, NULL, &V.messenger); if (r != VK_SUCCESS) vk_fatal("vkCreateDebugUtilsMessengerEXT", r); }
-        printf("nvn_vk: validation layer on (VK_LAYER_KHRONOS_validation); messages are printed as vk-validation:\n");
+        printf("nvn_vk: validation layer on (VK_LAYER_KHRONOS_validation)%s; messages are printed as vk-validation:\n", vk_sync_applied ? " with synchronization validation (SSBU_VK_VALIDATE=2)" : "");
     }
 
 #ifdef _WIN32
@@ -638,6 +693,7 @@ void nvn_vk_shutdown(void) {
     vkDestroyInstance(V.instance, NULL);
     printf("nvn_vk: shutdown clean: swapchain, sync objects, command pool, device, surface and instance destroyed (%lld frames presented, %lld Vulkan call failures, %lld validation messages%s)\n",
            (long long)g_vk_frames, (long long)g_vk_errors, (long long)g_vk_messages, V.validate ? "" : ": layer not active");
+    vk_msg_report();   /* issue #67: the per-message-id totals (the messenger is already destroyed) */
     fflush(stdout);
 }
 
