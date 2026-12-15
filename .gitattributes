@@ -5,3 +5,4 @@
 *.webp binary
 *.ttf binary
 scripts/*.ps1 export-ignore
+*.bat export-ignore

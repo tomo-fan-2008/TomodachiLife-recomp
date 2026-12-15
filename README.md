@@ -280,6 +280,15 @@ ONLINE** = *Same network* for PCs at home, or *Host* / *Join* over the internet.
   need UPnP on.
 - **Android** has only been tested in the emulator on a PC; a real handheld run is still wanted.
 - **Not tested:** real AMD / Intel / Steam Deck hardware, and arm64 Android devices.
+- **Antivirus false positives (issues #31, #40, #72).** The setup, the launcher and the game executable are not code-signed
+  (there is no signing certificate), so Windows Defender and other antivirus programs sometimes flag them by heuristic, and
+  may quarantine the game file (about 250 MB) after an install. The source is public in this repository and the release
+  carries the same files unpacked (`Tomodachi-Life-PC.zip`). If yours is flagged: download only from the
+  [releases page](https://github.com/tomo-fan-2008/TomodachiLife-recomp/releases) of this repository, and check the file
+  you got against the SHA-256 written there (`Get-FileHash <file>` in PowerShell). If Defender quarantined a file from a
+  finished install, restore it from **Windows Security > Protection history** (or allow an exclusion for the install
+  folder), then re-run the installer: it notices the missing file and makes it again. Reporting the false positive to
+  Microsoft from that same screen clears the identical file for other players too.
 
 ### Reporting a problem
 
