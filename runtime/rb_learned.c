@@ -49,6 +49,7 @@ static int ls_marked_dll(void) {                         /* a game DLL with stor
     const char *dn = getenv("SSBU_R1_GAMEDLL");
     HMODULE m = GetModuleHandleA(dn && dn[0] ? dn : "ssbu_game_r1.dll");
     if (!m && !(dn && dn[0])) m = GetModuleHandleA("ssbu_game_p15r1.dll");
+    if (!m && !(dn && dn[0])) m = GetModuleHandleA("tomodachi_game.dll");   /* issue #54: this repo's game DLL name (export check below guards it) */
     return m && GetProcAddress(m, "r1_m1") != NULL;
 }
 static int ls_on(void) {

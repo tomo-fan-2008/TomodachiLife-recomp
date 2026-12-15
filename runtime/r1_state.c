@@ -932,15 +932,29 @@ static Extra g_x[8192]; static int g_nx; static size_t g_xbytes;
 static double g_ms_s[4096], g_ms_r[4096], g_ms_scan[4096]; static size_t g_pg_s[4096], g_pg_r[4096]; static int g_nms, g_nmr;
 static long long g_miss_total, g_miss_remarked, g_miss_remarked_last; static int g_miss_cycles;
 static int win_index(uint8_t *a, uint8_t **map, size_t *pi);
-static int mark_bind(void) {
+/* issue #54: the marked game DLL may also carry this repo's normal name (a RECOMP_SHIM=game_shim_r1.c build is
+ * still tomodachi_game.dll, and the F1 menu gate already accepts any module exporting r1_m1); the export checks
+ * in mark_bind/mark_present keep a plain unmarked tomodachi_game.dll from being mistaken for a marked one. */
+static HMODULE mark_module(void) {
     const char *dn = getenv("SSBU_R1_GAMEDLL");
     HMODULE m = GetModuleHandleA(dn && dn[0] ? dn : "ssbu_game_r1.dll");          /* the players' rollback pair (scripts/setup.py --rollback) */
     if (!m && !(dn && dn[0])) m = GetModuleHandleA("ssbu_game_p15r1.dll");      /* the study builds' name */
+    if (!m && !(dn && dn[0])) m = GetModuleHandleA("tomodachi_game.dll");       /* this repo's game DLL name */
+    return m;
+}
+static int mark_bind(void) {
+    HMODULE m = mark_module();
     if (!m) { LOG("r1: MARK: the game DLL with marks is not loaded: off\n"); return 0; }
     pm1 = (uint8_t **)GetProcAddress(m, "r1_m1"); pm2 = (uint8_t **)GetProcAddress(m, "r1_m2");
     plo1 = (uint64_t *)GetProcAddress(m, "r1_lo1"); pn1 = (uint64_t *)GetProcAddress(m, "r1_n1"); pn2 = (uint64_t *)GetProcAddress(m, "r1_n2");
     if (!pm1 || !pm2 || !plo1 || !pn1 || !pn2) { LOG("r1: MARK: the DLL has no r1_m1.. exports: off\n"); return 0; }
     return 1;
+}
+/* Silent version of the bind check, for r1_register_heap: it runs at import registration, before r1_init/ra_init
+ * have bound anything, and must not log "MARK off" from a probe. */
+static int mark_present(void) {
+    HMODULE m = mark_module();
+    return m && GetProcAddress(m, "r1_m1") && GetProcAddress(m, "r1_m2") && GetProcAddress(m, "r1_lo1") && GetProcAddress(m, "r1_n1") && GetProcAddress(m, "r1_n2");
 }
 static uint8_t *in_shadow(uint8_t *a, uint8_t **cmap, size_t *pi) {
     if (g_win1 && a >= g_win1 && a < g_win1 + g_wn1) { *pi = (size_t)(a - g_win1) >> 12; *cmap = g_sh1c; return g_sh1 + (a - g_win1); }
@@ -1188,6 +1202,7 @@ static void cp_run(void) {                            /* every queued page, then
 static int g_cp_defer;                                /* mark_sweep queues its copies (run-ahead) instead of doing them */
 static size_t mark_sweep(int dir) {
     size_t n = 0;
+    if (!pm1 || !*pm1 || !pm2 || !*pm2 || !g_ns1 || !g_ns2) return 0;   /* issue #54: never dereference unbound maps (only mark_setup binds them) */
     if (g_full_sweep < 0) g_full_sweep = getenv("SSBU_R1_FULL_SWEEP") != NULL;
     if (!g_blk1 && !g_full_sweep && g_win1) blk1_init();
     if (g_blk1 && g_blk1_dirty) blk1_rebuild();
@@ -1686,6 +1701,7 @@ static void ra_step(Ctx *c) {
     if (!g_ra_ready && (g_ra_kicks == 1 || g_ra_kicks % 300 == 0)) LOG("r1: RA: save point reached %lld times, fight frame %lld, ready-go %d\n", g_ra_kicks, g_ff, ra_fight_on());
     if (!g_ra_off && ra_fight_on()) {
         if (!g_ra_ready) {                               /* the first time: a full save, the shadow and the marks (one hitch) */
+            if (g_mark <= 0) { g_ra_off = 1; LOG("r1: RA: no marks (the game DLL with marks is not loaded): run-ahead OFF\n"); return; }   /* issue #54: refuse before the full save, not after it */
             double t0 = now_ms();
             g_save_failed = 0; g_ra_wd_pause = 1; g_rs_drop = 1;
             save(c); release(); g_rs_drop = 0;
@@ -1694,7 +1710,6 @@ static void ra_step(Ctx *c) {
             if (g_save_failed) return;
             g_ra_ready = 1; g_cycle = 1; ok = 1;
             LOG("r1: RA: first save (full, shadow filled, marks on) at fight frame %lld in %.1f ms\n", g_ff, now_ms() - t0);
-            if (g_mark <= 0) { g_ra_off = 1; ok = 0; LOG("r1: RA: no marks (the game DLL with marks is not loaded): run-ahead OFF\n"); }
         } else ok = ra_save(c);
         if (!ok && g_ra_ready && !g_ra_off) { g_ra_skips++; if (g_ra_skips <= 20 || g_ra_skips % 100 == 0) LOG("r1: RA: save %lld skipped at fight frame %lld: thread %s not at a wait within %.1f ms\n", g_ra_skips, g_ff, g_ra_busy ? g_ra_busy : "?", g_ra_park_ms); }
     }
@@ -1817,6 +1832,15 @@ static void ra_report(void) {
 #include "rb_rollback.c"                              /* R3: online rollback on the ring (SSBU_RB_NET) */
 static void ra_init(void) {
     g_ra = 1;
+    /* issue #54: pure run-ahead needs the dirty-page marks, and must refuse BEFORE any GA() below: those are SSBU
+     * addresses, and on this game GA() stops the process (exit 8, "the SSBU address ... was used on another game")
+     * -- reproduced with SSBU_RUNAHEAD=1 on the normal build, dying seconds in at the first hid call. Binding also
+     * used to happen after the watchdog/hooks, with the refusal only after a full snapshot save: the wide
+     * enable-time window behind "run ahead causes instant crash". The rollback ring (rgs_wanted) keeps the
+     * learned-set fallback (ls_bind): the ring's save consults it, run-ahead's does not. */
+    g_mark = mark_bind();
+    if (!g_mark && rgs_wanted()) g_mark = ls_bind();      /* R4: no marked DLL: the learned set (rb_learned.c) */
+    if (g_mark <= 0) { LOG("r1: RUN-AHEAD off: no dirty-page marks bound (marked game DLL not loaded)\n"); g_ra = 0; g_ra_off = 1; return; }
     if (getenv("SSBU_RUNAHEAD_PARK_MS")) g_ra_park_ms = atof(getenv("SSBU_RUNAHEAD_PARK_MS"));
     g_ra_site = GA(0x7103749b24ULL);
     if (getenv("SSBU_RUNAHEAD_SITE")) g_ra_site = strtoull(getenv("SSBU_RUNAHEAD_SITE"), NULL, 16);
@@ -1825,7 +1849,6 @@ static void ra_init(void) {
     if (g_ra_submit_mode) LOG("r1: RUN-AHEAD mode submit (no speculative pass; the submission step 71037f0590 is called at the save point): hook %s\n", hook_install(GA(0x71037f0590ull), ra_submit_hook, NULL, &g_orig_submit) ? "installed" : "FAILED");
     g_ra_wd_ev = CreateEventA(NULL, FALSE, FALSE, NULL); CloseHandle(CreateThread(NULL, 0, ra_watchdog, NULL, 0, NULL));
     g_park_ms = 20;
-    g_mark = mark_bind(); if (!g_mark) g_mark = ls_bind();      /* R4: no marked DLL: the learned set (rb_learned.c) */
     int k = hook_install(GA(0x710354c720ull), ra_kick, NULL, &g_orig_kick) && hook_install(GA(0x7103549170ull), ra_kick2, NULL, &g_orig_kick2);
     int l = hook_install_name("_ZN7lua2cpp16L2CFighterCommon31sys_line_system_control_fighterEv", ra_line, NULL, &g_orig_line);
     LOG("r1: RUN-AHEAD on (one frame): marks %s; save point: the return of the job-counter wait 710354c720 called at 710374c028 (preparation done, before the render kick): %s; frame line counter: %s; park %.1f ms\n",
@@ -1939,8 +1962,11 @@ void r1_init(void) {
     g_r1_keep_fibers = 1; g_wait_idle = getenv("SSBU_R1_WAIT_IDLE") != NULL; g_busy_log = g_wait_idle ? 3 : 0;
     ls_init();                                          /* R4: the presentation pool of the learned-set save */
     if (ra_wanted()) ra_init(); else g_ra = 0;
-    int id = hook_install(GA(0x710386fc30ull), r1_frame_end, NULL, &g_orig_frame_end);
-    LOG("r1: SSBU_R1 save at fight frame %d, %d frames, every %d frames, %d cycles; hook on the frame end 710386fc30: %s\n", g_n, g_k, g_p, g_c, id ? "installed" : "FAILED");
+    /* issue #54: the frame-end test hook is an SSBU address too (GA stops the process on this game), so install it
+     * only for the SSBU_R1 test mode or an accepted run-ahead/ring -- never after the refusal just above. */
+    { const char *e1 = getenv("SSBU_R1"); int test_mode = e1 && e1[0] && e1[0] != '0';
+      int id = (g_ra > 0 || test_mode) ? hook_install(GA(0x710386fc30ull), r1_frame_end, NULL, &g_orig_frame_end) : 0;
+      LOG("r1: SSBU_R1 save at fight frame %d, %d frames, every %d frames, %d cycles; hook on the frame end 710386fc30: %s\n", g_n, g_k, g_p, g_c, id ? "installed" : (g_ra > 0 || test_mode) ? "FAILED" : "not installed (run-ahead refused)"); }
 }
 
 /* ---------------------------------------------------------------- the guest C heap inside the snapshot (SSBU_R1 only)
@@ -2057,6 +2083,16 @@ void r1_register_heap(void) {
         register_imports(md, 3);
     }
     if (!r1_on() || getenv("SSBU_R1_CRT_HEAP")) return;
+    {   /* issue #54: this runs before r1_init/ra_init, so probe silently. Pure run-ahead without marks (the normal
+         * build) must not get the 32 GB arena swap: ra_init will refuse run-ahead for the same reason. The SSBU_R1
+         * test mode (full save/restore, no marks needed) and the rollback ring (learned set) keep the arena. */
+        const char *e1 = getenv("SSBU_R1");
+        int test_mode = e1 && e1[0] && e1[0] != '0';
+        if (ra_wanted() && !rgs_wanted() && !test_mode && !mark_present()) {
+            LOG("r1: guest heap arena not installed: pure run-ahead without marks stays off\n");
+            return;
+        }
+    }
     g_ar = VirtualAlloc(NULL, AR_SIZE, MEM_RESERVE, PAGE_NOACCESS);
     if (!g_ar || !VirtualAlloc(g_ar, 1u << 20, MEM_COMMIT, PAGE_READWRITE)) { g_ar = NULL; LOG("r1: guest heap reservation FAILED\n"); return; }
     ARH->bump = 4096; ARH->committed = 1u << 20;
