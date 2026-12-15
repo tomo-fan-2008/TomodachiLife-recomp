@@ -705,6 +705,25 @@ segment they target; the whole-frame difference vs Dec 14 sits in the non-replay
 vs 21–23 in the Dec 14 capture at similar draws). One earlier attempt this day (`game_20261215_112557.log`,
 instrumented) never left the menus and was not quoted, per the playtest rule.
 
+## 2026-12-15 (8) — STXR watcher gate + lock-free sync-object look-up default + Vulkan set-1 key/bind cuts: instrumented validation smoke (not README-quotable)
+
+Validation run for the #65 perf follow-up and the two Dec 15 draw-prep cuts:
+`build/work/run_watchgate_vk.log`, minimized Vulkan, `SSBU_VK_DRAWPROF=1`,
+`SSBU_VK_GPUTIME=1`, `SSBU_HITCH=20`, 300 guest-second limit. It presented 1,580
+frames and shut down clean (0 Vulkan call failures) with no `HOST EXCEPTION`,
+`guest_trap`, or `STXR failing` lines. First present at 21.63 s; first battle
+frame 237. Per `PLAYTEST.md` this does **not** update the README: it is
+instrumented (DRAWPROF adds ~1.7-2.0 us/draw, see Caveats) and it is an auto
+battle, not a pristine busy-island steady-state window from frame 3000.
+
+DRAWPROF medians over windows at frame >= 300 (228 windows): all 4.03 us/draw
+(range 3.36-6.65), buffers 1.77, textures 0.75, descriptors 0.56,
+pass+pipeline 0.51. The earlier same-style profile (`run_vkprof.log`, frame
+>= 300, 32 windows, before these cuts) read all 5.49 med (4.71-7.12), buffers
+2.68, textures 0.87, descriptors 0.93, pass+pipeline 0.63. Treat this as an
+instrumented before/after signal only — window counts and scene drift differ —
+and confirm with an uninstrumented matched island run before quoting fps.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS
