@@ -14,17 +14,23 @@ dump, with your own console keys. Not affiliated with or endorsed by Nintendo.
 ## Current status
 
 The port boots, runs its intro, reaches the island, and runs gameplay. Performance is the main open work item,
-especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. The newest captures (2026-12-13/14,
-RTX 3070, 1280x720, vsync off) are summarized in [docs/RENDERER_PERFORMANCE_LOG.md](docs/RENDERER_PERFORMANCE_LOG.md):
+especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. The newest captures (OpenGL
+2026-12-14; Vulkan 2026-12-15, RTX 3070, 1280x720, vsync off) are summarized in
+[docs/RENDERER_PERFORMANCE_LOG.md](docs/RENDERER_PERFORMANCE_LOG.md):
 
 | Renderer | Menus (~10 draws/frame) | Busy island (~2,000-5,000 draws/frame) | Log |
 |---|---|---|---|
 | OpenGL | ~59 fps | 50.9-56.9 fps at 2,515-3,216 draws/frame (steady-state windows from frame 3000; worst 50.9 fps at 3,149 sampled draws/frame) | `build/logs/game_20261214_151442.log` |
-| Vulkan | 59.4 fps | 35.9-48.1 fps at 2,696-4,185 draws/frame (steady-state windows; worst 35.9 fps at 4,185 draws/frame) | `build/logs/game_20261214_175409.log` |
+| Vulkan | 60.0 fps | 28.7-38.3 fps at 1,618-4,465 draws/frame (steady-state windows from frame 3000 in two 2026-12-15 captures; worst 28.7 fps at 3,888 draws/frame) | `build/logs/game_20261215_114845.log`, `build/logs/game_20261215_115516.log` |
 
-- At matched draw counts OpenGL delivers roughly **1.2x** Vulkan's busy-scene frame rate at ~2,600-2,800
-  draws/frame (54.4 fps OpenGL at 2,759 draws vs 44.2 fps Vulkan at 2,696 draws—and 48.1 fps at 2,725
-  draws—in the newest clean captures); at ~4,150 draws/frame Vulkan is 35.9-37.6 fps. The Vulkan gap is CPU
+- In the 2026-12-14 paired captures, at matched draw counts OpenGL delivered roughly **1.2x** Vulkan's
+  busy-scene frame rate at ~2,600-2,800 draws/frame (54.4 fps OpenGL at 2,759 draws vs 44.2 fps Vulkan at
+  2,696 draws—and 48.1 fps at 2,725 draws). The 2026-12-15 Vulkan captures above run slower whole-frame at
+  the same draw counts (33.6-38.3 fps at ~2,650-2,825 draws; ~29-31 fps at ~3,900-4,465 draws) — a
+  same-day all-toggles-off control run (`game_20261215_120012.log`, 32.8 fps at 2,607 draws) shows this is
+  scene/machine-state variance in the non-replay part of the frame, not the 2026-12-15 preparation cuts
+  (uninstrumented draw preparation at ~2,700 draws is 3.0-3.2 us/draw with them on vs 3.4 with them off;
+  see the performance log). The Vulkan gap is CPU
   draw-preparation cost per draw (about 4.0-5.1 us/draw instrumented depending on scene, ~13-15 ms/frame at 3,000 draws), not GPU
   throughput (GPU work is ~6-8 ms/frame busy; wait-for-GPU is now ~2.4-3.5 ms/frame after submission
   splitting, down from ~12.6 ms). OpenGL's equivalent submit cost is about 2-3 us/draw including in-submit waits (preparation alone
@@ -62,7 +68,9 @@ RTX 3070, 1280x720, vsync off) are summarized in [docs/RENDERER_PERFORMANCE_LOG.
   further 0.10 us/draw of descriptor preparation in a same-run A/B later that day. Caching the vertex-input
   descriptions keyed on their exact inputs, and skipping a repeat description send when only the vertex
   buffers changed (`SSBU_VK_VIDCACHE`/`SSBU_VK_VIDSPLIT=0` rollbacks), trimmed a further ~0.04 us/draw in
-  same-run A/Bs. Steady-state instrumented preparation remains ~4.0 us/draw in the CBNEG A/B's
+  same-run A/Bs. Rejecting bindless-scan words outside the table's exact tex/sampler id bounds before the
+  bloom filter (`SSBU_VK_BLID=0` rollback) cut that scan a further 10-18% per word in same-run A/Bs
+  (~0.02-0.04 us/draw). Steady-state instrumented preparation remains ~4.0 us/draw in the CBNEG A/B's
   on-windows. Busy-scene Vulkan remains well below OpenGL and far from 60 fps
   at 3,000+ draws/frame. Remaining targets (`ring_put` streaming, texture resolves, descriptor sets,
   and push descriptors, which need the universal descriptor layout split) are tracked in the plan
@@ -242,9 +250,10 @@ ONLINE** = *Same network* for PCs at home, or *Host* / *Join* over the internet.
 
 ## Known issues
 
-- **Vulkan performance on busy islands.** The newest Vulkan capture (2026-12-14,
-  `build/logs/game_20261214_003115.log`) runs 19-35 fps in busy windows; the worst is 18.9 fps at
-  4,376 draws/frame with draw preparation at 23.6 ms/frame. OpenGL does the same scenes at 39-58 fps.
+- **Vulkan performance on busy islands.** Busy-scene captures run roughly 19-38 fps depending on scene and
+  capture day (per-window tables in the performance log); the worst busy window seen is 18.9 fps at
+  4,376 draws/frame with draw preparation at 23.6 ms/frame (`build/logs/game_20261214_003115.log`). OpenGL
+  does the same scenes at 39-58 fps.
   The full breakdown is in [docs/RENDERER_PERFORMANCE_LOG.md](docs/RENDERER_PERFORMANCE_LOG.md) (earlier
   analysis: [docs/RENDERER_PERFORMANCE_HANDOFF.md](docs/RENDERER_PERFORMANCE_HANDOFF.md)). Vulkan in busy
   scenes is the port's biggest open performance problem; OpenGL is currently the faster renderer on

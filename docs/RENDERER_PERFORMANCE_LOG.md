@@ -674,6 +674,37 @@ it was inconclusive and reverted — the bloom layout is unchanged. Validation: 
 `game_20261215_113436.log` fresh `bd_3574.bmp`/`in5390_0.bmp` mean (182.4, 158.2, 90.5), 0.00% pure-blue;
 GL smoke `game_20261215_113901.log` exit 0, no GL errors.
 
+## 2026-12-15 (7) — README playtest re-measure (Vulkan): whole-frame fps lower than Dec 14, cause is scene/machine variance, not the Dec 15 cuts
+
+Per `PLAYTEST.md`, two uninstrumented Vulkan runs on pristine save copies (240 s each, exit 0, no builds
+running; desktop background load ~18–24% total CPU sampled between runs), steady-state windows from frame
+3000 (load hitch excluded). These replace the README Vulkan row (the OpenGL row is unchanged — not
+re-measured, and the Dec 15 cuts are Vulkan-only):
+
+`game_20261215_114845.log` (7644 frames presented): 3000..3300 33.6 fps @2654 draws, 3300..3600 35.9
+@1924, 3600..3900 37.8 @2124, 3900..4200 30.9 @4284, 4200..4500 30.7 @4465, 4500..4800 30.9 @4106,
+4800..5100 34.4 @2600, 5100..5400 35.4 @1618, 5400..5700 29.2 @1895, 5700..6000 33.9 @2373, 6000..6300
+35.4 @2719, 6300..6600 31.3 @3644, 6600..6900 33.0 @3176, 6900..7200 38.3 @2824, 7200..7500 36.2 @2748.
+Range 29.2–38.3 fps at 1,618–4,465 draws/frame.
+
+`game_20261215_115516.log` (7647 frames): 3000..3300 36.9 @3563, 3300..3600 35.6 @3507, 3600..3900 36.4
+@2331, 3900..4200 36.7 @1689, 4200..4500 29.4 @3240, 4500..4800 28.7 @3888, 4800..5100 34.2 @2445,
+5100..5400 31.3 @2803, 5400..5700 34.7 @2756, 5700..6000 36.0 @2737, 6000..6300 43.9 @1000, 6300..6600
+43.5 @680, 6600..6900 43.1 @671, 6900..7200 28.7 @4113, 7200..7500 29.1 @4090. Busy (≥1,600 draws)
+28.7–36.9 fps; the 671–1,000-draw windows reach 43.1–43.9.
+
+Both runs are slower whole-frame than the Dec 14 capture at matched draw counts (44.2 fps @2,696,
+48.1 @2,725, 35.9–37.6 @~4,150 in `game_20261214_175409.log`; today 33.6–38.3 @~2,650–2,825, ~29–31
+@~3,900–4,465). To check for a regression from the Dec 15 cuts, a third run with all of them off
+(`SSBU_VK_WWLE=0 SSBU_VK_PUSHSKIP=0 SSBU_VK_BSET0FAST=0 SSBU_VK_VIDCACHE=0 SSBU_VK_VIDSPLIT=0
+SSBU_VK_BLID=0`, `game_20261215_120012.log`, 8307 frames) gave the same whole-frame picture (32.8 fps
+@2,607 draws; busy windows 27.0–39.1). Uninstrumented draw preparation at ~2,700 draws: 3.02–3.24
+µs/draw with the cuts on (8.27–9.08 ms/frame) vs 3.40 µs/draw all-off (8.87 ms) — the cuts still help the
+segment they target; the whole-frame difference vs Dec 14 sits in the non-replay part of the frame
+(frame time 28–34 ms vs replay+wait+present ~17–20 ms) and in scene mix (26–28 dispatches/frame today
+vs 21–23 in the Dec 14 capture at similar draws). One earlier attempt this day (`game_20261215_112557.log`,
+instrumented) never left the menus and was not quoted, per the playtest rule.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS
