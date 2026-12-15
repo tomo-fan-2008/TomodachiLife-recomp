@@ -4400,6 +4400,11 @@ static VkPipelineLayout g_b0_layout;
 static VkCommandBuffer g_b0_cmd;
 static uint64_t g_b0_epoch;
 static int g_b0_valid;
+static VkDescriptorSet g_b1_set;      /* set 1's last bound set in this command buffer (repeat-bind skip, as g_b0 for set 0) */
+static VkPipelineLayout g_b1_layout;
+static VkCommandBuffer g_b1_cmd;
+static uint64_t g_b1_epoch;
+static int g_b1_valid;
 /* F12 (vk_present2): one line a draw: its target, programs and the fragment stage's bound textures (memory addresses: what stays the same between frames) */
 static Tex *g_flk_tex;               /* TEST: the 1920x1080 format-0x25 texture sampled by program #295 in a logged frame: dumped at its present */
 static Tex *g_5390_tex[4];           /* TEST: inputs of program #5390 (the backdrop capture) in a logged frame: dumped at its present */
@@ -4458,6 +4463,14 @@ static void flk_log_draw(void) {
     g_step_prev_tgt = c0; g_step_prev_t0 = step_t0; g_step_prev_frame = nvn_front_frame_next();
     g_step_prev_prog = R.prog[1] ? R.prog[1]->serial : -1;
     if (c0 && c0->b.format == 0x25 && c0->b.width == 240 && c0->b.height == 135 && step_t0 && step_t0->b.width == 960 && step_t0->b.height == 540) g_step_armed = 1;   /* first thumb-chain draw: 960x540 -> 240 */
+}
+/* Word-wise key mix for the set-1 descriptor cache (was byte-wise fnv over every field: a serial multiply chain per
+ * byte, ~0.1-0.2 us a draw). Keys live only inside one command-buffer generation, so the hash need only distribute. */
+static inline uint64_t keymix(uint64_t h, uint64_t x) {
+    uint64_t z = x + 0x9E3779B97F4A7C15ULL + h;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
 }
 static int draw_prepare(unsigned prim) {
     if (g_vk_exiting || vk_nodraw()) return 0;
@@ -4832,13 +4845,13 @@ static int draw_prepare(unsigned prim) {
         DPP_BEG();
         if (p->nb[1] && fast && g_fd_set && g_fd_slot == R.cur && g_fd_gen == g_tset_gen[R.cur] && g_fd_dl == p->dl[1] && g_fd_vs == vs && g_fd_fs == fs && g_fd_n == g_ndtex &&
             tex_desc_list_equal(g_fd_list, g_dtex, g_ndtex)) {      /* the texture list of the draw before */
-            if (g_fd_cmd != R.cmd) { vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 1, 1, &g_fd_set, 0, NULL); g_fd_cmd = R.cmd; g_fd_layout = p->layout; }
+            if (g_fd_cmd != R.cmd) { vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 1, 1, &g_fd_set, 0, NULL); g_fd_cmd = R.cmd; g_fd_layout = p->layout; g_b1_set = g_fd_set; g_b1_layout = p->layout; g_b1_cmd = R.cmd; g_b1_epoch = g_cmd_epoch; g_b1_valid = 1; }
             R.sets_reused++;
         } else if (p->nb[1]) {
-            uint64_t key = fnv(0xcbf29ce484222325ULL, &p->dl[1], sizeof p->dl[1]);
+            uint64_t key = keymix(0xcbf29ce484222325ULL, (uint64_t)(uintptr_t)p->dl[1]);
             unsigned slot;
-            if (p->dl[1] == g_udl[1]) for (int s = 0; s < (fs ? 2 : 1); s++) { VStage *v = s ? fs : vs; for (int i = 0; i < v->nsmp; i++) key = fnv(key, &v->smp[i].binding, sizeof v->smp[i].binding); }      /* session 9: one layout for every pipeline: the binding numbers tell the lists apart */
-            for (int i = 0; i < g_ndtex; i++) { key = fnv(key, &g_dtex[i].view, sizeof g_dtex[i].view); key = fnv(key, &g_dtex[i].smp, sizeof g_dtex[i].smp); key = fnv(key, &g_dtex[i].layout, sizeof g_dtex[i].layout); key = fnv(key, &g_dtex[i].id, sizeof g_dtex[i].id); }
+            if (p->dl[1] == g_udl[1]) for (int s = 0; s < (fs ? 2 : 1); s++) { VStage *v = s ? fs : vs; for (int i = 0; i < v->nsmp; i++) key = keymix(key, v->smp[i].binding); }      /* session 9: one layout for every pipeline: the binding numbers tell the lists apart */
+            for (int i = 0; i < g_ndtex; i++) { key = keymix(key, (uint64_t)(uintptr_t)g_dtex[i].view); key = keymix(key, (uint64_t)(uintptr_t)g_dtex[i].smp); key = keymix(key, (uint64_t)g_dtex[i].layout); key = keymix(key, g_dtex[i].id); }
             if (!key) key = 1;
             for (slot = (unsigned)key & 4095; g_tset[R.cur][slot].gen == g_tset_gen[R.cur] && g_tset[R.cur][slot].key != key; slot = (slot + 1) & 4095) {}
             /* session 4: a hash hit is confirmed by comparing the whole list (layout, views, samplers, image layouts); a
@@ -4869,7 +4882,10 @@ static int draw_prepare(unsigned prim) {
                     g_tset_list_used[R.cur] += g_ndtex; g_tset_used[R.cur]++;
                 }
             }
-            vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 1, 1, &sets[1], 0, NULL);
+            if (!(fast && g_b1_valid && g_b1_cmd == R.cmd && g_b1_epoch == g_cmd_epoch && g_b1_set == sets[1] && g_b1_layout == p->layout)) {   /* already bound in this command buffer (the g_b0 skip, for set 1) */
+                vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 1, 1, &sets[1], 0, NULL);
+                g_b1_set = sets[1]; g_b1_layout = p->layout; g_b1_cmd = R.cmd; g_b1_epoch = g_cmd_epoch; g_b1_valid = 1;
+            }
             g_fd_set = sets[1]; g_fd_slot = R.cur; g_fd_gen = g_tset_gen[R.cur]; g_fd_dl = p->dl[1]; g_fd_vs = vs; g_fd_fs = fs; g_fd_n = g_ndtex; g_fd_cmd = R.cmd; g_fd_layout = p->layout;
             memcpy(g_fd_list, g_dtex, sizeof g_dtex[0] * (size_t)g_ndtex);
             DPP_ADD(DPP_DESC_S1SEND);
@@ -4967,7 +4983,7 @@ static void stencil_clear_masked(uint32_t mask, uint32_t value, int sx, int sy, 
     if (D.has_vids)                                /* without it the pipeline has no vertex input (layout number 0 / an all-zero layout in the key) */
     vkCmdSetVertexInputEXT(R.cmd, 0, NULL, 0, NULL);
     vkCmdDraw(R.cmd, 3, 1, 0, 0);
-    R.pipe_bound = NULL; R.dyn_dirty = 1; R.vi_dirty = 1; g_vi_valid = 0; g_b0_valid = 0;   /* the vertex input and the bound pipeline are ours now */
+    R.pipe_bound = NULL; R.dyn_dirty = 1; R.vi_dirty = 1; g_vi_valid = 0; g_b0_valid = 0; g_b1_valid = 0;   /* the vertex input and the bound pipeline are ours now */
 }
 
 /* ---------------------------------------------------------------- copies */
