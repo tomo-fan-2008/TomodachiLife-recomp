@@ -1437,6 +1437,7 @@ private:
 
     // What the game's log says about the way it ended, in a line a player can act on (it must fit the status line: about 75 letters).
     // 0x00000004: the crash handler (hostrt.c); 0x00000001: it could not start (exit(1)), or Task Manager or an antivirus ended it.
+    // 0x00000005: it could not start the graphics (ExitProcess(5) in display.c / nvn_gl.c / nvn_vk.c), the log names which part.
     std::string exit_reason(DWORD code) const {
         std::string text;
         if (FILE* f = _wfopen(log_.wstring().c_str(), L"rb")) {
@@ -1467,6 +1468,13 @@ private:
         if (code == 1) {
             if (has("cannot open ") || has("short read") || has("is not an ELF")) return "A game file could not be read (log: see MORE).";
             return "It could not start, or Task Manager or an antivirus ended it (log: see MORE).";
+        }
+        if (code == 5) {   // the graphics could not start (issue #57): say which part, and the setting that avoids it
+            if (has("cannot create an OpenGL context")) return "OpenGL could not start on this card: set Renderer to Auto in Settings.";
+            if (has("required OpenGL functions are missing")) return "This OpenGL driver lacks required functions: set Renderer to Auto.";
+            if (has("no usable Vulkan 1.3 device")) return "No usable Vulkan 1.3 device: set Renderer to Auto, or update the driver.";
+            if (has("SDL video cannot start") || has("SDL_CreateWindow failed")) return "The game window could not start: try Renderer Auto (log: see MORE).";
+            return "It could not start its graphics (exit 5): the reason is in its log, see MORE.";
         }
         return "The reason is in its log: see MORE.";
     }

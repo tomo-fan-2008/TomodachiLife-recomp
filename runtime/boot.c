@@ -529,7 +529,7 @@ int main(int argc, char **argv) {
                     display_title_note(n); last = left; said = now;
                 }
                 static ULONGLONG printed;
-                if (only && left > 0 && now - printed >= 5000) { printf("shaders: %lld of %lld ready (%llu s)\n", total - left, total, s); fflush(stdout); printed = now; }
+                if (left > 0 && now - printed >= (only ? 5000ull : 30000ull)) { printf("shaders: %lld of %lld ready (%llu s)\n", total - left, total, s); fflush(stdout); printed = now; }   /* (in a play log too, rarer: "preparing" must not look like "hung", issue #48) */
                 Sleep(left < 0 ? 20 : 100);
             }
             printf("shaders: %lld known programs made ready before the game started (%.1f s)\n", total, (double)(GetTickCount64() - t0) / 1000.0);

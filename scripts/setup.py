@@ -862,11 +862,20 @@ def step_link(cx):
                         pass
                 if os.path.exists(dst) and sha256_file(dst) == files[name]['sha256']:
                     continue                                  # already this one (the launcher that runs this install, its SDL3.dll)
-                try:
-                    shutil.copy2(os.path.join(cx.runtime_dir, name), dst)
-                except PermissionError:                       # in use (the launcher runs the install): a running file can be renamed
-                    os.replace(dst, dst + '.old')
-                    shutil.copy2(os.path.join(cx.runtime_dir, name), dst)
+                for attempt in range(6):
+                    try:
+                        shutil.copy2(os.path.join(cx.runtime_dir, name), dst)
+                        break
+                    except PermissionError:                   # in use (the launcher runs the install, or an antivirus is scanning it): a running file can be renamed, and a scan lock clears in seconds
+                        try:
+                            os.replace(dst, dst + '.old')
+                            shutil.copy2(os.path.join(cx.runtime_dir, name), dst)
+                            break
+                        except OSError:
+                            pass
+                        if attempt == 5:
+                            raise Fail('%s is locked (permission denied): close the running game and launcher (an antivirus scan can hold the file briefly too), then run again; see logs\\link.log' % dst)
+                        time.sleep(2)
                 if sha256_file(dst) != files[name]['sha256']:
                     raise Fail('%s does not match the runtime package after copying' % name)
         how = 'from the runtime package'
@@ -954,16 +963,21 @@ def step_prepare(cx):
         t0 = time.time()
         out = cx.run('prepare', ['./' + LINUX_EXE, '--prepare-shaders', '../cache/shader_store'], log='prepare_shaders')
         say('  shaders: %s (%s)' % (next((l.strip() for l in reversed(out.splitlines()) if l.strip()), 'prepared'), fmt(time.time() - t0)))
-        return
+        return True
     try:
         cx.run('prepare', [sys.executable, os.path.join(REPO, 'scripts', 'launcher_art.py'), game, cx.build], cwd=REPO)
         say('  launcher logo and icon: %s' % os.path.join(cx.work, 'title-logo.png'))
     except Fail as e:                         # the launcher then writes the name in text
         say('  WARNING: the launcher\'s logo could not be made: %s' % str(e).splitlines()[0])
     try:
-        prepare_shaders(cx)
+        ready = prepare_shaders(cx)
     except Exception as e:                    # the game then prepares them at its first start, as before
         say('  WARNING: the shaders could not be prepared now (%s): the game prepares them at its first start' % str(e).splitlines()[0])
+        cx.shaders_failed, ready = True, False
+    if not ready:                             # not marked done (main honours the False): running the installer again retries the prepare instead of skipping a build whose shaders are not ready (issue #48)
+        cx.shaders_failed = True
+        return False
+    return True
 
 
 def prepare_shaders(cx):
@@ -976,7 +990,7 @@ def prepare_shaders(cx):
     main_elf = os.path.join(cx.bin, 'main.elf')
     if not (os.path.isfile(exe) and os.path.isfile(main_elf)):
         say('  shaders: not prepared now (no game exe or main.elf yet): the game prepares them at its first start')
-        return
+        return False
     shutil.copy2(exe, play)
     env = {k: v for k, v in os.environ.items() if not k.startswith(('RECOMP_', 'SSBU_', 'TOMO_'))}
     env.update(SSBU_ROMFS=cx.state['dump']['romfs'], SSBU_USERDATA=os.path.join(cx.build, 'userdata'),
@@ -1015,6 +1029,7 @@ def prepare_shaders(cx):
     if rc:
         raise Fail('the game\'s shader preparation ended with exit %d after %s (see logs\\prepare_shaders.log)' % (rc, fmt(time.time() - t0)))
     say('  shaders: ready (%s)' % fmt(time.time() - t0))
+    return True
 
 
 RUNNERS = {'deps': step_deps, 'stage': step_stage, 'convert': step_convert, 'tables': step_tables, 'lift': step_lift,
@@ -1028,7 +1043,10 @@ def how_to_run(cx):
         say('Start the game: ./play.sh   (scripts/linux/install_desktop.sh adds it to your application menu)')
         return
     say('Start the game: %s in %s (or the "Tomodachi Life" shortcut the installer makes).' % (LAUNCHER, cx.work))
-    say('The shaders are compiled: the game starts in seconds (after a graphics driver update it prepares them once more).')
+    if getattr(cx, 'shaders_failed', False):
+        say('The shaders could not be prepared now: the first start prepares them (it can take minutes; the counter on screen is working, not stuck). Running the installer again retries the prepare.')
+    else:
+        say('The shaders are compiled: the game starts in seconds (after a graphics driver update it prepares them once more).')
     say('Without the launcher:  python scripts/run.py')
 
 
@@ -1105,17 +1123,26 @@ def main():
         say('[%d/%d] %s ...' % (i + 1, len(STEPS), s))
         t0 = time.time()
         try:
-            RUNNERS[s](cx)
+            step_ok = RUNNERS[s](cx)
         except Fail as e:
             say('FAILED at step %s: %s' % (s, e))
             say('fix the problem and run the same command again: finished steps are skipped.')
             cx.save()
             return 1
+        except PermissionError as e:          # a locked file (the link step's exe/dll, an antivirus scan): name the step and the file instead of a traceback tail (issue #57)
+            say('FAILED at step %s: %s (permission denied: a file is in use - close the game and the launcher, or let an antivirus scan finish, then run again)' % (s, e))
+            say('fix the problem and run the same command again: finished steps are skipped.')
+            cx.save()
+            return 1
         secs = time.time() - t0
-        if s not in ALWAYS or s not in done:
+        if step_ok is False:                  # the prepare step finished without its shaders ready: leave it undone so a rerun retries it (issue #48)
+            done.pop(s, None)
+            say('[%d/%d] %s: finished, but not complete (retried on the next run)  %s' % (i + 1, len(STEPS), s, fmt(secs)))
+        elif s not in ALWAYS or s not in done:
             done[s] = {'secs': secs, 'at': time.strftime('%Y-%m-%d %H:%M')}
         cx.save()
-        say('[%d/%d] %s: ok  %s' % (i + 1, len(STEPS), s, fmt(secs)))
+        if step_ok is not False:
+            say('[%d/%d] %s: ok  %s' % (i + 1, len(STEPS), s, fmt(secs)))
     say('')
     say('all steps finished in %s; build folder %.0f MB' % (fmt(time.time() - t_all), disk_mb(cx.build)))
     how_to_run(cx)
