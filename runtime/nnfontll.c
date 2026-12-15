@@ -64,12 +64,12 @@
 #include <math.h>
 #include <windows.h>
 #ifndef _WIN32
-/* Linux / Android / macOS: the outlines come from plat/ft_mini.h instead of GDI (the same unhinted outlines in font units,
- * the same flattening), the TrueType decoding FreeType did here before, behind the same calls: no FreeType to install,
- * and Android has none. */
-#include "plat/ft_mini.h"
 #define LF_FACESIZE 32
 #endif
+/* plat/ft_mini.h: the outlines off Windows come from it instead of GDI (the same unhinted outlines in font units,
+ * the same flattening), the TrueType decoding FreeType did here before, behind the same calls: no FreeType to
+ * install, and Android has none. On Windows it is the fallback for fonts/glyphs GDI refuses (issues #73, #77). */
+#include "plat/ft_mini.h"
 #ifndef FONTLL_TEST
 #include "runtime.h"
 #include "hostrt.h"
@@ -105,10 +105,10 @@ typedef struct {
     int sub_format;
 #ifdef _WIN32
     HFONT hfont;
-#else
-    FT_Face ftface;
 #endif
+    FT_Face ftface;                               /* ft_mini face of data (off Windows: the outline source; on Windows: only for the fallback below) */
     int gdi;                                      /* 0 not tried, 1 usable, -1 unusable */
+    int ft_bad, ft_logged;                        /* ft_mini rejected this font (latched) / the fallback was announced once */
     int no_alt;                                   /* the cmap has no U+25A1 (a replacement font): see ALT_CHAR */
     int shared;                                   /* one of the system's shared fonts (nn::pl), not a font of the game's own */
     volatile LONG misses, drawn, alt_drawn;       /* counted only when no_alt: CheckGlyphExist misses, glyph maps made, of them U+25A1 */
@@ -149,9 +149,8 @@ static CRITICAL_SECTION g_lock;                   /* GDI, the font list and the 
 #ifdef _WIN32
 static HDC g_dc;
 static const MAT2 identity = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
-#else
-static FT_Library g_ft;
 #endif
+static FT_Library g_ft;                           /* ft_mini's (off Windows: the outline source; on Windows: the fallback's) */
 
 static uint32_t be16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -352,6 +351,73 @@ static void path_close(Path *path) {
     if (path->contours == path->ccap) { path->ccap = path->ccap ? path->ccap * 2 : 16; path->end = realloc(path->end, (size_t)path->ccap * sizeof(int)); }
     path->end[path->contours++] = path->n;
 }
+/* The ft_mini outline walk (plat/ft_mini.h), shared: off Windows it is the only outline source; on Windows the
+ * GDI glyph_path below falls back to it when GDI rejected the font, selected another face, or refused/emptied a
+ * glyph's outline (issues #73, #77: blank dialog letters and capitals/accents that spaced correctly). Composite
+ * glyf glyphs (accented letters are usually base + accent) and CID-keyed CFF are decoded from the font's own bytes
+ * either way. Callers hold g_lock (ft_mini faces are not thread-safe). Returns 1 when a contour was produced. */
+typedef struct { Path *path; double a, b, c2, d, pixels, x0, y0; int open; } FtWalk;
+#define FTX(w, px, py) ((px) * (w)->a + (py) * (w)->b)
+#define FTY(w, px, py) ((px) * (w)->c2 + (py) * (w)->d)
+static int ft_move(const FT_Vector *to, void *u) {
+    FtWalk *w = u;
+    if (w->open) path_close(w->path);
+    w->open = 1; w->x0 = (double)to->x; w->y0 = (double)to->y;
+    path_point(w->path, FTX(w, w->x0, w->y0), FTY(w, w->x0, w->y0));
+    return 0;
+}
+static int ft_line(const FT_Vector *to, void *u) {
+    FtWalk *w = u;
+    w->x0 = (double)to->x; w->y0 = (double)to->y;
+    path_point(w->path, FTX(w, w->x0, w->y0), FTY(w, w->x0, w->y0));
+    return 0;
+}
+static int ft_conic(const FT_Vector *c, const FT_Vector *to, void *u) {
+    FtWalk *w = u;
+    double x0 = w->x0, y0 = w->y0, x1 = (double)c->x, y1 = (double)c->y, x2 = (double)to->x, y2 = (double)to->y;
+    double len = (fabs(x1 - x0) + fabs(y1 - y0) + fabs(x2 - x1) + fabs(y2 - y1)) * w->pixels;
+    int steps = 2 + (int)(len / 3.0);
+    if (steps > 32) steps = 32;
+    for (int k = 1; k <= steps; k++) {
+        double t = (double)k / steps, v = 1 - t, px = v * v * x0 + 2 * v * t * x1 + t * t * x2, py = v * v * y0 + 2 * v * t * y1 + t * t * y2;
+        path_point(w->path, FTX(w, px, py), FTY(w, px, py));
+    }
+    w->x0 = x2; w->y0 = y2;
+    return 0;
+}
+static int ft_cubic(const FT_Vector *c1, const FT_Vector *c2, const FT_Vector *to, void *u) {
+    FtWalk *w = u;
+    double x0 = w->x0, y0 = w->y0, x1 = (double)c1->x, y1 = (double)c1->y, x2 = (double)c2->x, y2 = (double)c2->y, x3 = (double)to->x, y3 = (double)to->y;
+    double len = (fabs(x1 - x0) + fabs(y1 - y0) + fabs(x2 - x1) + fabs(y2 - y1) + fabs(x3 - x2) + fabs(y3 - y2)) * w->pixels;
+    int steps = 2 + (int)(len / 3.0);
+    if (steps > 32) steps = 32;
+    for (int k = 1; k <= steps; k++) {
+        double t = (double)k / steps, v = 1 - t;
+        double px = v * v * v * x0 + 3 * v * v * t * x1 + 3 * v * t * t * x2 + t * t * t * x3;
+        double py = v * v * v * y0 + 3 * v * v * t * y1 + 3 * v * t * t * y2 + t * t * t * y3;
+        path_point(w->path, FTX(w, px, py), FTY(w, px, py));
+    }
+    w->x0 = x3; w->y0 = y3;
+    return 0;
+}
+static int ft_glyph_path(FontData *f, uint32_t glyph, const int32_t *m, Path *path) {
+    if (!f->ftface) {
+        if (f->ft_bad) return 0;
+        if (!g_ft && FT_Init_FreeType(&g_ft)) { f->ft_bad = 1; printf("nn::fontll: ft_mini cannot start: glyphs will be blank\n"); return 0; }
+        if (FT_New_Memory_Face(g_ft, f->data, (FT_Long)f->size, (FT_Long)f->face_index, &f->ftface)) { f->ft_bad = 1; printf("nn::fontll: font \"%s\" REJECTED BY ft_mini TOO: its glyphs will be blank\n", f->name); return 0; }
+    }
+    if (FT_Load_Glyph(f->ftface, glyph, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) || f->ftface->glyph->format != FT_GLYPH_FORMAT_OUTLINE) return 0;
+    FtWalk w;
+    w.path = path; w.open = 0; w.x0 = w.y0 = 0;
+    w.a = m[0] / 65536.0 / f->upem; w.b = m[1] / 65536.0 / f->upem; w.c2 = m[2] / 65536.0 / f->upem; w.d = m[3] / 65536.0 / f->upem;
+    w.pixels = fabs(w.a) > fabs(w.d) ? fabs(w.a) : fabs(w.d);
+    static const FT_Outline_Funcs funcs = {ft_move, ft_line, ft_conic, ft_cubic, 0, 0};
+    FT_Outline_Decompose(&f->ftface->glyph->outline, &funcs, &w);
+    if (w.open) path_close(path);
+    return w.open;
+}
+#undef FTX
+#undef FTY
 #ifdef _WIN32
 static double fx(FIXED v) { return v.value + v.fract / 65536.0; }
 
@@ -516,6 +582,10 @@ static void glyph_path(FontData *f, uint32_t glyph, const int32_t *m, Path *path
 #undef TY
         }
     }
+    if (!path->contours && ft_glyph_path(f, glyph, m, path) && !f->ft_logged) {   /* issues #73, #77: GDI rejected this font, selected another face, or refused/emptied this glyph - ft_mini reads the font's own bytes (composite glyf accents, CID CFF) */
+        f->ft_logged = 1;
+        printf("nn::fontll: font \"%s\": GDI gave no outline; ft_mini outlines are used for its blank glyphs\n", f->name);
+    }
     LeaveCriticalSection(&g_lock);
 }
 #else
@@ -528,65 +598,13 @@ static int gdi_prepare(FontData *f) {             /* callers hold g_lock */
     f->gdi = 1;
     return 1;
 }
-typedef struct { Path *path; double a, b, c2, d, pixels, x0, y0; int open; } FtWalk;
-#define FTX(w, px, py) ((px) * (w)->a + (py) * (w)->b)
-#define FTY(w, px, py) ((px) * (w)->c2 + (py) * (w)->d)
-static int ft_move(const FT_Vector *to, void *u) {
-    FtWalk *w = u;
-    if (w->open) path_close(w->path);
-    w->open = 1; w->x0 = (double)to->x; w->y0 = (double)to->y;
-    path_point(w->path, FTX(w, w->x0, w->y0), FTY(w, w->x0, w->y0));
-    return 0;
-}
-static int ft_line(const FT_Vector *to, void *u) {
-    FtWalk *w = u;
-    w->x0 = (double)to->x; w->y0 = (double)to->y;
-    path_point(w->path, FTX(w, w->x0, w->y0), FTY(w, w->x0, w->y0));
-    return 0;
-}
-static int ft_conic(const FT_Vector *c, const FT_Vector *to, void *u) {
-    FtWalk *w = u;
-    double x0 = w->x0, y0 = w->y0, x1 = (double)c->x, y1 = (double)c->y, x2 = (double)to->x, y2 = (double)to->y;
-    double len = (fabs(x1 - x0) + fabs(y1 - y0) + fabs(x2 - x1) + fabs(y2 - y1)) * w->pixels;
-    int steps = 2 + (int)(len / 3.0);
-    if (steps > 32) steps = 32;
-    for (int k = 1; k <= steps; k++) {
-        double t = (double)k / steps, v = 1 - t, px = v * v * x0 + 2 * v * t * x1 + t * t * x2, py = v * v * y0 + 2 * v * t * y1 + t * t * y2;
-        path_point(w->path, FTX(w, px, py), FTY(w, px, py));
-    }
-    w->x0 = x2; w->y0 = y2;
-    return 0;
-}
-static int ft_cubic(const FT_Vector *c1, const FT_Vector *c2, const FT_Vector *to, void *u) {
-    FtWalk *w = u;
-    double x0 = w->x0, y0 = w->y0, x1 = (double)c1->x, y1 = (double)c1->y, x2 = (double)c2->x, y2 = (double)c2->y, x3 = (double)to->x, y3 = (double)to->y;
-    double len = (fabs(x1 - x0) + fabs(y1 - y0) + fabs(x2 - x1) + fabs(y2 - y1) + fabs(x3 - x2) + fabs(y3 - y2)) * w->pixels;
-    int steps = 2 + (int)(len / 3.0);
-    if (steps > 32) steps = 32;
-    for (int k = 1; k <= steps; k++) {
-        double t = (double)k / steps, v = 1 - t;
-        double px = v * v * v * x0 + 3 * v * v * t * x1 + 3 * v * t * t * x2 + t * t * t * x3;
-        double py = v * v * v * y0 + 3 * v * v * t * y1 + 3 * v * t * t * y2 + t * t * t * y3;
-        path_point(w->path, FTX(w, px, py), FTY(w, px, py));
-    }
-    w->x0 = x3; w->y0 = y3;
-    return 0;
-}
+/* The walkers above (shared with the Windows fallback) do the decomposing; gdi_prepare keeps its
+ * log/latch behaviour, ft_glyph_path finds the face already made. */
 static void glyph_path(FontData *f, uint32_t glyph, const int32_t *m, Path *path) {
     EnterCriticalSection(&g_lock);
-    if (gdi_prepare(f) && !FT_Load_Glyph(f->ftface, glyph, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) && f->ftface->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
-        FtWalk w;
-        w.path = path; w.open = 0; w.x0 = w.y0 = 0;
-        w.a = m[0] / 65536.0 / f->upem; w.b = m[1] / 65536.0 / f->upem; w.c2 = m[2] / 65536.0 / f->upem; w.d = m[3] / 65536.0 / f->upem;
-        w.pixels = fabs(w.a) > fabs(w.d) ? fabs(w.a) : fabs(w.d);
-        static const FT_Outline_Funcs funcs = {ft_move, ft_line, ft_conic, ft_cubic, 0, 0};
-        FT_Outline_Decompose(&f->ftface->glyph->outline, &funcs, &w);
-        if (w.open) path_close(path);
-    }
+    if (gdi_prepare(f)) ft_glyph_path(f, glyph, m, path);
     LeaveCriticalSection(&g_lock);
 }
-#undef FTX
-#undef FTY
 #endif
 
 /* ---------------------------------------------------------------- scan conversion (exact area coverage) */
