@@ -113,7 +113,34 @@ static void obj_reset(uint64_t key) {
     LeaveCriticalSection(&o->cs);
 }
 
-static DWORD ns_to_ms(int64_t ns) { return ns <= 0 ? 0 : (DWORD)((ns + 999999) / 1000000); }
+/* issue #66: the old (ns + 999999) / 1000000 truncated into a DWORD, so a span of ~4.29e15 ns became exactly
+ * INFINITE, 4294967296000000 ns became 0, and ns + 999999 overflowed near INT64_MAX. Divide first (nothing to
+ * overflow), round up as before, and clamp to 0xFFFFFFFE so a finite span never turns into INFINITE or 0;
+ * callers that mean "no timeout" pass INFINITE themselves, never through here. */
+static DWORD ns_to_ms(int64_t ns) {
+    uint64_t ms;
+    if (ns <= 0) return 0;
+    ms = (uint64_t)ns / 1000000u + ((uint64_t)ns % 1000000u != 0);
+    return ms > 0xFFFFFFFEull ? 0xFFFFFFFEu : (DWORD)ms;
+}
+/* Saturating a - b for deadline arithmetic (a far-future deadline must not wrap to a negative span). */
+static int64_t sub_sat(int64_t a, int64_t b) {
+    if (b < 0 && a > INT64_MAX + b) return INT64_MAX;
+    if (b > 0 && a < INT64_MIN + b) return INT64_MIN;
+    return a - b;
+}
+/* issue #66: a timed wait woken without its condition being met must not restart the full timeout (with
+ * competing waiters a timed wait could last a multiple of the time asked). The deadline is fixed once
+ * (t0 = entry tick); each round waits only for what is left. INFINITE stays unbounded. Sets *expired and
+ * returns 0 when the deadline has passed. */
+static DWORD wait_left(ULONGLONG t0, DWORD ms, int *expired) {
+    ULONGLONG el;
+    *expired = 0;
+    if (ms == INFINITE) return INFINITE;
+    el = GetTickCount64() - t0;
+    if (el >= ms) { *expired = 1; return 0; }
+    return (DWORD)(ms - el);
+}
 
 /* nn::os::SleepThread takes nanoseconds and the console's timer is good to a few microseconds. Sleep() counts whole
  * milliseconds on a 1 ms (or 15.6 ms) grid, so the wait runs on a high-resolution waitable timer (100 ns units,
@@ -123,6 +150,7 @@ static void sleep_ns(int64_t ns) {
     static __declspec(thread) int no_timer;
     LARGE_INTEGER due;
     if (ns <= 0) { SwitchToThread(); return; }
+    if (ns > 4000000000000000LL) ns = 4000000000000000LL;   /* ~46 days: the timer due below ((ns + 99) / 100) must not overflow near INT64_MAX (issue #66) */
     if (!timer && !no_timer) {
         timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
         if (!timer) no_timer = 1;
@@ -785,10 +813,12 @@ void os_signal_event(uint64_t key) {
 static void ev_clear(Ctx *c) { Obj *o = obj(A0); EnterCriticalSection(&o->cs); o->signaled = 0; LeaveCriticalSection(&o->cs); }
 static int ev_wait_ms(Obj *o, DWORD ms) {
     int ok = 1;
+    ULONGLONG t0 = GetTickCount64();          /* issue #66: one deadline; a wakeup that lost the signal (auto-clear) does not restart the timeout */
     EnterCriticalSection(&o->cs);
     unsigned g0 = o->gen;                    /* manual-clear events release a waiter that saw a signal, even one cleared right after */
     while (!o->signaled && (o->autoclear || o->gen == g0)) {
-        if (!SleepConditionVariableCS(&o->cv, &o->cs, ms)) { ok = o->signaled; break; }
+        int expired; DWORD left = wait_left(t0, ms, &expired);
+        if (expired || !SleepConditionVariableCS(&o->cv, &o->cs, left)) { ok = o->signaled; break; }
     }
     if (ok && o->autoclear) o->signaled = 0;
     LeaveCriticalSection(&o->cs);
@@ -825,7 +855,7 @@ static void std_cv_timedwait(Ctx *c) {                /* deadline: system_clock 
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
     int64_t now = (int64_t)(((((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ULL) * 100);
-    SleepConditionVariableCS(&obj(A0)->cv, &obj(rd64(A1))->cs, ns_to_ms((int64_t)A2 - now));
+    SleepConditionVariableCS(&obj(A0)->cv, &obj(rd64(A1))->cs, ns_to_ms(sub_sat((int64_t)A2, now)));
 }
 
 /* ---------------------------------------------------------------- semaphores */
@@ -857,9 +887,11 @@ static void mq_init(Ctx *c) {                         /* (queue, buffer, count):
 }
 static int mq_put(Obj *o, uint64_t v, int front, DWORD ms) {
     int ok = 1;
+    ULONGLONG t0 = GetTickCount64();          /* issue #66: one deadline for the whole put */
     EnterCriticalSection(&o->cs);
     while (o->len == o->cap) {
-        if (!SleepConditionVariableCS(&o->cv, &o->cs, ms)) { ok = o->len < o->cap; break; }
+        int expired; DWORD left = wait_left(t0, ms, &expired);
+        if (expired || !SleepConditionVariableCS(&o->cv, &o->cs, left)) { ok = o->len < o->cap; break; }
     }
     if (ok) {
         if (front) { o->head = (o->head + o->cap - 1) % o->cap; o->buf[o->head] = v; }
@@ -872,9 +904,11 @@ static int mq_put(Obj *o, uint64_t v, int front, DWORD ms) {
 }
 static int mq_get(Obj *o, uint64_t out, DWORD ms) {
     int ok = 1;
+    ULONGLONG t0 = GetTickCount64();          /* issue #66: one deadline for the whole get */
     EnterCriticalSection(&o->cs);
     while (o->len == 0) {
-        if (!SleepConditionVariableCS(&o->cv, &o->cs, ms)) { ok = o->len > 0; break; }
+        int expired; DWORD left = wait_left(t0, ms, &expired);
+        if (expired || !SleepConditionVariableCS(&o->cv, &o->cs, left)) { ok = o->len > 0; break; }
     }
     if (ok) {
         wr64(out, o->buf[o->head]);
@@ -900,6 +934,8 @@ void os_sdk_mutex_lock(uint64_t m) { EnterCriticalSection(&obj(m)->cs); }
 void os_sdk_mutex_unlock(uint64_t m) { LeaveCriticalSection(&obj(m)->cs); }
 int os_sdk_mutex_trylock(uint64_t m) { return TryEnterCriticalSection(&obj(m)->cs) ? 1 : 0; }
 int os_sdk_mutex_mine(uint64_t m) { return os_mutex_owner(m) == GetCurrentThreadId(); }
+/* ns < 0 is the untimed Wait sentinel only (scv_wait passes -1); TimedWait never passes a negative span
+ * (tomo.c's scv_timedwait clamps one to 0 = already expired, issue #66: it used to wait for ever). */
 int os_sdk_cv_wait(uint64_t cv, uint64_t m, int64_t ns) { return SleepConditionVariableCS(&obj(cv)->cv, &obj(m)->cs, ns < 0 ? INFINITE : ns_to_ms(ns)) ? 1 : 0; }
 void os_sdk_cv_signal(uint64_t cv, int all) { if (all) WakeAllConditionVariable(&obj(cv)->cv); else WakeConditionVariable(&obj(cv)->cv); }
 void os_sdk_obj_reset(uint64_t key) { obj_reset(key); }
@@ -912,9 +948,11 @@ static void sem_release_n(Ctx *c) {                   /* ReleaseSemaphore(sem, c
 }
 static int mq_peek(Obj *o, uint64_t out, DWORD ms) {  /* the first message, left in the queue */
     int ok = 1;
+    ULONGLONG t0 = GetTickCount64();          /* issue #66: one deadline for the whole peek */
     EnterCriticalSection(&o->cs);
     while (o->len == 0) {
-        if (!SleepConditionVariableCS(&o->cv, &o->cs, ms)) { ok = o->len > 0; break; }
+        int expired; DWORD left = wait_left(t0, ms, &expired);
+        if (expired || !SleepConditionVariableCS(&o->cv, &o->cs, left)) { ok = o->len > 0; break; }
     }
     if (ok) wr64(out, o->buf[o->head]);
     LeaveCriticalSection(&o->cs);
@@ -1273,7 +1311,7 @@ static void pcv_timedwait(Ctx *c) {                   /* (cond, mutex, const str
     GetSystemTimeAsFileTime(&ft);
     int64_t now = (int64_t)(((((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ULL) * 100);
     int64_t deadline = (int64_t)rd64(A2) * 1000000000LL + (int64_t)rd64(A2 + 8);
-    if (!SleepConditionVariableCS(&obj(A0)->cv, &obj(A1)->cs, ns_to_ms(deadline - now))) { RET(GetLastError() == ERROR_TIMEOUT ? P_ETIMEDOUT : P_EINVAL); return; }
+    if (!SleepConditionVariableCS(&obj(A0)->cv, &obj(A1)->cs, ns_to_ms(sub_sat(deadline, now)))) { RET(GetLastError() == ERROR_TIMEOUT ? P_ETIMEDOUT : P_EINVAL); return; }
     RET(0);
 }
 static void pcv_signal(Ctx *c) { WakeConditionVariable(&obj(A0)->cv); RET(0); }

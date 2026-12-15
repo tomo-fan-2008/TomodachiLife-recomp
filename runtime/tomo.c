@@ -1412,7 +1412,7 @@ static void smx_unlock(Ctx *c) { os_sdk_mutex_unlock(A0); }
 static void smx_trylock(Ctx *c) { RET(os_sdk_mutex_trylock(A0)); }
 static void smx_mine(Ctx *c) { RET(os_sdk_mutex_mine(A0)); }
 static void scv_wait(Ctx *c) { os_sdk_cv_wait(A0, A1, -1); }
-static void scv_timedwait(Ctx *c) { RET(os_sdk_cv_wait(A0, A1, (int64_t)A2)); }    /* ConditionVariableStatus: 0 timeout, 1 signalled */
+static void scv_timedwait(Ctx *c) { int64_t ns = (int64_t)A2; RET(os_sdk_cv_wait(A0, A1, ns < 0 ? 0 : ns)); }    /* ConditionVariableStatus: 0 timeout, 1 signalled; a negative (already expired) TimeSpan times out at once instead of waiting for ever (issue #66) */
 static void scv_signal(Ctx *c) { os_sdk_cv_signal(A0, 0); }
 static void scv_broadcast(Ctx *c) { os_sdk_cv_signal(A0, 1); }
 static const ImportDef sdk_lock_overrides[] = {
