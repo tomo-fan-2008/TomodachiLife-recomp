@@ -1707,7 +1707,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
                 else n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "0.0%s", k < 3 ? ", " : "");
             }
             n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "); ");
-            if (rt == 0) { e->uses_alpha = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "if (!mx_alpha_ok(frag0.a)) discard; "); }
+            if (rt == 0 && ((omap >> 3) & 1)) { e->uses_alpha = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "if (!mx_alpha_ok(frag0.a)) discard; "); }   /* issue #55: no alpha channel in the output map -> frag0.a was synthesised as 0.0 above, and testing it can only wrongly discard every fragment (e.g. the island-builder grid lines) */
         }
         if (flags & 1) { e->regs[reg] = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "gl_SampleMask[0] = int(r%u); ", reg); }
         if (flags & 2) { e->regs[reg + 1] = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "gl_FragDepth = F(r%u); ", reg + 1); }
