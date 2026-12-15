@@ -84,6 +84,10 @@ Vulkan busy frames are CPU-bound in preparation, not GPU-bound: draw preparation
 - The structural fix — splitting the set/layout by stage so push descriptors can engage —
   changes every shader's bindings and has not been done. Until then this per-draw cost is
   near-irreducible (log's wording: "mostly driver alloc/update/bind on set-cache misses").
+  The host-side bookkeeping around it got cheaper on 2026-12-15: the set-0 cache build and
+  write list are now taken from the just-built `bufs[]` instead of rescanning both stages'
+  bitfields twice (`SSBU_VK_BSET0FAST`), −0.10 µs/draw in a same-run A/B — the driver
+  update/bind work itself is untouched.
 - Pool cost on other drivers: Mesa charges every descriptor a layout declares, so one set
   costs ~61 KB on RADV whatever the draw uses; a busy 70-resident frame fills ~14 pools,
   and a real Steam Deck ran out of the 16 once allowed (issue #45,

@@ -4391,6 +4391,7 @@ static int draw_prepare(unsigned prim) {
     DPROF(1);
     /* 2. buffers: every range the draw reads, into the ring (may wrap the ring = submit) */
     static BufRef bufs[80];
+    static uint32_t bufs_bind[80];   /* the set-0 binding of bufs[i], recorded where the entry is made (SSBU_VK_BSET0FAST, below) */
     int nbuf = 0;
     uint64_t sal = V.props.limits.minStorageBufferOffsetAlignment ? V.props.limits.minStorageBufferOffsetAlignment : 1;
     DPP_BEG();
@@ -4399,7 +4400,8 @@ static int draw_prepare(unsigned prim) {
         Stage *st = &R.prog[s]->st[s];
         for (unsigned n = 1; n < 18; n++) {
             if (!(v->cbufs >> n & 1)) continue;
-            BufRef *b = &bufs[nbuf++];
+            BufRef *b = &bufs[nbuf];
+            bufs_bind[nbuf++] = 40u * (unsigned)s + n;
             b->zero = 0; b->buf = R.ring;
             if (n == 2) { LONG64 ct0 = g_dprof > 0 ? tk() : 0; b->off = c2_ring(s); if (g_dprof > 0) g_c2_t += tk() - ct0; b->size = sizeof R.c2[s]; }
             else if (n == 1 && st->cdata_copy && st->ctl[3]) { b->size = st->ctl[3]; b->off = ring_put((uint64_t)(uintptr_t)st->cdata_copy, b->size); }
@@ -4408,7 +4410,8 @@ static int draw_prepare(unsigned prim) {
         }
         for (unsigned k = 0; k < 16; k++) {
             if (!(v->ssbos >> k & 1)) continue;
-            BufRef *b = &bufs[nbuf++];
+            BufRef *b = &bufs[nbuf];
+            bufs_bind[nbuf++] = 40u * (unsigned)s + 20u + k;
             b->zero = !(R.ssbo[s][k].addr && R.ssbo[s][k].size); b->buf = R.ring;
             if (!b->zero) buf_ref(R.ssbo[s][k].addr, R.ssbo[s][k].size, sal, b);
         }
@@ -4543,15 +4546,31 @@ static int draw_prepare(unsigned prim) {
          * buffer reuses the set it was already given (bound again) instead of allocating a set and updating it
          * (~0.5 us a draw at stake; the writes repeat whenever a draw's buffers repeat, e.g. a shadow pass after
          * its colour pass). The whole write list is compared, so a hash collision only costs a miss, and a cached
-         * set is never updated again. SSBU_VK_BSET0=0: allocate and update every draw, as before. */
-        static int bset0 = -1;
-        if (bset0 < 0) bset0 = !(getenv("SSBU_VK_BSET0") && !atoi(getenv("SSBU_VK_BSET0")));
+         * set is never updated again. SSBU_VK_BSET0=0: allocate and update every draw, as before (=2: in-run A/B). */
+        static int bset0 = -1;   /* =2: in-run A/B (on in even 300-frame windows) */
+        if (bset0 < 0) { const char *e = getenv("SSBU_VK_BSET0"); bset0 = e ? atoi(e) : 1; }
+        const int use_bset0 = bset0 == 1 || (bset0 == 2 && !((nvn_front_frame_next() / 300) & 1));
+        /* SSBU_VK_BSET0FAST (default on, =0: rescan the stages' bitfields below, as before; =2: in-run A/B): bufs[] was
+         * just built in exactly the cache build's order (per stage: cbufs, then ssbos), with bufs_bind recording each
+         * entry's binding, so cur and the write list come from bufs[] directly instead of two more bitfield scans. */
+        static int bset0fast = -1;
+        if (bset0fast < 0) { const char *e = getenv("SSBU_VK_BSET0FAST"); bset0fast = e ? atoi(e) : 1; }
+        const int use_fast0 = bset0fast == 1 || (bset0fast == 2 && !((nvn_front_frame_next() / 300) & 1));
         BufDesc cur[80];
         int ncur = 0, cached = 0;
         unsigned bslot = 2048;
         uint64_t bkey = 0xcbf29ce484222325ULL ^ (uint64_t)(uintptr_t)p->dl[0] * 0x9E3779B97F4A7C15ULL;
-        if (bset0 && !p->push0 && p->nb[0]) {
-            for (int s = 0; s < (fs ? 2 : 1); s++) {
+        if (use_bset0 && !p->push0 && p->nb[0]) {
+            if (use_fast0) {
+                for (int i = 0; i < nbuf; i++) {
+                    BufRef *b = &bufs[i];
+                    cur[i].buf = b->zero ? R.zero : b->buf; cur[i].off = b->zero ? 0 : b->off;
+                    cur[i].range = b->zero ? 65536 : b->size; cur[i].binding = bufs_bind[i];
+                    bkey ^= (uint64_t)cur[i].binding * 0x100000001B3ULL ^ (uint64_t)(uintptr_t)cur[i].buf * 0x9E3779B97F4A7C15ULL ^ cur[i].off * 0xC2B2AE3D27D4EB4FULL ^ cur[i].range * 0x165667B19E3779F9ULL;
+                    bkey *= 0x100000001B3ULL; bkey ^= bkey >> 29;
+                }
+                ncur = nbuf;
+            } else for (int s = 0; s < (fs ? 2 : 1); s++) {
                 VStage *v = s ? fs : vs;
                 for (unsigned n = 1; n < 34; n++) {
                     unsigned bit = n < 18 ? v->cbufs >> n & 1 : v->ssbos >> (n - 18) & 1;
@@ -4590,7 +4609,16 @@ static int draw_prepare(unsigned prim) {
         } else {
         /* no memset of nb[0]+nb[1] writes (up to 194 entries under the universal layout, ~33 used): each entry is
          * fully initialised in the loop below */
-        for (int s = 0; s < (fs ? 2 : 1); s++) {
+        if (use_fast0) {
+            for (int i = 0; i < nbuf; i++) {
+                BufRef *b = &bufs[i];
+                bi[i].buffer = b->zero ? R.zero : b->buf; bi[i].offset = b->zero ? 0 : b->off; bi[i].range = b->zero ? 65536 : b->size;
+                w[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[nw].pNext = NULL; w[nw].dstSet = sets[0]; w[nw].dstBinding = bufs_bind[i]; w[nw].dstArrayElement = 0; w[nw].descriptorCount = 1;
+                w[nw].pImageInfo = NULL; w[nw].pTexelBufferView = NULL;
+                w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[i]; nw++;
+            }
+            ib = nbuf;
+        } else for (int s = 0; s < (fs ? 2 : 1); s++) {
             VStage *v = s ? fs : vs;
             for (unsigned n = 1; n < 34; n++) {
                 unsigned bit = n < 18 ? v->cbufs >> n & 1 : v->ssbos >> (n - 18) & 1;
@@ -4608,7 +4636,7 @@ static int draw_prepare(unsigned prim) {
         else if (sets[0]) {
             vkUpdateDescriptorSets(V.device, (uint32_t)nw, w, 0, NULL); vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL);
             g_b0_set = sets[0]; g_b0_dl = p->dl[0]; g_b0_layout = p->layout; g_b0_cmd = R.cmd; g_b0_epoch = g_cmd_epoch; g_b0_valid = 1;
-            if (bset0 && bslot < 2048 && ncur <= 80 && g_bset_used[R.cur] < 1500 && g_bset_list_used[R.cur] + ncur <= (int)(sizeof g_bset_list[R.cur] / sizeof g_bset_list[R.cur][0])) {
+            if (use_bset0 && bslot < 2048 && ncur <= 80 && g_bset_used[R.cur] < 1500 && g_bset_list_used[R.cur] + ncur <= (int)(sizeof g_bset_list[R.cur] / sizeof g_bset_list[R.cur][0])) {
                 g_bset[R.cur][bslot].key = bkey; g_bset[R.cur][bslot].set = sets[0]; g_bset[R.cur][bslot].gen = g_tset_gen[R.cur]; g_bset[R.cur][bslot].dl = p->dl[0]; g_bset[R.cur][bslot].n = ncur; g_bset[R.cur][bslot].off = g_bset_list_used[R.cur];
                 memcpy(&g_bset_list[R.cur][g_bset_list_used[R.cur]], cur, sizeof cur[0] * (size_t)ncur);
                 g_bset_list_used[R.cur] += ncur; g_bset_used[R.cur]++;

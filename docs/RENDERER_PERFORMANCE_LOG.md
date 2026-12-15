@@ -566,6 +566,27 @@ windows; controls — ring ranges/draw, stages, buffers — flat in both runs):
 Honest scope: these are targeted segment cuts (~0.06 µs/draw combined), not a headline change — the
 headline busy-island range in the README table is unchanged.
 
+## 2026-12-15 (2) — set-0 cache/write list built from `bufs[]` (`SSBU_VK_BSET0FAST`)
+
+The set-0 (buffers) descriptor path rescanned both stages' `cbufs`/`ssbos` bitfields twice per draw —
+once to build the cache key/list, once to build the write list on a miss — although the buffers segment
+had just built `bufs[]` in exactly that order. The buffers loop now records each entry's binding in a
+parallel `bufs_bind[]`, and both the cache build and the write list iterate `bufs[]` directly
+(identical lists, identical binds/updates; `SSBU_VK_BSET0FAST=0` rollback, `=2` in-run A/B).
+`SSBU_VK_BSET0` also gained the `=2` alternating mode, which measured the cache itself in the same
+session: descriptors 0.81 vs 1.11 µs/draw medians on vs off (`game_20261215_092757.log`; that run's
+non-descriptor segments drifted with the scene, so only the descriptor segments are cited).
+
+Evidence (`game_20261215_093211.log`, `SSBU_VK_BSET0FAST=2`, 160 on / 173 off steady-state blocks):
+set-0 allocate+probe 0.12 vs 0.20 µs/draw, set-0 build 0.02 vs 0.06, send unchanged 0.29 vs 0.28
+(the control: same binds), descriptors total 0.77 vs 0.87 µs/draw; buffers/textures/pass+pipeline
+medians and ring counters flat. A `SSBU_VK_BDLOG=1` run with it on (`game_20261215_093524.log`)
+dumped healthy full-colour captures (0.00% pure-blue), exit 0. Vulkan-only change; OpenGL untouched.
+
+Noted and rejected the same day: staging the TEX.B bloom filter's three hash tests
+(`SSBU_VK_BLBLOOM2`) measured identically (0.15 vs 0.15 µs/draw, `game_20261215_092202.log`) — the
+compiler had already deferred the hash computations past the first test. Reverted.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS
