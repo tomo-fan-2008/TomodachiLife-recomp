@@ -4944,10 +4944,12 @@ static int draw_prepare(unsigned prim) {
             float q = 1.0f;
             if (R.pass_rs && R.pass_sx > 0.0f) {
                 q = R.pass_sy / R.pass_sx;
-                if (R.depth.tex && !R.depth.tex->dead) {
-                    /* 3D scene pass (depth attached): the 3D projection is already widened (tomo.c), so no vertex squeeze.
+                if (R.depth.tex && !R.depth.tex->dead && R.ncol > 0) {
+                    /* 3D scene pass (color+depth): the 3D projection is already widened (tomo.c), so no vertex squeeze.
                      * World-anchored layout sprites (NEW! store banners, Mii house icons) are drawn here as 2D quads whose
-                     * positions come from that widened projection — squeezing them again shifts them toward the centre. */
+                     * positions come from that widened projection — squeezing them again shifts them toward the centre.
+                     * Depth-only passes (shadow maps) keep the squeeze: their projection was not widened but their
+                     * screen-class target may be, so the squeeze compensates the target width (removing it explodes shadows). */
                     q = 1.0f;
                 } else if (q != 1.0f && fs) {
                     for (int i = 0; i < fs->nsmp; i++) {

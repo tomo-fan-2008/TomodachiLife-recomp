@@ -5644,10 +5644,11 @@ static int draw_prepare(void) {
             static int nosq = -1; if (nosq < 0) nosq = getenv("TOMO_WIDE_NOSQUEEZE") != NULL;      /* TEST ONLY: the picture stretched instead */
             float q = S.prs && S.prsy && !nosq ? S.prsy / S.prs : 1.0f, fill = 0.0f;
             int clip = 0;
-            if (S.depth_tex || depth_only) {
-                /* 3D scene / depth-only shadow pass: the 3D projection is already widened (tomo.c). Do not squeeze.
-                 * Squeezing here (or leaving a stale negative mx_wfill from a previous menu draw) misplaces/explodes
-                 * geometry and shadows at the screen edges. */
+            if (S.depth_tex && !depth_only) {
+                /* 3D scene pass (color + depth): the 3D projection is already widened (tomo.c). Do not squeeze.
+                 * World-anchored layout sprites (NEW! banners, house icons) are projected with that widened camera,
+                 * so squeezing here shifts them toward the centre. Depth-only shadow passes are handled below
+                 * (they need the target-width squeeze because their projection was not widened). */
                 q = 1.0f;
             } else {
                 if (q == 1.0f && !nosq && g_wide_camera && S.color0 && S.color0->rw && S.color0->rh && S.color0->b.width && S.color0->b.height) {
@@ -5655,7 +5656,7 @@ static int draw_prepare(void) {
                     float tx = (float)S.color0->rw / (float)S.color0->b.width, ty = (float)S.color0->rh / (float)S.color0->b.height;
                     if (tx > 0.0f && ty > 0.0f && fabsf(tx - ty) > 0.001f) q = ty / tx;
                 }
-                if (q != 1.0f && g_wide_camera) {     /* a full-screen 2D quad keeps the width only to read a widened texture or to fill with
+                if (q != 1.0f && g_wide_camera && !depth_only) {     /* a full-screen 2D quad keeps the width only to read a widened texture or to fill with
                                                                   * no texture (fades); 2D art keeps its 16:9 shape (no stretching) */
                     int screen = 1;
                     for (uint32_t m = units_sampled(1), u = 0; m && u < 32; m >>= 1, u++) {
@@ -5672,8 +5673,9 @@ static int draw_prepare(void) {
                      * quads have w != 1): the layout camera stays 16:9 (tomo.c, so the world-anchored icons/banners are not squeezed
                      * twice), so this squeeze is what puts menus back in the middle. */
                     static int menu = -1; if (menu < 0) menu = !(getenv("TOMO_WIDE_MENU") && getenv("TOMO_WIDE_MENU")[0] == '0');
-                    if (menu) { if (screen) fill = fabsf(q); else { clip = 1; fill = -fabsf(q); } }
+                    if (menu && !S.depth_tex) { if (screen) fill = fabsf(q); else { clip = 1; fill = -fabsf(q); } }
                 }
+                /* depth-only shadow pass: keep q (target-width compensation) but never menu fill/clip. */
             }
             gl_program_uniform1f_cached(pair ? pair : S.prog[0]->st[0].glsl, 3, fill);
             gl_program_uniform1f_cached(pair ? pair : S.prog[0]->st[0].glsl, 2, q);
