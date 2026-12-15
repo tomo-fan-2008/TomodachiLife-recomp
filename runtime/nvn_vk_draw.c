@@ -3768,6 +3768,26 @@ static int cb_touches(uint64_t addr, uint64_t size) {     /* a live, pending or 
     for (int i = 0; i < n; i++) if ((g_cb[i].state == 1 || g_cb[i].state == 2 || g_cb[i].state == 4) && addr < g_cb[i].addr + g_cb[i].size && g_cb[i].addr < addr + size) return 1;
     return 0;
 }
+/* Guest-thread hint for nvn_front_memory_invalidate (nvn_gl.c): does a compute buffer hold
+ * writes to this range that the CPU is about to read (states 1/2/4, the cb_touches set, plus
+ * kept state 3, which an overlapping read must land)? An exact overlap scan, not the kept/live
+ * bounds: those span whole pools and passed 11,670 of 16,424 calls in the 2026-12-15 smoke
+ * that had no compute buffer over the range either. Render-thread state read without a lock,
+ * like the OpenGL gate's gpu_written hint (the GL retire gate reads its read-back list the
+ * same way): a 1 is safe -- the job rechecks on the render thread -- and a 0 can only race a
+ * buffer created at this moment, which the game's fence before reading compute results orders. */
+int nvn_vk_cb_hint(uint64_t addr, uint64_t size) {
+    if (!addr || !size) return 0;
+    uint64_t end = addr + size < addr ? ~0ull : addr + size;
+    volatile CB *cb = g_cb;
+    int n = g_cb_scan ? g_cb_hi : 256;              /* g_cb_scan is set on the render thread; a stale read only widens/narrows the scan by entries that are state 0 */
+    for (int i = 0; i < n; i++) {
+        if (!cb[i].state) continue;
+        uint64_t a = cb[i].addr, s = cb[i].size;
+        if (s && a < end && addr < a + s) return 1;
+    }
+    return 0;
+}
 static int cb_overlap(uint64_t addr, uint64_t size) {
     if (g_cb_scan && cb_liveidx_on()) {
         CbCache *e = &g_cbov[cb_cache_slot(addr, size)];
@@ -5708,11 +5728,12 @@ static void vk_submit(void *arg) {
     if (g_in_fight) { g_tl_t0 = t0; g_tl_first = g_tl_last = 0; } else g_tl_t0 = 0;
     nvn_front_batch_begin();
     static int blog = -1; if (blog < 0) blog = getenv("TOMO_BATCHLOG") != NULL;      /* TEST: each batch: draws, dispatches, ms */
-    LONG64 bl_d = R.frame_draws, bl_c = R.dispatches, bl_t0 = tk();
+    LONG64 bl_d = R.frame_draws, bl_c = R.dispatches;
+    if (g_scan_on) { LONG64 ts = tk(); Scan s; scan_begin(&s); for (int i = 0; i < j->count; i++) scan_list(j->handles[i], 0, &s); g_tm[9] += tk() - ts; }      /* session 4: what this batch will need goes to the workers before it is replayed. Before the snap wait (2026-12-15): the look-ahead only reads the lists, so it runs while the scan thread and the guest thread's submission copies finish, instead of after standing idle for them (the big batch waited ~3.7 ms here) */
+    LONG64 bl_t0 = tk();
     nvn_front_batch_snap(j, 1);                    /* the write-watch scan; the submission copies (ring_put) */
     LONG64 bl_t1 = tk();
     R.gen++;                                       /* guest memory may have changed since the last batch */
-    if (g_scan_on) { LONG64 ts = tk(); Scan s; scan_begin(&s); for (int i = 0; i < j->count; i++) scan_list(j->handles[i], 0, &s); g_tm[9] += tk() - ts; }      /* session 4: what this batch will need goes to the workers before it is replayed */
     { void nvn_front_racechk(const uint64_t *handles, int count, int phase); nvn_front_racechk(j->handles, j->count, 1);      /* round 18, TEST (SSBU_RACECHK) */
       for (int i = 0; i < j->count; i++) replay(j->handles[i], 0);
       nvn_front_racechk(j->handles, j->count, 2); }

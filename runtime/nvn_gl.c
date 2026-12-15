@@ -8047,7 +8047,8 @@ static void pf_frame_mark(LONG64 frame) {
             for (int i = 0; i < 16 && g_wj[i].fn; i++) {
                 void (*f)(void *) = g_wj[i].fn;
                 const char *nm = f == job_sync_wait ? "SyncWait" : f == job_server_wait ? "QueueWaitSync" : f == job_finish ? "Finish" : f == job_flush ? "Flush" : f == job_fence ? "FenceSync" :
-                                 f == job_housekeeping ? "ApplyDeferredFinalizes" : f == job_nop ? "barrier" : f == job_write_texels ? "WriteTexels" : f == job_read_texels ? "ReadTexels" : "other";
+                                 f == job_housekeeping ? "ApplyDeferredFinalizes" : f == job_nop ? "barrier" : f == job_write_texels ? "WriteTexels" : f == job_read_texels ? "ReadTexels" :
+                                 f == nvn_vk_memory_invalidate ? "VkInvalidate" : f == nvn_vk_memory_retire ? "VkRetire" : "other";
                 if (g_wj[i].n - wsnapn[i]) printf(" %s %.2f (%.1f)", nm, (double)(g_wj[i].ticks - wsnap[i]) * 1000.0 / (double)freq / 300.0, (double)(g_wj[i].n - wsnapn[i]) / 300.0);
                 wsnap[i] = g_wj[i].ticks; wsnapn[i] = g_wj[i].n;
             }
@@ -11014,7 +11015,6 @@ static void obj_invalidate_range(Ctx *c) {
 void nvn_front_memory_invalidate(uint64_t addr, uint64_t size) {
     if (!addr || !size || !g_render_tid) return;
     InvalJob j = {addr, size};
-    if (g_rb == &rb_vk) { gl_run(nvn_vk_memory_invalidate, &j); return; }
     int hit = 0;                                     /* only a range with a rendered texture needs the render thread (buffers land at the batch end) */
     uint64_t end = tex_range_end(j.addr, j.size);
     AcquireSRWLockShared(&g_tex_range_lock);
@@ -11026,8 +11026,15 @@ void nvn_front_memory_invalidate(uint64_t addr, uint64_t size) {
             hit = g_tex_ranges[i].end > j.addr && g_tex_ranges[i].tex->gpu_written;
     }
     ReleaseSRWLockShared(&g_tex_range_lock);
+    /* Vulkan took the same gate on 2026-12-15: it ran the job for every call, and a diagnostic run counted
+     * 39,654 invalidates of which 32,648 (82%) had no GPU-written texture over the range and wrote nothing
+     * back, yet each waited synchronously on the render queue -- job threads blocked in
+     * nvnMemoryPoolInvalidateMappedRange for up to 166 ms behind batch replays (the 100-227 ms hitch
+     * frames). Compute ranges keep their own hint (nvn_vk_cb_hint): a range a compute buffer may hold
+     * writes to still takes the job, which lands them there as before. */
+    if (g_rb == &rb_vk && !hit && nvn_vk_cb_hint(addr, size)) hit = 1;
     LONG64 w0 = pf_now();
-    if (hit) gl_run(job_invalidate, &j);
+    if (hit) gl_run(g_rb == &rb_vk ? nvn_vk_memory_invalidate : job_invalidate, &j);
     static int log = -1; if (log < 0) log = getenv("TOMO_COPYLOG") != NULL;
     if (log && hit) printf("invalidate: the game waited %.3f ms%c", (double)(pf_now() - w0) / 1e4, 10);
 }
