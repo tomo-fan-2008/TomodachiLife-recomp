@@ -254,8 +254,11 @@ static const char *attr_in(Mx *e, unsigned a, int vertex_reg_ok) {
  * GL_CLIP_DISTANCEi is enabled, and nvn_gl.c never enables one; Vulkan clips by every element the vertex stage DECLARES,
  * and an element the code did not write on the path taken is undefined (the array is sized by the highest index written).
  * SSBU_VK_CLIP: 0 = as before (declared, not initialised); 1 = every element starts at 0.0 (on the plane = kept) and is
- * clipped only by what the code writes; 2 = the writes go to a plain array and nothing is clipped, as in OpenGL. */
-#define MX_VK_CLIP_DEFAULT 0
+ * clipped only by what the code writes; 2 = the writes go to a plain array and nothing is clipped, as in OpenGL.
+ * Default 1 since the vertex-explosion hunt (2026-12-16): an unwritten element holding register garbage is a nonsense
+ * clip plane in Vulkan that chops triangles frame-to-frame, while OpenGL (the fine backend) never clips by them at all.
+ * Mode 1 keeps planes the code actually writes and keeps everything else, which is the closest safe semantics to both. */
+#define MX_VK_CLIP_DEFAULT 1
 static int mx_vk_clip(const MxIn *in) {
     static int m = -1;
     if (m < 0) { const char *s = getenv("SSBU_VK_CLIP"); m = s && s[0] ? atoi(s) : MX_VK_CLIP_DEFAULT; }
@@ -1796,9 +1799,12 @@ int mx_translate(const MxIn *in, MxOut *out) {
             {   /* Track V session 13, EXPERIMENT behind SSBU_VK_INVARIANT=1 (Vulkan text only): the position is declared
                  * invariant (and precise with =2), so that two different programs that draw the same mesh (a depth pass and
                  * a colour pass with a depth test for equality) give bit-equal depths. Found on zelda_temple, NVIDIA only:
-                 * large triangles of static stage meshes missing. Making it the rule needs a new MX_VK_VERSION. */
+                 * large triangles of static stage meshes missing. Making it the rule needs a new MX_VK_VERSION.
+                 * Default 2 since the vertex-explosion hunt (2026-12-16): the same mechanism blacked every Mii face on
+                 * OpenGL when it was off there, and OpenGL (the fine backend) has always emitted invariant+precise.
+                 * SSBU_VK_INVARIANT=0 restores the old text (the A/B control); MX_VK_VERSION 14 carries the change. */
                 static int inv = -1;
-                if (inv < 0) inv = getenv("SSBU_VK_INVARIANT") ? atoi(getenv("SSBU_VK_INVARIANT")) : 0;
+                if (inv < 0) inv = getenv("SSBU_VK_INVARIANT") ? atoi(getenv("SSBU_VK_INVARIANT")) : 2;
                 if (vk && inv) emit(&h, "invariant gl_Position;\n");
                 if (vk && inv >= 2) emit(&h, "precise gl_Position;\nprecise mx_position;\n");
                 /* OpenGL: always (TOMO_INVARIANT=0 turns it off). Tomodachi Life draws a Mii's face in a colour pass with a
