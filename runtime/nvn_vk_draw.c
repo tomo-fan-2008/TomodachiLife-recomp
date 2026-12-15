@@ -608,8 +608,14 @@ static int acd_on(void) {   /* ASTC blocks decoded on the GPU (decode 3, astc_de
 /* NVN texture format -> Vulkan. *expand = 1 + component kind when a 3-component format is stored with 4; *decode = 1 when the texels are decoded to RGBA8 on the CPU,
  * 2 when BC blocks are decoded to RGBA8 on the GPU (g_no_bc), 3 when ASTC blocks are (acd_flush, below). */
 static VkFormat tex_vkfmt(int nf, int *expand, int *decode) {
-    static int d24 = -1, d24s8, astc;
-    if (d24 < 0) { d24 = fmt_supported(VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT); d24s8 = fmt_supported(VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT); astc = D.f2.features.textureCompressionASTC_LDR != 0 && !getenv("SSBU_VK_NO_ASTC");
+    static int d24 = -1, d24s8;
+    static uint8_t astc_ok[28];                    /* per ASTC format (14 block sizes x UNORM/SRGB): the feature flag alone was trusted (issue #77) */
+    if (d24 < 0) { d24 = fmt_supported(VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT); d24s8 = fmt_supported(VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
+        if (D.f2.features.textureCompressionASTC_LDR != 0 && !getenv("SSBU_VK_NO_ASTC")) {
+            int bad = 0;
+            for (int i = 0; i < 28; i++) { astc_ok[i] = (uint8_t)fmt_supported((VkFormat)(VK_FORMAT_ASTC_4x4_UNORM_BLOCK + i), VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT); if (!astc_ok[i]) bad++; }
+            printf("nvn_vk: ASTC formats: %d of 28 not usable as sampled images here (those decode to RGBA8 instead)\n", bad);
+        }
         if (getenv("SSBU_VK_TEST") && (atoi(getenv("SSBU_VK_TEST")) & 8)) { d24 = d24s8 = 0; printf("nvn_vk: TEST (SSBU_VK_TEST bit 8): 24-bit depth formats not used: D32_SFLOAT / D32_SFLOAT_S8 as on a GPU without them\n"); } }      /* session 14: the missing stage pieces on NVIDIA only */
     *expand = 0; *decode = 0;
     if ((nf >= 0x01 && nf <= 0x30) || (nf >= 0x6D && nf <= 0x78)) {
@@ -618,7 +624,8 @@ static VkFormat tex_vkfmt(int nf, int *expand, int *decode) {
         return comp_fmt(comps, i);
     }
     if (nf >= 0x79 && nf <= 0x94) {
-        if (astc) return (VkFormat)(VK_FORMAT_ASTC_4x4_UNORM_BLOCK + 2 * ((nf - 0x79) % 14) + (nf >= 0x87));
+        int ai = 2 * ((nf - 0x79) % 14) + (nf >= 0x87);
+        if (astc_ok[ai]) return (VkFormat)(VK_FORMAT_ASTC_4x4_UNORM_BLOCK + ai);
         *decode = acd_on() ? 3 : 1;
         return nf >= 0x87 ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     }
@@ -2699,8 +2706,10 @@ static int depth_copy_on(void) {
 /* 2026-11-05, Intel Iris Xe (issue #41): speckles along a Mii's hair. The Mii passes sample the colour target they draw into (blue: a
  * mask they discard on), and in GENERAL layout what that reads is the driver's business; NVIDIA's gives the right values. With
  * colour_copy_on() (Intel by default; SSBU_VK_COLORCOPY=1 / 0 forces it) such a draw at level 0 samples a copy, as OpenGL's
- * feedback_guard does: before each draw into one target (the refraction pass reads texels it writes), for several targets
- * once until another draw or a clear may have changed them (these draws write blue back unchanged). Mip chains (level n from
+ * feedback_guard does: before each draw into one target (the refraction pass reads texels it writes). For several
+ * targets the copy used to be taken once, trusting the draw to write its sampled texels back unchanged — it does not
+ * always, and the stale copy is what speckled the hair (issue #41, still seen on 1.0.3): the copy is now retaken
+ * before every such draw, on Intel only the default. Mip chains (level n from
  * the ones below) read other texels: left as they are. */
 static int g_ccopy = -1, g_cc_used;
 static int colour_copy_on(void) {
@@ -2983,7 +2992,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
             VTex *sh = depth_shadow(vt);              /* (AMD render bugs) the copy, not the bound image */
             { VView *vv = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0; if (g_dprof > 0) g_res_out_shadow++;
         } else if (ok && vt->samples == 1 && attached && vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !vt->is3d && have_targets_live() && colour_copy_on() && bound_at_level0(t)) {
-            if (R.ncol == 1) vt->shadow_ok = 0;
+            vt->shadow_ok = 0;               /* retaken for every such draw (issue #41): a multi-target feedback draw may write new texels into the target it sampled */
             VTex *sh = depth_shadow(vt);
             g_cc_used = 1;
             { VView *vv = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0; if (g_dprof > 0) g_res_out_shadow++;
@@ -5190,6 +5199,7 @@ static void blit_tex(Tex *s, const View *sv, const int *sr, Tex *d, const View *
     if (bdlog_on() && (bd_tex(d) || bd_tex(s))) printf("bdlog: frame %lld blit src %llx fmt0x%x %dx%d mem %p -> dst %llx fmt0x%x %dx%d mem %p rect_s %d,%d,%d,%d rect_d %d,%d,%d,%d lin %d\n", (long long)nvn_front_frame_next(), (unsigned long long)s->guest, (int)s->b.format, s->b.width, s->b.height, (void *)s->mem, (unsigned long long)d->guest, (int)d->b.format, d->b.width, d->b.height, (void *)d->mem, sr[0], sr[1], sr[3], sr[4], dr[0], dr[1], dr[3], dr[4], linear);
     VkImageBlit b;
     d->gpu_written = 1; d->cb_landed = 0;
+    vd->shadow_ok = 0;                     /* the copy sampled while bound (colour_copy_on) no longer matches this texture (issue #41) */
     const int same = vs == vd;                     /* a copy inside one texture (another level or layer): both ends in the GENERAL layout */
     const VkImageLayout sl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     pass_end(); cmd_begin();
@@ -5347,6 +5357,7 @@ static void exec(const Cmd *m, int depth) {
          * the 70-Mii island, and the 2x2 pass of its 1135 small draws took half of the GPU time in 68 pieces (2026-11-03) */
         if (R.in_pass && nn == R.ncol && !memcmp(nc, R.col, sizeof nc) && !memcmp(&nd, &R.depth, sizeof nd)) {
             if (R.depth.tex && R.depth.tex->vk) ((VTex *)R.depth.tex->vk)->shadow_ok = 0;      /* (as below: a sampled copy is taken again) */
+            for (int i = 0; i < R.ncol; i++) if (R.col[i].tex && R.col[i].tex->vk) ((VTex *)R.col[i].tex->vk)->shadow_ok = 0;      /* the colour copies too (issue #41) */
             g_pe_same++;
             break;
         }
