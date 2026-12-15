@@ -1820,13 +1820,16 @@ int mx_translate(const MxIn *in, MxOut *out) {
                 emit(&h, "void mx_wide_fix() { float x = mx_position.x, w = mx_position.w;\n"
                          "  if (mx_wide != 1.0 && mx_wide != 0.0 && !(w == 1.0 && (abs(abs(x) - 1.0) < 1e-5 || abs(abs(x) - 3.0) < 1e-5))) mx_position.x = x * mx_wide; }\n");
             else if (!vk && in->wide == 2)   /* 2D only (w = 1 give or take rounding); a full-screen quad keeps the width when mx_wide < 0.
-                                         * mx_wfill > 0 (nvn_gl.c: a menu fill on a widened target, the layout camera widened by
-                                         * tomo.c): a corner at or past the 16:9 edge (|x / w| >= mx_wfill = 1 / k) goes to the
-                                         * window's edge, so dims, fades and captured backdrops cover the sides too */
+                                         * mx_wfill > 0 (nvn_gl.c: a menu fill on a widened target): a corner at or past the 16:9
+                                         * edge (|x / w| >= mx_wfill = 1 / k) goes to the window's edge, so dims, fades and captured
+                                         * backdrops cover the sides too. mx_wfill < 0 (menu art, not a fill): squeeze by q even
+                                         * though w != 1, keeping the art in the 16:9 middle (the layout camera stays 16:9 so the
+                                         * world-anchored icons/banners are not squeezed twice; tomo.c) */
                 emit(&h, "layout(location = 2) uniform float mx_wide = 1.0;\n"
                          "layout(location = 3) uniform float mx_wfill = 0.0;\n"
                          "void mx_wide_fix() { float x = gl_Position.x, w = gl_Position.w, q = abs(mx_wide);\n"
                          "  if (mx_wfill > 0.0 && abs(w - 1.0) > 1e-4 && w > 0.0 && abs(x) >= (mx_wfill - 1e-3) * w && abs(gl_Position.y) >= 0.99 * w) { gl_Position.x = sign(x) * w; return; }\n"   /* issue #46: the y term keeps small near-edge art (Mii-location icons, the NEW bubble) from being stretched to the screen edge by the fill snap; fills/backdrops are full-height quads whose corners satisfy it */
+                         "  if (mx_wfill < 0.0) { gl_Position.x = x * q; return; }\n"   /* menu art on a widened target (nvn_gl.c's negative fill): squeeze into the 16:9 middle even though the layout-plane quads have w != 1; world-anchored sprites never get a negative mx_wfill */
                          "  if (q == 1.0 || q == 0.0 || abs(w - 1.0) > 1e-4) return;\n"
                          "  if (mx_wide < 0.0 && (abs(abs(x / w) - 1.0) < 1e-4 || abs(abs(x / w) - 3.0) < 1e-4)) return;\n"
                          "  gl_Position.x = x * q; }\n");

@@ -5157,8 +5157,8 @@ static void wide_menu_scissor(int clip) {             /* widescreen: a menu's ar
     if (!clip || !t || !t->rw) { if (g_wsc) { g_wsc = 0; apply_sc(0); } return; }
     const int *v = S.gsc[0];
     int w16 = (int)floorf((float)t->rw / wide_k() + 0.5f), c0 = (t->rw - w16) / 2, x0, y0, x1, y1;
-    if (!S.prs || v[2] >= 16384) { x0 = v[0]; y0 = v[1]; x1 = v[0] + v[2]; y1 = v[1] + v[3]; }
-    else { x0 = (int)floorf((float)v[0] * S.prs + 0.5f); y0 = (int)floorf((float)v[1] * S.prsy + 0.5f); x1 = (int)floorf((float)(v[0] + v[2]) * S.prs + 0.5f); y1 = (int)floorf((float)(v[1] + v[3]) * S.prsy + 0.5f); }
+    float s = S.prs ? S.prs : (t->b.width ? (float)t->rw / (float)t->b.width : 1.0f), sy = S.prsy ? S.prsy : (t->b.height ? (float)t->rh / (float)t->b.height : 1.0f);   /* no resolution scale: S.prs unset, the target's own ratio maps game pixels to target pixels (the clamp below makes the exact case moot) */
+    x0 = (int)floorf((float)v[0] * s + 0.5f); y0 = (int)floorf((float)v[1] * sy + 0.5f); x1 = (int)floorf((float)(v[0] + v[2]) * s + 0.5f); y1 = (int)floorf((float)(v[1] + v[3]) * sy + 0.5f);
     if (x0 < c0) x0 = c0;
     if (x1 > c0 + w16) x1 = c0 + w16;
     if (x1 < x0) x1 = x0;
@@ -5643,6 +5643,11 @@ static int draw_prepare(void) {
         if (wide_k() != 1.0f) {     /* widescreen: the vertex stage's clip-space x shrinks by 1/k on a widened target, else 1 */
             static int nosq = -1; if (nosq < 0) nosq = getenv("TOMO_WIDE_NOSQUEEZE") != NULL;      /* TEST ONLY: the picture stretched instead */
             float q = S.prs && S.prsy && !nosq ? S.prsy / S.prs : 1.0f, fill = 0.0f;
+            if (q == 1.0f && !nosq && g_wide_camera && !depth_only && S.color0 && S.color0->rw && S.color0->rh && S.color0->b.width && S.color0->b.height) {
+                /* wide-only pass (no resolution scale): rs_pass never ran (set_targets calls it only under rs_on), so S.prs is unset and q would stay 1 — no 2D squeeze, and the layout camera no longer supplies it either (tomo.c: it must stay 16:9 or the world-anchored icons squeeze twice). The bound target's own ratio is the squeeze. */
+                float tx = (float)S.color0->rw / (float)S.color0->b.width, ty = (float)S.color0->rh / (float)S.color0->b.height;
+                if (tx > 0.0f && ty > 0.0f && fabsf(tx - ty) > 0.001f) q = ty / tx;
+            }
             int clip = 0;
             if (q != 1.0f && g_wide_camera && !depth_only) {     /* a full-screen 2D quad keeps the width only to read a widened texture or to fill with
                                                                   * no texture (fades); 2D art keeps its 16:9 shape (no stretching) */
@@ -5656,9 +5661,13 @@ static int draw_prepare(void) {
                 if (screen) q = -q;
                 /* A menu draw (no depth target) on the widened screen: its art is cut at the 16:9 edges, as the console's screen
                  * edge cuts it (21:9, 2026-11-01: the next page's resident sat beside the residents list, panels that wait just
-                 * off screen showed at the sides); a fill or a captured backdrop reaching the edge covers the sides instead. */
+                 * off screen showed at the sides); a fill or a captured backdrop reaching the edge covers the sides instead.
+                 * Menu art is also squeezed into the 16:9 middle (mx_wfill < 0: mx_wide_fix squeezes even though the layout-plane
+                 * quads have w != 1): the layout camera stays 16:9 (tomo.c, so the world-anchored icons/banners are not squeezed
+                 * twice), so this squeeze is what puts menus back in the middle. World-anchored sprites ride the scene pass
+                 * (depth target attached) and never get the negative fill. */
                 static int menu = -1; if (menu < 0) menu = !(getenv("TOMO_WIDE_MENU") && getenv("TOMO_WIDE_MENU")[0] == '0');
-                if (menu && !S.depth_tex) { if (screen) fill = fabsf(q); else clip = 1; }
+                if (menu && !S.depth_tex) { if (screen) fill = fabsf(q); else { clip = 1; fill = -fabsf(q); } }
                 gl_program_uniform1f_cached(pair ? pair : S.prog[0]->st[0].glsl, 3, fill);
             }
             gl_program_uniform1f_cached(pair ? pair : S.prog[0]->st[0].glsl, 2, q);

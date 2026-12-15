@@ -1601,13 +1601,19 @@ static void persp_wide(Ctx *c, void *user) {
     g_persp(c);
 }
 /* The layouts (menus, dialogs) are drawn with a perspective camera of their own, made by [0x71006ec3c0] (this, width s0,
- * height s1, fovy s2: 1920 x 1080, 20 degrees) at the distance where that rectangle fills the view. Wider by k, the layout
- * keeps its size and shape in the middle and what lies beyond 16:9 shows at the sides: nothing is stretched. */
+ * height s1, fovy s2: 1920 x 1080, 20 degrees) at the distance where that rectangle fills the view. That camera must NOT
+ * be widened: the world-anchored layout art (the NEW! store banners, the icons over the houses where Miis are) is
+ * projected into layout coordinates with the (widened) 3D camera, so it already carries the widening; widening the
+ * layout camera squeezed it a second time toward the centre (icons drifted off their buildings, worst at the edges).
+ * Menus/dialogs are placed in 1920-space and the 2D shader squeeze (mx_wide_fix, both back ends) keeps them 16:9 in
+ * the middle of the widened target. TOMO_WIDE_LAYOUT=1 restores the old widening (the squeezed-icons behaviour). */
 static ImportFn g_layout_cam;
 static void layout_cam_wide(Ctx *c, void *user) {
     (void)user;
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("TOMO_WIDE_LAYOUT"); on = e && e[0] == '1'; }
     float nvn_wide_k(void), k = nvn_wide_k();
-    if (k != 1.0f && c->v[1].f[0] > 0.0f && fabsf(c->v[0].f[0] / c->v[1].f[0] - 16.0f / 9.0f) < 0.01f) c->v[0].f[0] *= k;
+    if (on && k != 1.0f && c->v[1].f[0] > 0.0f && fabsf(c->v[0].f[0] / c->v[1].f[0] - 16.0f / 9.0f) < 0.01f) c->v[0].f[0] *= k;
     g_layout_cam(c);
 }
 static void persp_install(void) {
