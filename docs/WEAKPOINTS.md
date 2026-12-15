@@ -139,7 +139,10 @@ Vulkan busy frames are CPU-bound in preparation, not GPU-bound: draw preparation
   kept-buffer fallthrough alone redid three walks on 3.64 calls/draw; the negative cache
   (`SSBU_VK_CBNEG`) cut buffers to 1.60 µs/draw (−23%) and total prep by ~25% in the
   alternating-window A/B. `ring_put` itself remains ~0.65 µs/draw of probe+copy even after
-  the bounded-collect and versioned-upload cuts, copying on the order of 2.3–2.9 KB/draw.
+  the bounded-collect and versioned-upload cuts, copying on the order of 2.3–2.9 KB/draw. Attributed
+  on 2026-12-15 (performance log (5)): ~0.4 copies/draw of real data plus one probe cache line per
+  range is most of what is left — the rest of the measured figure is profiler `tk()` overhead, and
+  both front-cache ideas for the probe (per-range cache, MRU) measured at or below drift noise.
 - The kept/trusted decision depends on the **write watch**: one scan per batch over guest
   pages; a range is trusted only when the last scan that applied asked for its chunks
   (`DEVELOPMENT.md`, "Write watch"). That scan is correctness-sensitive — shortcutting it

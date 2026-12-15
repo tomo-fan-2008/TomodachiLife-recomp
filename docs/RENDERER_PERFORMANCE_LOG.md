@@ -639,6 +639,21 @@ and the pre-loop's `eview_of` runs sit next to the layered-pass logic behind the
 them was judged not worth the correctness risk for at most ~0.03 µs/draw. No code change beyond the
 timers; the segment is left as measured, for whenever pass-count economics change.
 
+## 2026-12-15 (5) — stream-ring attribution: copies are data, the rest was profiler overhead
+
+`ring_put` whole read 0.70–0.89 µs/draw and was the obvious next target after the MRU front-cache was
+rejected (above). The same run's counters (`game_20261215_102737.log`, late blocks): 9.8–10.0 ranges/draw,
+8.6–8.8 found in the batch cache, 0.8 kept across batches, ~0.4 actually copied, 2.6 KB/draw copied;
+look-ups 0.15 µs/draw, copies 0.12–0.22. Two facts deflate the headline: `ring_put` takes 2–4 `tk()` calls
+per invocation (9.8/draw × ~3 × 11.6 ns ≈ 0.3 µs/draw of pure profiler overhead, visible as the gap
+between the whole counter and look-ups+copies), and the copies that remain are real bytes — ~6.6 KB each
+at memcpy speeds. The probe hit is already one 48-byte entry at probe 0 for most ranges, which is why
+the MRU front-cache measured nothing: there is no cheaper exact lookup to front it with. `buf_ref`'s
+pre-ring remainder (0.29 measured vs ~0.09 attributed) is the same `tk()` effect across its sub-timers;
+the path itself already has the bounds gate, the kept index binary search and the negative cache.
+Verdict: the buffers segment is at diminishing returns for exact-repeat tricks; what remains is data
+copying and one cache line per range, both inherent. No code change.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS
