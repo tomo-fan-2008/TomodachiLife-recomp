@@ -5708,9 +5708,9 @@ static int draw_prepare(void) {
         glGetFloatv(GL_VIEWPORT, vp); glGetIntegerv(GL_SCISSOR_BOX, sc); glGetBooleanv(GL_COLOR_WRITEMASK, cm); glGetIntegerv(GL_DEPTH_FUNC, &dfunc);
         g_dlrt_n++;
         g_dl_draws += light;
-        printf("draw: fbo %u (%dx%d) viewport %.0f,%.0f %.0fx%.0f scissor %d,%d %dx%d vs #%d fs #%d tag %08x depth %d(func %x) stencil %d blend %d cull %d alpha %d mask %d%d%d%d\n", S.fbo, S.fbo_w, S.fbo_h,
+        printf("draw: fbo %u (%dx%d) viewport %.0f,%.0f %.0fx%.0f scissor %d,%d %dx%d vs #%d fs #%d tag %08x depth %d(func %x) stencil %d blend %d cull %d alpha %d mask %d%d%d%d wide %.3f cam %d prs %.3f/%.3f\n", S.fbo, S.fbo_w, S.fbo_h,
                vp[0], vp[1], vp[2], vp[3], sc[0], sc[1], sc[2], sc[3], S.prog[0] ? S.prog[0]->serial : -1, S.prog[1] ? S.prog[1]->serial : -1, S.prog[1] ? code_tag(&S.prog[1]->st[1]) : 0, glIsEnabled(GL_DEPTH_TEST), dfunc,
-               glIsEnabled(GL_STENCIL_TEST), glIsEnabled(GL_BLEND), glIsEnabled(GL_CULL_FACE), S.alpha_func, cm[0], cm[1], cm[2], cm[3]);
+               glIsEnabled(GL_STENCIL_TEST), glIsEnabled(GL_BLEND), glIsEnabled(GL_CULL_FACE), S.alpha_func, cm[0], cm[1], cm[2], cm[3], (double)wide_k(), g_wide_camera, (double)S.prs, (double)S.prsy);   /* issue #46: which widescreen branch a draw took (fill/clip/squeeze) shows in q/prs and the scissor; cam=0 means the tomo.c camera hooks missed */
         {   GLint bf[6] = {0, 0, 0, 0, 0, 0};
             static const GLenum q[6] = {0x80C9 /* SRC_RGB */, 0x80C8 /* DST_RGB */, 0x80CB /* SRC_ALPHA */, 0x80CA /* DST_ALPHA */, 0x8009 /* EQUATION_RGB */, 0x883D /* EQUATION_ALPHA */};
             for (int i = 0; i < 6; i++) glGetIntegerv(q[i], &bf[i]);
