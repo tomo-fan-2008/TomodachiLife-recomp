@@ -4944,13 +4944,19 @@ static int draw_prepare(unsigned prim) {
             float q = 1.0f;
             if (R.pass_rs && R.pass_sx > 0.0f) {
                 q = R.pass_sy / R.pass_sx;
-                if (q != 1.0f && fs)
+                if (R.depth.tex && !R.depth.tex->dead) {
+                    /* 3D scene pass (depth attached): the 3D projection is already widened (tomo.c), so no vertex squeeze.
+                     * World-anchored layout sprites (NEW! store banners, Mii house icons) are drawn here as 2D quads whose
+                     * positions come from that widened projection — squeezing them again shifts them toward the centre. */
+                    q = 1.0f;
+                } else if (q != 1.0f && fs) {
                     for (int i = 0; i < fs->nsmp; i++) {
                         unsigned u = fs->smp[i].unit; Tex *t = NULL; View vv; SamplerParams sp;
                         if (u >= 32 || !(nvn_front_handle(R.tpool, R.spool, R.nvn_tex[1][u], &t, &vv, &sp) & 1) || !t || t->dead || !t->vk) continue;
                         VTex *sv = (VTex *)t->vk;
                         if (sv->rs && sv->sx != sv->sy) { q = -q; break; }      /* (screen-class but not widened: sx == sy at scale 1... a scaled-only image has sx == sy too) */
                     }
+                }
             }
             memcpy(&pc[3], &q, 4);
         }

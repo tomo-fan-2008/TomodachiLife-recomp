@@ -5651,23 +5651,30 @@ static int draw_prepare(void) {
             int clip = 0;
             if (q != 1.0f && g_wide_camera && !depth_only) {     /* a full-screen 2D quad keeps the width only to read a widened texture or to fill with
                                                                   * no texture (fades); 2D art keeps its 16:9 shape (no stretching) */
-                int screen = 1;
-                for (uint32_t m = units_sampled(1), u = 0; m && u < 32; m >>= 1, u++) {
-                    Tex *t;
-                    if (!(m & 1) || !(t = unit_tex(1, u)) || t->dead) continue;
-                    screen = t->rw && t->rh && (float)t->rw * (float)t->b.height != (float)t->rh * (float)t->b.width;
-                    if (screen) break;
+                if (S.depth_tex) {
+                    /* 3D scene pass (depth attached): the 3D projection is already widened (tomo.c), so no vertex squeeze.
+                     * World-anchored layout sprites (NEW! store banners, Mii house icons) are drawn here as 2D quads whose
+                     * positions come from that widened projection — squeezing them again shifts them toward the centre. */
+                    q = 1.0f;
+                } else {
+                    int screen = 1;
+                    for (uint32_t m = units_sampled(1), u = 0; m && u < 32; m >>= 1, u++) {
+                        Tex *t;
+                        if (!(m & 1) || !(t = unit_tex(1, u)) || t->dead) continue;
+                        screen = t->rw && t->rh && (float)t->rw * (float)t->b.height != (float)t->rh * (float)t->b.width;
+                        if (screen) break;
+                    }
+                    if (screen) q = -q;
+                    /* A menu draw (no depth target) on the widened screen: its art is cut at the 16:9 edges, as the console's screen
+                     * edge cuts it (21:9, 2026-11-01: the next page's resident sat beside the residents list, panels that wait just
+                     * off screen showed at the sides); a fill or a captured backdrop reaching the edge covers the sides instead.
+                     * Menu art is also squeezed into the 16:9 middle (mx_wfill < 0: mx_wide_fix squeezes even though the layout-plane
+                     * quads have w != 1): the layout camera stays 16:9 (tomo.c, so the world-anchored icons/banners are not squeezed
+                     * twice), so this squeeze is what puts menus back in the middle. World-anchored sprites ride the scene pass
+                     * (depth target attached) and never get the negative fill. */
+                    static int menu = -1; if (menu < 0) menu = !(getenv("TOMO_WIDE_MENU") && getenv("TOMO_WIDE_MENU")[0] == '0');
+                    if (menu) { if (screen) fill = fabsf(q); else { clip = 1; fill = -fabsf(q); } }
                 }
-                if (screen) q = -q;
-                /* A menu draw (no depth target) on the widened screen: its art is cut at the 16:9 edges, as the console's screen
-                 * edge cuts it (21:9, 2026-11-01: the next page's resident sat beside the residents list, panels that wait just
-                 * off screen showed at the sides); a fill or a captured backdrop reaching the edge covers the sides instead.
-                 * Menu art is also squeezed into the 16:9 middle (mx_wfill < 0: mx_wide_fix squeezes even though the layout-plane
-                 * quads have w != 1): the layout camera stays 16:9 (tomo.c, so the world-anchored icons/banners are not squeezed
-                 * twice), so this squeeze is what puts menus back in the middle. World-anchored sprites ride the scene pass
-                 * (depth target attached) and never get the negative fill. */
-                static int menu = -1; if (menu < 0) menu = !(getenv("TOMO_WIDE_MENU") && getenv("TOMO_WIDE_MENU")[0] == '0');
-                if (menu && !S.depth_tex) { if (screen) fill = fabsf(q); else { clip = 1; fill = -fabsf(q); } }
                 gl_program_uniform1f_cached(pair ? pair : S.prog[0]->st[0].glsl, 3, fill);
             }
             gl_program_uniform1f_cached(pair ? pair : S.prog[0]->st[0].glsl, 2, q);
