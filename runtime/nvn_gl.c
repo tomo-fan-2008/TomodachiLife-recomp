@@ -7430,6 +7430,21 @@ static volatile uint32_t g_bl_now;                        /* seconds; bl_update 
 static volatile LONG64 g_bl_ins_seq, g_bl_evict_gen;
 uint64_t nvn_front_bl_ins_seq(void) { return (uint64_t)g_bl_ins_seq; }
 uint64_t nvn_front_bl_evict_gen(void) { return (uint64_t)g_bl_evict_gen; }
+/* Exact id bounds of the table (SSBU_VK_BLID, default on): a handle is tex id (20 bits) | sampler id << 20, and every
+ * entry's ids are <= these maxima (maintained at the only two table writers: bl_note's insert and bl_evict's compaction,
+ * both under the exclusive lock; a scan reads them under the shared lock, so they match the table it scans). Words outside
+ * the bounds cannot be handles and are rejected with two compares instead of three random accesses into the bloom filter
+ * below -- membership stays exact (in-bounds words still go through the bloom and bl_find). =0: bloom for every word, as
+ * before; =2: in-run A/B (off in the odd 300-frame windows). */
+static volatile uint32_t g_bl_max_tid, g_bl_max_sid;
+static volatile LONG64 g_bl_id_rej;                    /* DRAWPROF (nvn_vk_draw.c): words the id bounds rejected, added once per scan */
+uint64_t nvn_front_bl_id_rej(void) { return (uint64_t)InterlockedExchange64(&g_bl_id_rej, 0); }
+void nvn_front_bl_maxid(uint32_t *tid, uint32_t *sid) { *tid = g_bl_max_tid; *sid = g_bl_max_sid; }
+static int bl_id_on(void) {
+    static int mode = -1;
+    if (mode < 0) { const char *e = getenv("SSBU_VK_BLID"); mode = e ? atoi(e) : 1; }
+    return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
+}
 /* SSBU_VK_BLBLOOM (default on): a bloom filter of the handles in the table, for nvn_front_bl_scan (Vulkan TEX.B):
  * bl_find's open-addressing probe over a 3/4-full table costs several random accesses per scanned word (most words
  * are not handles), while three bit tests in 512 KB reject ~99.8% of them. Membership stays exact: a maybe goes to
@@ -7472,14 +7487,20 @@ static int bl_has(uint32_t nh) {
 /* Vulkan back end (TEX.B, nvn_vk_draw.c bx_scan): the handles of the bindless table among n words of guest memory, each once,
  * appended to out (count *nout, at most max); one shared lock for the whole scan. */
 void nvn_front_bl_scan(const uint32_t *w, size_t n, uint32_t *out, int *nout, int max) {
+    const int use_id = bl_id_on();
     AcquireSRWLockShared(&g_bl_lock);
+    const uint32_t maxtid = g_bl_max_tid, maxsid = g_bl_max_sid;   /* the table under this shared lock: its exact id bounds */
+    LONG64 rej = 0;
     for (size_t i = 0; i < n && *nout < max && g_bl_n; i++) {
         uint32_t x = w[i];
         int k = 0;
-        if (!x || x == 0xffffffffu || !bl_bloom_maybe(x)) continue;
+        if (!x || x == 0xffffffffu) continue;
+        if (use_id && ((x & 0xfffff) > maxtid || (x >> 20) > maxsid)) { rej++; continue; }
+        if (!bl_bloom_maybe(x)) continue;
         while (k < *nout && out[k] != x) k++;
         if (k == *nout && bl_find(x) >= 0) out[(*nout)++] = x;
     }
+    if (rej) InterlockedExchangeAdd64(&g_bl_id_rej, rej);
     ReleaseSRWLockShared(&g_bl_lock);
 }
 static void bl_note(uint32_t nh) {
@@ -7496,6 +7517,8 @@ static void bl_note(uint32_t nh) {
     if (!g_bl_slot[k] && g_bl_n < g_bl_cap && probe < BL_PROBE) {
         g_bl[g_bl_n].nh = nh; g_bl[g_bl_n].gen = 0; g_bl[g_bl_n].slot = k; g_bl[g_bl_n].seen = g_bl_now; g_bl[g_bl_n].gl = 0;
         g_bl_slot[k] = (uint32_t)++g_bl_n;
+        if ((nh & 0xfffff) > g_bl_max_tid) g_bl_max_tid = nh & 0xfffff;
+        if ((nh >> 20) > g_bl_max_sid) g_bl_max_sid = nh >> 20;
         InterlockedIncrement64(&g_bl_ins_seq);
         if (bl_bloom_on()) { bl_bloom_ensure(); if (g_bl_bloom) bl_bloom_add(nh); }
     } else if (!g_bl_slot[k]) { static int nlog; logf_limited(&nlog, 5, "nvn_gl: bindless table full (%d handles): handle %08x samples the dummy\n", g_bl_n, nh); }
@@ -7517,6 +7540,7 @@ static int bl_evict(void) {                                  /* how many were dr
         Tex *x = t < (uint32_t)S.tpool->count ? S.tpool->e[t].tex : NULL;
         if ((x && !x->dead) || g_bl_now - g_bl[i].seen <= 60) g_bl[j++] = g_bl[i];
     }
+    { uint32_t mt = 0, ms = 0; for (int i = 0; i < j; i++) { uint32_t t = g_bl[i].nh & 0xfffff, s = g_bl[i].nh >> 20; if (t > mt) mt = t; if (s > ms) ms = s; } g_bl_max_tid = mt; g_bl_max_sid = ms; }   /* the exact bounds of the survivors (exclusive lock held) */
     ReleaseSRWLockShared(&g_pool_lock);
     g_bl_n = j;
     if (j == n0) { ReleaseSRWLockExclusive(&g_bl_lock); return 0; }

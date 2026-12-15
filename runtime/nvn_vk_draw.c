@@ -4203,11 +4203,13 @@ static void dprof_draw_done(void) {
     nvn_front_texprof_dump();
     printf("nvn_vk_drawprof:   textures pre split us/draw: stage_texb %.2f, bx_scan %.2f\n", g_pre_texb_t * us, g_pre_bx_t * us);
     g_pre_texb_t = g_pre_bx_t = 0;
-    printf("nvn_vk_drawprof:   bx_scan split us/draw: gather %.2f, bl_scan %.2f, memo %.3f; calls %.4f/draw hit %.4f wwhit %.4f wwmiss %.4f genmiss %.4f rangemiss %.4f (hint %.4f fallback %.4f, strides/call %.2f, words/call %.0f)\n",
-           g_bx_gather_t * us, g_bx_blscan_t * us, g_bx_memo_t * us,
-           (double)g_bx_calls / (double)g_dprof_n, (double)g_bx_hit / (double)g_dprof_n, (double)g_bx_wwhit / (double)g_dprof_n, (double)g_bx_wwmiss / (double)g_dprof_n, (double)g_bx_genmiss / (double)g_dprof_n, (double)g_bx_rangemiss / (double)g_dprof_n,
-           (double)g_bx_hint / (double)g_dprof_n, (double)g_bx_fallback / (double)g_dprof_n,
-           g_bx_calls ? (double)g_bx_strides / (double)g_bx_calls : 0.0, g_bx_calls ? (double)g_bx_words / (double)g_bx_calls : 0.0);
+    { uint32_t bmtid, bmsid; uint64_t brej = nvn_front_bl_id_rej(); nvn_front_bl_maxid(&bmtid, &bmsid);
+      printf("nvn_vk_drawprof:   bx_scan split us/draw: gather %.2f, bl_scan %.2f, memo %.3f; calls %.4f/draw hit %.4f wwhit %.4f wwmiss %.4f genmiss %.4f rangemiss %.4f (hint %.4f fallback %.4f, strides/call %.2f, words/call %.0f, id-rejected %.1f%% of words, bounds tex %u smp %u)\n",
+             g_bx_gather_t * us, g_bx_blscan_t * us, g_bx_memo_t * us,
+             (double)g_bx_calls / (double)g_dprof_n, (double)g_bx_hit / (double)g_dprof_n, (double)g_bx_wwhit / (double)g_dprof_n, (double)g_bx_wwmiss / (double)g_dprof_n, (double)g_bx_genmiss / (double)g_dprof_n, (double)g_bx_rangemiss / (double)g_dprof_n,
+             (double)g_bx_hint / (double)g_dprof_n, (double)g_bx_fallback / (double)g_dprof_n,
+             g_bx_calls ? (double)g_bx_strides / (double)g_bx_calls : 0.0, g_bx_calls ? (double)g_bx_words / (double)g_bx_calls : 0.0,
+             g_bx_words ? 100.0 * (double)brej / (double)g_bx_words : 0.0, bmtid, bmsid); }
     g_bx_calls = g_bx_hit = g_bx_wwhit = g_bx_wwmiss = g_bx_genmiss = g_bx_rangemiss = g_bx_hint = g_bx_fallback = g_bx_strides = g_bx_words = g_bx_gather_t = g_bx_blscan_t = g_bx_memo_t = 0;
     printf("nvn_vk_drawprof:   buf_ref %.2f/draw: pre-ring %.2f us/draw, whole %.2f us/draw (ring_put of it); c2_ring %.2f us/draw; kept scan %.1f iters/draw\n",
            (double)g_bufref_n / (double)g_dprof_n, g_bufref_pre_t * us, g_bufref_t * us, g_c2_t * us, (double)g_kept_iters / (double)g_dprof_n);

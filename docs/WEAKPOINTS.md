@@ -247,6 +247,7 @@ Vulkan busy frames are CPU-bound in preparation, not GPU-bound: draw preparation
 | `bx_scan` TEX.B-skip + write-watch memo | ~1.1 µs/draw at stake; memo hits ~10–30% of calls (~0.05–0.15 µs/draw net) | `SSBU_VK_BXSKIP=0`, `SSBU_VK_BXWW=0` |
 | Merged/bounded `cb_assemble`, sorted kept index | Assemble 1.00 → 0.39 µs/draw; kept-scan iterations ~317/draw → ~0 | `SSBU_VK_CBASM2=0`, `SSBU_VK_CBKEPTRANGE=0`, `SSBU_VK_CBKEPTIDX=0`, `SSBU_VK_CBASMBOUND=0` |
 | Bindless-scan bloom prefilter | `bl_scan` 0.35 → 0.11 µs/draw in its A/B | `SSBU_VK_BLBLOOM=0` |
+| Bindless-scan id-bounds prefilter | `bl_scan` −10–18% per word in `=2` A/Bs (~0.02–0.04 µs/draw); ~30% of words rejected by the exact tex ≤33023 / sampler ≤~545 table bounds | `SSBU_VK_BLID=0` |
 | Per-pass pipeline-target cache; repeat bind skips; versioned `c2` uploads | Small segment wins, validated in the Dec-14 CPU batch | see log |
 | Universal-layout set recycling | 800–1,600 allocations/frame → 57–59; set-0 allocate 0.15 vs 0.24–0.25 µs/draw | `SSBU_VK_SETRECYCLE=0` |
 | Cross-batch sampler memo | Misses 0.50 → 0.10/draw; textures −13%, total prep −4% | `SSBU_VK_RESMEMO_XB=0` |

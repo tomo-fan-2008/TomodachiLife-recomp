@@ -654,6 +654,26 @@ the path itself already has the bounds gate, the kept index binary search and th
 Verdict: the buffers segment is at diminishing returns for exact-repeat tricks; what remains is data
 copying and one cache line per range, both inherent. No code change.
 
+## 2026-12-15 (6) — bindless-scan id-bounds prefilter (`SSBU_VK_BLID`); blocked bloom tried and dropped
+
+`bx_scan`'s `bl_scan` segment read 0.15 µs/draw (median) at only ~0.006 calls/draw — each call scans
+thousands of constant-buffer words against the bindless bloom filter (three random accesses into 512 KB
+per word). A handle is `tex id | sampler id << 20`, so `nvn_front_bl_scan` now maintains the table's exact
+max tex/sampler id (updated at the only two table writers, `bl_note`'s insert and `bl_evict`'s compaction,
+read under the shared lock with the table it scans) and rejects out-of-bounds words with two compares
+before the bloom test. Bounds on the island: tex ≤ 33023, sampler ≤ ~545; ~30% of scanned words are
+rejected. Membership stays exact — in-bounds words still go through the bloom and `bl_find`.
+
+Same-run A/B (`SSBU_VK_BLID=2`, per-word cost from the segment total over words scanned):
+`game_20261215_112107.log` 3.49 → 3.13 ns/word (−10%, block medians 4.53 → 4.18);
+`game_20261215_113047.log` 5.48 → 4.49 ns/word (−18%). Absolute per-word cost drifted ~50% between the two
+runs (words/call ~18k vs ~8–14k — different scene mix), which is why the within-run ratio is the evidence:
+a ~0.02–0.04 µs/draw segment win. A blocked-bloom variant (all three probes in one 64-byte block, one
+cache line per word) was tried the same day; its expected effect was smaller than that cross-run drift, so
+it was inconclusive and reverted — the bloom layout is unchanged. Validation: BDLOG run
+`game_20261215_113436.log` fresh `bd_3574.bmp`/`in5390_0.bmp` mean (182.4, 158.2, 90.5), 0.00% pure-blue;
+GL smoke `game_20261215_113901.log` exit 0, no GL errors.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS

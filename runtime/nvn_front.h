@@ -175,6 +175,8 @@ void nvn_front_rt_note(Tex *t);                                             /* V
 Tex *nvn_front_alias_newest(Tex *t, long long after, int same_rw);
 int nvn_front_alias_takers(Tex *t, Tex **to, int max);
 void nvn_front_bl_scan(const uint32_t *w, size_t n, uint32_t *out, int *nout, int max);      /* Vulkan, TEX.B candidates */
+uint64_t nvn_front_bl_id_rej(void);          /* DRAWPROF: words bl_scan's id bounds rejected since the last call (resets) */
+void nvn_front_bl_maxid(uint32_t *tid, uint32_t *sid);   /* the bindless table's exact tex/sampler id bounds */
 uint64_t nvn_front_bl_ins_seq(void);          /* bindless inserts so far (bx_scan memo validation) */
 uint64_t nvn_front_bl_evict_gen(void);        /* bumped when the bindless table is rebuilt (eviction) */
 size_t nvn_front_tex_land(Tex *t, int level, int layer, const void *lin);    /* Vulkan, issue #12: GPU texels back into guest memory */
