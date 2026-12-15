@@ -26,9 +26,10 @@ typedef struct {
     const char *in_import;       /* name of the host import currently executing on this context, or NULL */
     uint64_t import_from;        /* guest return address of that import call */
     uint64_t ex_val2;            /* exclusive monitor, LDXP of two X registers: the second (high) doubleword. */
-    uint64_t ex_seq;             /* version stripe of ex_addr at the LDXR/LDXP (issue #65: the ABA guard below). Last
-                                  * field on purpose: the offsets of the fields above stay those code built with the
-                                  * older Ctx uses. */
+    uint64_t ex_seq;             /* version stripe of ex_addr at the LDXR/LDXP (issue #65: the ABA guard below). */
+    uint64_t ex_watch;           /* 1 while this context holds a watcher registration on ex_addr's stripe (the
+                                  * ex_bump gate below). Last field on purpose: the offsets of the fields above stay
+                                  * those code built with the older Ctx uses. */
 } Ctx;
 
 void call_indirect(Ctx *c, uint64_t addr);
@@ -62,8 +63,8 @@ static inline void r1m(uint64_t a) {
 /* Exclusive-monitor version stripes (issue #65). The old STXR was a value compare-and-swap: if another thread (or a
  * plain store) changed the location and changed it back between LDXR and STXR, the CAS still matched and the store
  * went through on a stale reservation - the classic ABA breakage of lock-free code. Real monitors are cleared by
- * intervening writes. So every guest store bumps a per-stripe version counter BEFORE writing, and LDXR/LDXP snapshot
- * the counter (the lifter emits `c->ex_seq = ex_seq_at(a)`); STXR/STXP then fail if the stripe moved, whatever the
+ * intervening writes. So guest stores bump a per-stripe version counter BEFORE writing (gated on a live reservation,
+ * see ex_bump below), and LDXR/LDXP snapshot the counter (the lifter emits `c->ex_seq = ex_reserve(c, a)`); STXR/STXP then fail if the stripe moved, whatever the
  * value. A false failure is always legal on ARM (guest loops retry); a false success is the bug. Residual race,
  * accepted: the seq read and the CAS are not atomic together, so a writer that bumps, writes, restores and writes
  * again entirely inside that window can still slip through - the window is a few instructions and the guest's own
@@ -78,8 +79,44 @@ static inline void r1m(uint64_t a) {
 #define EX_SEQ_STRIPES 1024
 extern uint64_t *ex_seq_tab;
 static inline uint64_t *ex_seq_slot(uint64_t a) { return ex_seq_tab ? &ex_seq_tab[((a >> 4) & (EX_SEQ_STRIPES - 1)) * 8] : NULL; }
-static inline void ex_bump(uint64_t a) { uint64_t *s = ex_seq_slot(a); if (s) __atomic_fetch_add(s, 1, __ATOMIC_ACQ_REL); }
-static inline uint64_t ex_seq_at(uint64_t a) { uint64_t *s = ex_seq_slot(a); return s ? __atomic_load_n(s, __ATOMIC_ACQUIRE) : 0; }
+/* Watcher gate (perf, 2026-12-15): bumping on EVERY guest store with a locked fetch-add cost a large slice of the
+ * frame budget in busy scenes (thousands of stores per frame, cross-core ping-pong on the 1024 stripes). A bump only
+ * matters while some thread actually holds a reservation on that stripe's addresses, so s[1] counts live LDXR
+ * reservations per stripe: wr* do a relaxed load of s[1] and pay the locked bump only when it is non-zero (the common
+ * case is a plain load hitting a Shared line). LDXR registers (ex_reserve, emitted by the lifters; ex_seq_at kept for
+ * already-lifted code, which registers too but cannot deregister a superseded reservation - a leaked count only makes
+ * that stripe bump eagerly, also legal), STXR deregisters exactly once on a matched attempt, CLREX deregisters and
+ * clears. The gate widens the accepted residual race by one window of the same kind: a store that loaded s[1] == 0
+ * just before an LDXR registered, and whose write lands after that LDXR read its value, does not bump - the value CAS
+ * still catches a single intervening write; only a full ABA round-trip whose writes all raced the registration slips
+ * through, in the same few-instructions class as the seq/CAS window above. A reservation abandoned without STXR/CLREX
+ * (thread exit) leaks its count: that stripe bumps forever after, costing retries, never correctness. */
+static inline void ex_bump(uint64_t a) { uint64_t *s = ex_seq_slot(a); if (s && __atomic_load_n(&s[1], __ATOMIC_RELAXED)) __atomic_fetch_add(s, 1, __ATOMIC_ACQ_REL); }
+static inline void ex_watch_add(const uint64_t *s, uint64_t d) { __atomic_fetch_add((uint64_t *)(void *)s, d, __ATOMIC_ACQ_REL); }
+static inline uint64_t ex_seq_at(uint64_t a) {                                        /* legacy lifts: registers, snapshots */
+    uint64_t *s = ex_seq_slot(a);
+    if (!s) return 0;
+    ex_watch_add(&s[1], 1);
+    return __atomic_load_n(s, __ATOMIC_ACQUIRE);
+}
+static inline uint64_t ex_seq_now(uint64_t a) { uint64_t *s = ex_seq_slot(a); return s ? __atomic_load_n(s, __ATOMIC_ACQUIRE) : 0; }   /* plain snapshot, no registration (the STXR check) */
+static inline uint64_t ex_reserve(Ctx *c, uint64_t a) {                                /* LDXR/LDXP: deregister the superseded reservation, register this one, snapshot */
+    if (!ex_seq_tab) { c->ex_watch = 0; return 0; }
+    if (c->ex_watch) { uint64_t *o = ex_seq_slot(c->ex_addr); if (o) ex_watch_add(&o[1], (uint64_t)-1); }
+    uint64_t *s = ex_seq_slot(a);
+    __atomic_fetch_add(&s[1], 1, __ATOMIC_ACQ_REL);
+    c->ex_watch = 1;
+    return __atomic_load_n(s, __ATOMIC_ACQUIRE);
+}
+static inline void ex_release(Ctx *c, uint64_t a) {                                   /* matched STXR/STXP attempt: balance the registration (also the legacy ex_seq_at one) */
+    if (ex_seq_tab) { uint64_t *s = ex_seq_slot(a); if (s) ex_watch_add(&s[1], (uint64_t)-1); }
+    c->ex_watch = 0;
+}
+static inline void ex_clear(Ctx *c) {                                                 /* CLREX: abandon the reservation */
+    if (c->ex_watch && ex_seq_tab) { uint64_t *o = ex_seq_slot(c->ex_addr); if (o) ex_watch_add(&o[1], (uint64_t)-1); }
+    c->ex_watch = 0;
+    c->ex_addr = ~0ull;
+}
 static inline void ex_bump_span(uint64_t a, uint64_t n) {           /* bump the first and last stripe a range touches */
     if (!n || !ex_seq_tab) return;
     ex_bump(a);
@@ -122,14 +159,16 @@ void stx_diag(Ctx *c, uint64_t a, uint64_t expected, uint64_t seen, uint64_t v, 
         if (c->ex_addr != a) { stx_diag(c, a, 0, 0, v, -bits); return 1; } \
         c->ex_addr = ~0ull; \
         R1M(a, bits / 8); \
-        if (ex_seq_tab && c->ex_seq != ex_seq_at(a)) { \
+        if (ex_seq_tab && c->ex_seq != ex_seq_now(a)) { \
             uint##bits##_t seen; memcpy(&seen, (void *)(uintptr_t)a, sizeof seen); \
             stx_diag(c, a, c->ex_val, seen, v, -bits); \
+            ex_release(c, a); \
             return 1; \
         } \
-        if (__sync_bool_compare_and_swap((uint##bits##_t *)(uintptr_t)a, (uint##bits##_t)c->ex_val, v)) { ex_bump_span(a, bits / 8); c->ex_fail = 0; return 0; } \
+        if (__sync_bool_compare_and_swap((uint##bits##_t *)(uintptr_t)a, (uint##bits##_t)c->ex_val, v)) { ex_bump_span(a, bits / 8); ex_release(c, a); c->ex_fail = 0; return 0; } \
         uint##bits##_t seen; memcpy(&seen, (void *)(uintptr_t)a, sizeof seen); \
         stx_diag(c, a, c->ex_val, seen, v, bits); \
+        ex_release(c, a); \
         return 1; \
     }
 DEF_STX(8) DEF_STX(16) DEF_STX(32) DEF_STX(64)
@@ -141,15 +180,17 @@ __attribute__((target("cx16"))) static inline uint32_t stxp64(Ctx *c, uint64_t a
     if (c->ex_addr != a) { stx_diag(c, a, 0, 0, lo, -128); return 1; }
     c->ex_addr = ~0ull;
     R1M(a, 16);
-    if (ex_seq_tab && c->ex_seq != ex_seq_at(a)) {          /* issue #65: ABA guard, as in DEF_STX */
+    if (ex_seq_tab && c->ex_seq != ex_seq_now(a)) {          /* issue #65: ABA guard, as in DEF_STX */
         uint64_t seen; memcpy(&seen, (void *)(uintptr_t)a, sizeof seen);
         stx_diag(c, a, c->ex_val, seen, lo, -128);
+        ex_release(c, a);
         return 1;
     }
     unsigned __int128 expected = ((unsigned __int128)c->ex_val2 << 64) | c->ex_val, v = ((unsigned __int128)hi << 64) | lo;
-    if (__sync_bool_compare_and_swap((unsigned __int128 *)(uintptr_t)a, expected, v)) { ex_bump_span(a, 16); c->ex_fail = 0; return 0; }
+    if (__sync_bool_compare_and_swap((unsigned __int128 *)(uintptr_t)a, expected, v)) { ex_bump_span(a, 16); ex_release(c, a); c->ex_fail = 0; return 0; }
     uint64_t seen; memcpy(&seen, (void *)(uintptr_t)a, sizeof seen);
     stx_diag(c, a, c->ex_val, seen, lo, 128);
+    ex_release(c, a);
     return 1;
 }
 
