@@ -76,7 +76,7 @@
 #endif
 
 #define MAX_ENGINES 256
-#define MAX_FONTS 32
+#define MAX_FONTS 128   /* generous, and not a console limit the game can see (LoadFont returns no index, SetFont is by name): zh-Hans loads the zh-cn org+ext collections on top of the usual ones and passed 32 at once (issue #68) */
 #define MAX_FONTDATA 64
 #define METRICS_SIZE 0x93c
 #define GLYPH_HEADER 0x28
@@ -1086,11 +1086,15 @@ static void fe_LoadFont(Ctx *c) {
     char *out = (char *)HOST(A1);
     size_t room = (size_t)(uint32_t)A4;
     if (!A2) { e->error = ERR_FONT_NOT_FOUND; RET(e->error); return; }
-    if (e->count == MAX_FONTS) { printf("nn::fontll: more than %d fonts in one engine\n", MAX_FONTS); report_and_exit(3); }
     EnterCriticalSection(&g_lock);
     FontData *fd = font_data(data, (uint32_t)A3);
     LeaveCriticalSection(&g_lock);
     if (!fd) { printf("nn::fontll: LoadFont: not a usable font file at %p\n", (void *)data); e->error = ERR_FONT_NOT_FOUND; RET(e->error); return; }
+    for (int i = 0; i < e->count; i++) if (e->fonts[i].fd == fd) {   /* the same face loaded again (each font collection loads its faces into the engine): it only ever was found by name, so it takes no second slot -- zh-Hans passed 32 this way and the process died (issue #68) */
+        if (out) { size_t r = room; if (r == 0 || r > sizeof e->fonts[i].name) r = sizeof e->fonts[i].name; memcpy(out, e->fonts[i].name, r - 1); out[r - 1] = 0; }
+        e->error = 0; RET(0); return;
+    }
+    if (e->count == MAX_FONTS) { printf("nn::fontll: more than %d fonts in one engine: \"%s\" refused (the engine keeps the ones it has)\n", MAX_FONTS, fd->name); e->error = ERR_FONT_NOT_FOUND; RET(e->error); return; }   /* fail soft, never end the process over a font table */
     Font *f = &e->fonts[e->count];
     f->fd = fd;
     snprintf(f->name, sizeof f->name, "%s", fd->name);
