@@ -629,10 +629,19 @@ static VkFormat tex_vkfmt(int nf, int *expand, int *decode) {
     static int d24 = -1, d24s8;
     static uint8_t astc_ok[28];                    /* per ASTC format (14 block sizes x UNORM/SRGB): the feature flag alone was trusted (issue #77) */
     if (d24 < 0) { d24 = fmt_supported(VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT); d24s8 = fmt_supported(VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
-        if (D.f2.features.textureCompressionASTC_LDR != 0 && !getenv("SSBU_VK_NO_ASTC")) {
-            int bad = 0;
-            for (int i = 0; i < 28; i++) { astc_ok[i] = (uint8_t)fmt_supported((VkFormat)(VK_FORMAT_ASTC_4x4_UNORM_BLOCK + i), VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT); if (!astc_ok[i]) bad++; }
-            printf("nvn_vk: ASTC formats: %d of 28 not usable as sampled images here (those decode to RGBA8 instead)\n", bad);
+        {   /* Issue #77: on Intel, ASTC feature flags are set but whole textures decode to flat/wrong texels (magenta/
+             * green/blue bands over the island, black silhouettes on a UHD 620) - a properties probe cannot see
+             * that, only a content probe could. Until one exists, Intel decodes ASTC like the no-ASTC path below
+             * (GPU decode by default, SSBU_VK_GPU_ASTC=0 software); SSBU_VK_NO_ASTC=0 opts back into native sampling,
+             * =1 forces the decode on any GPU. */
+            const char *na = getenv("SSBU_VK_NO_ASTC");
+            int no_astc = na && na[0] ? atoi(na) != 0 : V.props.vendorID == 0x8086;
+            if (D.f2.features.textureCompressionASTC_LDR != 0 && !no_astc) {
+                int bad = 0;
+                for (int i = 0; i < 28; i++) { astc_ok[i] = (uint8_t)fmt_supported((VkFormat)(VK_FORMAT_ASTC_4x4_UNORM_BLOCK + i), VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT); if (!astc_ok[i]) bad++; }
+                printf("nvn_vk: ASTC formats: %d of 28 not usable as sampled images here (those decode to RGBA8 instead)\n", bad);
+            } else if (D.f2.features.textureCompressionASTC_LDR != 0 && V.props.vendorID == 0x8086 && !(na && na[0]))
+                printf("nvn_vk: Intel GPU: ASTC textures decode to RGBA8 instead of being sampled natively (issue #77; SSBU_VK_NO_ASTC=0: native ASTC)\n");
         }
         if (getenv("SSBU_VK_TEST") && (atoi(getenv("SSBU_VK_TEST")) & 8)) { d24 = d24s8 = 0; printf("nvn_vk: TEST (SSBU_VK_TEST bit 8): 24-bit depth formats not used: D32_SFLOAT / D32_SFLOAT_S8 as on a GPU without them\n"); } }      /* session 14: the missing stage pieces on NVIDIA only */
     *expand = 0; *decode = 0;
@@ -1027,6 +1036,7 @@ static void vt_put(Tex *t, int level, int layer, int w, int h, int d, const void
     VTex *vt = g_put_vt;
     uint8_t *tmp = NULL;
     if (level >= vt->levels) return;
+    vt->shadow_ok = 0;                   /* a guest upload lands in vt here: any sampled-while-bound copy of it is stale (issue #41; also covers the rs_upload/vt_layout copies below) */
     if (vt->decode == 3) {                         /* ASTC blocks for astc_decode_vk.comp, in one piece of the ring (a wrap first decodes what is queued) */
         static const uint8_t k_bw[14] = {4, 5, 5, 6, 6, 8, 8, 8, 10, 10, 10, 10, 12, 12}, k_bh[14] = {4, 4, 5, 5, 6, 5, 6, 8, 5, 6, 8, 10, 10, 12};
         const int bi = (t->b.format - 0x79) % 14, bw = bi >= 0 && bi < 14 ? k_bw[bi] : 4, bh = bi >= 0 && bi < 14 ? k_bh[bi] : 4;
@@ -1541,6 +1551,7 @@ static int alias_copy(Tex *from, Tex *to) {          /* every level and layer of
     pass_end(); cmd_begin();
     vt_layout(s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); vt_layout(d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdCopyImage(R.cmd, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)n, rg);
+    d->shadow_ok = 0;                    /* the destination's texels just changed: its sampled-while-bound copy is stale (issue #41) */
     to->gpu_written = 1; g_alias_copies++;
     if (bdlog_on() && (bd_tex(from) || bd_tex(to))) printf("bdlog: frame %lld alias_copy %llx(rt%lld) -> %llx %dx%d fmt0x%x\n", (long long)nvn_front_frame_next(), (unsigned long long)from->guest, from->rt_tick, (unsigned long long)to->guest, to->b.width, to->b.height, (int)to->b.format);
     return 1;
@@ -2297,6 +2308,7 @@ static void bc_rt_flush(void) {      /* (the pass has ended) the scratches' texe
         VTex *vt = g_bcpend[i].vt, *sh = g_bcpend[i].sh;
         int level = g_bcpend[i].level, layer = g_bcpend[i].layer;
         if (vt->magic != 0x56544558 || (uint64_t)sh->w * (uint64_t)sh->h * (uint64_t)g_bcpend[i].bpb > BCBUF_SIZE) continue;
+        vt->shadow_ok = 0;               /* the scratch's texels land in vt below: any sampled-while-bound copy of it is stale (issue #41) */
         if (!g_bcbuf) g_bcbuf = vbuf_new(BCBUF_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_bcbuf_mem);
         vt_layout(sh, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -2329,15 +2341,20 @@ static void bc_rt_flush(void) {      /* (the pass has ended) the scratches' texe
  * attachment instead. The scratch matches the first slot's format, size, layers and samples, so the pipeline built
  * for the guest's target list still validates; its texels are thrown away. One scratch per size, and never two in
  * one pass (the generation marks the ones this pass has taken). */
-static struct { VkFormat fmt; int w, h, layers, samples; unsigned gen; VTex *vt; } g_discard[64];
-static int g_discard_n;
+static struct { VkFormat fmt; int w, h, layers, samples; unsigned gen; VTex *vt; } *g_discard;   /* grows: a fixed pool that runs out silently rebinds the duplicate (issues #29/#34) */
+static int g_discard_n, g_discard_cap;
 static unsigned g_discard_gen;
 static VTex *discard_image(VkFormat fmt, int w, int h, int layers, int samples) {
     for (int i = 0; i < g_discard_n; i++) if (g_discard[i].fmt == fmt && g_discard[i].w == w && g_discard[i].h == h && g_discard[i].layers == layers && g_discard[i].samples == samples && g_discard[i].gen != g_discard_gen) {
         g_discard[i].gen = g_discard_gen;
         return g_discard[i].vt;
     }
-    if (g_discard_n == 64) return NULL;
+    if (g_discard_n == g_discard_cap) {
+        int nc = g_discard_cap ? g_discard_cap * 2 : 64;
+        void *p = realloc(g_discard, (size_t)nc * sizeof *g_discard);
+        if (!p) { static int nfail; if (nfail++ < 5) printf("nvn_vk: duplicate-target discard pool: cannot grow to %d scratches; the repeat binds as before\n", nc); return NULL; }
+        g_discard = p; g_discard_cap = nc;
+    }
     VTex *vt = calloc(1, sizeof *vt);
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -2433,7 +2450,7 @@ static int pass_begin(void) {
                     { static int dlog; if (dlog++ < 20) printf("nvn_vk: colour target %d repeats %d (%dx%d format 0x%x level %d layer %d): its output is discarded\n", i, dup, t->b.width, t->b.height, (int)t->b.format, level, lay); }
                     PB_ADD(DPP_PB_VIEW);
                     continue;
-                }   /* no scratch of this size left: bind the repeat as before */
+                }   /* no scratch available: bind the repeat as before (logged in discard_image; issues #29/#34) */
             }
         }
         VTex *bc = bc_rt(&R.col[i], vt);
@@ -2723,11 +2740,12 @@ static int depth_copy_on(void) {
 }
 /* 2026-11-05, Intel Iris Xe (issue #41): speckles along a Mii's hair. The Mii passes sample the colour target they draw into (blue: a
  * mask they discard on), and in GENERAL layout what that reads is the driver's business; NVIDIA's gives the right values. With
- * colour_copy_on() (Intel by default; SSBU_VK_COLORCOPY=1 / 0 forces it) such a draw at level 0 samples a copy, as OpenGL's
+ * colour_copy_on() (Intel by default; SSBU_VK_COLORCOPY=1 / 0 forces it) such a draw samples a copy, as OpenGL's
  * feedback_guard does: before each draw into one target (the refraction pass reads texels it writes). For several
  * targets the copy used to be taken once, trusting the draw to write its sampled texels back unchanged — it does not
  * always, and the stale copy is what speckled the hair (issue #41, still seen on 1.0.3): the copy is now retaken
- * before every such draw, on Intel only the default. Mip chains (level n from
+ * before every such draw, on Intel only the default (later narrowed to the bound level the sampler reads, #41
+ * follow-up: a pass bound above level 0 was left sampling the bound image in place). Mip chains (level n from
  * the ones below) read other texels: left as they are. */
 static int g_ccopy = -1, g_cc_used;
 static int colour_copy_on(void) {
@@ -2781,7 +2799,13 @@ static VTex *depth_shadow(VTex *vt) {                  /* the copy of target vt 
     return sh;
 }
 /* The image view and sampler of one declared sampler of stage s. May end the pass (upload, layout change). */
-static int bound_at_level0(const Tex *t) { for (int k = 0; k < R.ncol; k++) if (R.col[k].tex == t && !target_level(&R.col[k])) return 1; return 0; }
+/* The mip level t is bound at as a colour target, or -1. Issue #41: the sampled-while-bound copy below used to
+ * require level 0, so a pass bound at a higher level (the hair/refraction pass may be one) fell through to sampling
+ * the bound image in place in GENERAL layout - undefined values on Intel, the speckle mechanism. The copy takes
+ * every level (depth_shadow), so any bound level whose texels the sampler actually reads (checked at the call
+ * site against the sampler view's range) can take the copy instead; draws reading other levels of the texture
+ * (mip chains) keep sampling in place. */
+static int bound_colour_level(const Tex *t) { for (int k = 0; k < R.ncol; k++) if (R.col[k].tex == t) return target_level(&R.col[k]); return -1; }
 static uint32_t g_bx[6][MX_BX];                     /* TEX.B on Vulkan: the candidate handles of the draw, per stage (0xffffffff = none) */
 static uint32_t g_bx_force;                         /* resolve_sampler of a TEX.B array slot: the candidate's handle */
 static void resolve_sampler(int s, VStage *v, int i);
@@ -3006,10 +3030,12 @@ static void resolve_sampler(int s, VStage *v, int i) {
         int ok = have == dim || (dim == DIM_2D && (have == DIM_2DA || have == DIM_CUBE || have == DIM_CUBEA)) || (dim == DIM_2DA && (have == DIM_2D || have == DIM_CUBE || have == DIM_CUBEA)) ||
                  (dim == DIM_CUBE && have == DIM_CUBEA) || (dim == DIM_CUBEA && have == DIM_CUBE) || (dim == DIM_1D && have == DIM_1DA) || (dim == DIM_1DA && have == DIM_1D) ||
                  ((dim == DIM_CUBE || dim == DIM_CUBEA) && (have == DIM_2DA) && e.nlay >= 6 && vt->w == vt->h);
+        int blvl = bound_colour_level(t);          /* the level this texture is bound at as colour (-1: not bound): issue #41 */
         if (ok && vt->samples == 1 && attached && R.depth.tex == t && vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT && !vt->is3d && have_targets_live() && depth_copy_on()) {
+            vt->shadow_ok = 0;               /* retaken for every such draw, as the colour copy below (issues #29/#34: a feedback draw may write depth it sampled; a once-per-binding copy then goes stale and flickers) */
             VTex *sh = depth_shadow(vt);              /* (AMD render bugs) the copy, not the bound image */
             { VView *vv = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0; if (g_dprof > 0) g_res_out_shadow++;
-        } else if (ok && vt->samples == 1 && attached && vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !vt->is3d && have_targets_live() && colour_copy_on() && bound_at_level0(t)) {
+        } else if (ok && vt->samples == 1 && attached && vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !vt->is3d && have_targets_live() && colour_copy_on() && blvl >= e.lvl0 && blvl < e.lvl0 + e.nlvl) {
             vt->shadow_ok = 0;               /* retaken for every such draw (issue #41): a multi-target feedback draw may write new texels into the target it sampled */
             VTex *sh = depth_shadow(vt);
             g_cc_used = 1;
@@ -4505,6 +4531,7 @@ static int draw_prepare(unsigned prim) {
     DPP_ADD(DPP_TEXT_BX);
     LONG64 texr1 = texw0;
     if (g_dprof > 0) { texr1 = tk(); g_tex_pre_t += texr1 - texw0; }
+    g_cc_used = 0;                       /* this draw's own shadow use only: a compute dispatch's resolve_stage may have left it set, which would skip the post-resolve invalidation below (issue #41 follow-up) */
     resolve_stage(0, vs);
     if (fs) resolve_stage(1, fs);
     DPP_ADD(DPP_TEXT_RES);
@@ -4997,7 +5024,7 @@ static void write_region(Tex *t, const View *vp, const int *r, const void *data,
         for (int z = 0; z < L.nz; z++) for (uint64_t y = 0; y < L.nrows; y++) memcpy(dst + (z * L.nrows + y) * L.rowb, (const uint8_t *)data + z * L.ipitch + y * L.pitch, (size_t)L.rowb);
     }
     pass_end(); cmd_begin();
-    if (vt->rs) { rs_upload(vt, level, layer, off, 0, 0, r[0], r[1], r[3], r[4]); t->gpu_written = 1; t->uploaded = 1; return; }      /* track O (packed data: tight) */
+    if (vt->rs) { rs_upload(vt, level, layer, off, 0, 0, r[0], r[1], r[3], r[4]); vt->shadow_ok = 0; t->gpu_written = 1; t->uploaded = 1; return; }      /* track O (packed data: tight); the upload stales a sampled copy (issue #41) */
     vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy c;
     memset(&c, 0, sizeof c);
@@ -5007,6 +5034,7 @@ static void write_region(Tex *t, const View *vp, const int *r, const void *data,
     c.imageExtent.width = (uint32_t)r[3]; c.imageExtent.height = (uint32_t)r[4]; c.imageExtent.depth = (uint32_t)(vt->is3d ? depth : 1);
     CKPT_OP("copy into a texture (image, x, y, w)", vt->img, c.imageOffset.x, c.imageOffset.y, c.imageExtent.width);
     vkCmdCopyBufferToImage(R.cmd, R.ring, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    vt->shadow_ok = 0;                   /* the region just changed: a sampled-while-bound copy is stale (issue #41) */
     t->gpu_written = 1; t->uploaded = 1;
 }
 static void copy_buf_tex(const Cmd *m) {
@@ -5501,6 +5529,7 @@ static void exec(const Cmd *m, int depth) {
     }
     case OP_CLEARDS: {
         if (!R.have_targets || R.render_off || !R.depth.tex || !((a[0] & 1) || (uint32_t)a[2])) break;
+        if (R.depth.tex->vk) ((VTex *)R.depth.tex->vk)->shadow_ok = 0;   /* as OP_CLEARCOLOR above: a sampled copy of the depth must be retaken (issues #29/#34) */
         if (!pass_begin()) break;
         VTex *vt = R.depth.tex->vk;
         VkClearAttachment ca;
@@ -5628,6 +5657,7 @@ static void exec(const Cmd *m, int depth) {
         memcpy(&cv, blob + 48, 16);
         CKPT_OP("clear of a texture (image, level, layer)", vt->img, sr.baseMipLevel, sr.baseArrayLayer, 0);
         vkCmdClearColorImage(R.cmd, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &sr);
+        vt->shadow_ok = 0;               /* the clear changed the texels: a sampled-while-bound copy is stale (issue #41) */
         t->gpu_written = 1; t->uploaded = 1;
         break;
     }
