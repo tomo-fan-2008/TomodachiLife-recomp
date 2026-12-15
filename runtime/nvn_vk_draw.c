@@ -4243,6 +4243,18 @@ static uint32_t g_vi_nb, g_vi_na;
 static VkCommandBuffer g_vi_cmd;
 static uint64_t g_vi_epoch;
 static int g_vi_valid;
+/* Vertex-input description cache (SSBU_VK_VIDCACHE): the bd/ad arrays built for the last draw, with the raw inputs
+ * they were built from (vattr, supplied-stream mask, per-stream stride/divisor, ints/sints) and the stream<-binding
+ * map, so a draw with identical inputs reuses the descriptions and only regathers vb/vo (ring offsets change per
+ * draw). Exact compares only: a mismatch rebuilds. Mirrors the g_vi_* repeat-bind skip below, but saves the build
+ * itself (16 attribute format lookups and memsets) rather than the send. */
+static VkVertexInputBindingDescription2EXT g_vid_bd[17];
+static VkVertexInputAttributeDescription2EXT g_vid_ad[16];
+static uint32_t g_vid_vattr[16];
+static struct { uint32_t stride, divisor; } g_vid_vstream[16];
+static uint32_t g_vid_stream[17];   /* per binding: the stream it came from, 16 = the constant (0,0,0,1) binding */
+static uint32_t g_vid_nattr, g_vid_ints, g_vid_sints, g_vid_nb, g_vid_na, g_vid_supplied;
+static int g_vid_valid;
 static VkDescriptorSet g_b0_set;
 static VkDescriptorSetLayout g_b0_dl;
 static VkPipelineLayout g_b0_layout;
@@ -4472,7 +4484,24 @@ static int draw_prepare(unsigned prim) {
         VkVertexInputAttributeDescription2EXT ad[16];
         VkBuffer vb[17];
         VkDeviceSize vo[17];
-        uint32_t nb = 0, na = 0, bmap[32], need_const = 0;
+        uint32_t nb = 0, na = 0, bmap[32], need_const = 0, bind_stream[17];
+        /* SSBU_VK_VIDCACHE (default on, =0: rebuild every draw, as before; =2: in-run A/B): reuse the last draw's
+         * bd/ad when every input they depend on is unchanged (vattr, which streams are supplied, their
+         * stride/divisor, ints/sints). vb/vo are still regathered below from this draw's ring offsets, and the
+         * g_vi_* repeat-bind skip after the build sees identical arrays either way. */
+        static int vidcache = -1;
+        if (vidcache < 0) { const char *e = getenv("SSBU_VK_VIDCACHE"); vidcache = e ? atoi(e) : 1; }
+        const int use_vidc = vidcache == 1 || (vidcache == 2 && !((nvn_front_frame_next() / 300) & 1));
+        uint32_t supplied = 0;
+        for (int s = 0; s < 16; s++) if (voff[s] != ~0ull) supplied |= 1u << s;
+        const int na16 = R.nattr < 0 ? 0 : R.nattr > 16 ? 16 : R.nattr;
+        const int vid_hit = use_vidc && g_vid_valid && g_vid_nattr == (uint32_t)R.nattr && g_vid_ints == ints && g_vid_sints == sints && g_vid_supplied == supplied &&
+                            !memcmp(g_vid_vattr, R.vattr, sizeof(uint32_t) * (size_t)na16) && !memcmp(g_vid_vstream, R.vstream, sizeof g_vid_vstream);
+        if (vid_hit) {
+            nb = g_vid_nb; na = g_vid_na;
+            memcpy(bd, g_vid_bd, sizeof bd[0] * nb); memcpy(ad, g_vid_ad, sizeof ad[0] * na);
+            for (uint32_t i = 0; i < nb; i++) { uint32_t st = g_vid_stream[i]; if (st == 16) { vb[i] = R.zero; vo[i] = 65536; } else { vb[i] = vbufs[st]; vo[i] = voff[st]; } }
+        } else {
         memset(bmap, 0xff, sizeof bmap);
         for (int i = 0; i < 16; i++) {
             uint32_t a = i < R.nattr ? R.vattr[i] : 0;
@@ -4492,7 +4521,7 @@ static int draw_prepare(unsigned prim) {
                     memset(&bd[nb], 0, sizeof bd[nb]);
                     bd[nb].sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT; bd[nb].binding = nb; bd[nb].stride = R.vstream[stream].stride;
                     bd[nb].inputRate = R.vstream[stream].divisor ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX; bd[nb].divisor = R.vstream[stream].divisor ? R.vstream[stream].divisor : 1;
-                    vb[nb] = vbufs[stream]; vo[nb] = voff[stream]; nb++;
+                    vb[nb] = vbufs[stream]; vo[nb] = voff[stream]; bind_stream[nb] = (uint32_t)stream; nb++;
                 }
                 ad[na].binding = bmap[stream]; ad[na].format = f; ad[na].offset = a >> 14; na++;
             } else if (vs->dep >> i & 1 || 1) {       /* not supplied: (0, 0, 0, 1), as OpenGL's current attribute value; integer inputs take the integer copy */
@@ -4504,11 +4533,27 @@ static int draw_prepare(unsigned prim) {
             memset(&bd[nb], 0, sizeof bd[nb]);
             bd[nb].sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT; bd[nb].binding = nb; bd[nb].stride = 0; bd[nb].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE; bd[nb].divisor = 1;
             for (uint32_t i = 0; i < na; i++) if (ad[i].binding == 16) ad[i].binding = nb;
-            vb[nb] = R.zero; vo[nb] = 65536; nb++;
+            vb[nb] = R.zero; vo[nb] = 65536; bind_stream[nb] = 16; nb++;
         }
-        {   /* the same descriptions and buffers as the draw before, in this command buffer: not sent again */
-            const int vi_same = fast && g_vi_valid && !R.vi_dirty && g_vi_cmd == R.cmd && g_vi_epoch == g_cmd_epoch && g_vi_nb == nb && g_vi_na == na &&
-                                !memcmp(g_vi_bd, bd, sizeof bd[0] * nb) && !memcmp(g_vi_ad, ad, sizeof ad[0] * na) &&
+        if (use_vidc) {   /* snapshot for the next identical draw */
+            memset(g_vid_vattr, 0, sizeof g_vid_vattr);
+            for (int i = 0; i < na16; i++) g_vid_vattr[i] = R.vattr[i];
+            memcpy(g_vid_vstream, R.vstream, sizeof g_vid_vstream);
+            memcpy(g_vid_stream, bind_stream, sizeof bind_stream);
+            memcpy(g_vid_bd, bd, sizeof bd[0] * nb); memcpy(g_vid_ad, ad, sizeof ad[0] * na);
+            g_vid_nattr = (uint32_t)R.nattr; g_vid_ints = ints; g_vid_sints = sints; g_vid_nb = nb; g_vid_na = na; g_vid_supplied = supplied; g_vid_valid = 1;
+        }
+        }   /* else (cache miss: the descriptions were rebuilt above) */
+        {   /* the same descriptions and buffers as the draw before, in this command buffer: not sent again.
+             * SSBU_VK_VIDSPLIT (default on, =0: as before; =2: in-run A/B): the descriptions alone repeating is
+             * enough to skip vkCmdSetVertexInputEXT (the only other caller clears g_vi_valid/vi_dirty, and the
+             * guards above are the same ones the combined skip already used); the buffers are still bound. */
+            static int vidsplit = -1;
+            if (vidsplit < 0) { const char *e = getenv("SSBU_VK_VIDSPLIT"); vidsplit = e ? atoi(e) : 1; }
+            const int use_split = vidsplit == 1 || (vidsplit == 2 && !((nvn_front_frame_next() / 300) & 1));
+            const int vi_desc_same = fast && g_vi_valid && !R.vi_dirty && g_vi_cmd == R.cmd && g_vi_epoch == g_cmd_epoch && g_vi_nb == nb && g_vi_na == na &&
+                                    !memcmp(g_vi_bd, bd, sizeof bd[0] * nb) && !memcmp(g_vi_ad, ad, sizeof ad[0] * na);
+            const int vi_same = vi_desc_same &&
                                 !memcmp(g_vi_vb, vb, sizeof vb[0] * nb) && !memcmp(g_vi_vo, vo, sizeof vo[0] * nb);
             if (!vi_same) {
                 if (!D.has_vids) {                         /* MAC2 / V_novids: the layout is the pipeline's (vi_key); only the strides are given here */
@@ -4516,7 +4561,7 @@ static int draw_prepare(unsigned prim) {
                     for (uint32_t i = 0; i < nb; i++) vst[i] = bd[i].stride;
                     if (nb) vkCmdBindVertexBuffers2(R.cmd, 0, nb, vb, vo, NULL, vst);
                 } else {
-                    vkCmdSetVertexInputEXT(R.cmd, nb, bd, na, ad);
+                    if (!use_split || !vi_desc_same) vkCmdSetVertexInputEXT(R.cmd, nb, bd, na, ad);
                     if (nb) vkCmdBindVertexBuffers(R.cmd, 0, nb, vb, vo);
                 }
                 memcpy(g_vi_bd, bd, sizeof bd[0] * nb); memcpy(g_vi_ad, ad, sizeof ad[0] * na);

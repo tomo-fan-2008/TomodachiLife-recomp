@@ -60,7 +60,10 @@ Vulkan busy frames are CPU-bound in preparation, not GPU-bound: draw preparation
   (`game_20261214_125749.log`: buffers 2.07, textures 1.10, descriptors 0.70,
   pass+pipeline 0.49, vertex input 0.19, stages 0.07, push 0.03), down to ~4.0 µs/draw in the
   CBNEG A/B on-windows (`game_20261214_171338.log`). Instrumented numbers carry ~1.7–2.0 µs/draw
-  of profiler overhead, so segment A/Bs — not raw totals — are the evidence.
+  of profiler overhead, so segment A/Bs — not raw totals — are the evidence. The vertex-input
+  segment (~0.2 µs/draw) got two exact-repeat cuts on 2026-12-15 — a description cache keyed on
+  its raw inputs (`SSBU_VK_VIDCACHE`) and a descriptions-only repeat skip (`SSBU_VK_VIDSPLIT`) —
+  worth ~0.04 µs/draw combined in same-run A/Bs; the segment is mostly the buffer bind itself.
 - Why it is still not enough: at 3,000 draws/frame, 60 fps allows 16.7 ms total;
   preparation alone is ~15 ms. The log's own arithmetic: 60 fps at 3,000+ draws needs
   prep ≲2–3 µs/draw, currently ~4–5.

@@ -587,6 +587,38 @@ Noted and rejected the same day: staging the TEX.B bloom filter's three hash tes
 (`SSBU_VK_BLBLOOM2`) measured identically (0.15 vs 0.15 µs/draw, `game_20261215_092202.log`) — the
 compiler had already deferred the hash computations past the first test. Reverted.
 
+## 2026-12-15 (3) — vertex-input description cache and descriptions-only repeat skip (`SSBU_VK_VIDCACHE`, `SSBU_VK_VIDSPLIT`)
+
+Draw segment 4 rebuilt the vertex-input binding/attribute descriptions every draw (16 format lookups and
+memsets), and its repeat-bind skip required the vertex *buffers and offsets* to be identical too — which the
+stream ring almost never gives — so `vkCmdSetVertexInputEXT` was re-sent on nearly every layout repeat.
+Both halves now skip on exact repeats, with the same guards the old skip used (same command buffer and
+recording epoch, no `vi_dirty` disturbance; the only other `vkCmdSetVertexInputEXT` caller, the fullscreen
+helper, clears that validity):
+
+- `SSBU_VK_VIDCACHE` (default on, `=0` rollback, `=2` in-run A/B): the last built `bd`/`ad` arrays are cached
+  with every input they depend on — `vattr`, the supplied-stream mask, a stride/divisor snapshot, `ints`/`sints`
+  — and the stream-to-binding map. A draw with identical inputs reuses the descriptions and only regathers
+  `vb`/`vo` from its own ring offsets; any mismatch rebuilds. (The unsupplied-attribute branch is taken
+  unconditionally — `vs->dep >> i & 1 || 1` — so the stage is not an input.)
+- `SSBU_VK_VIDSPLIT` (default on, `=0` rollback, `=2` in-run A/B): descriptions repeating alone now skip
+  `vkCmdSetVertexInputEXT`; the buffers are still bound. The no-`VK_EXT_vertex_input_dynamic_state` path is
+  unchanged (it sends no descriptions).
+
+Evidence: `SSBU_VK_VIDCACHE=2` (`game_20261215_094517.log`, 153 on / 163 off steady-state blocks): vertex
+input 0.22 vs 0.24 µs/draw medians, paired adjacent-window median −0.02. `SSBU_VK_VIDSPLIT=2` with the
+description cache on in both arms (`game_20261215_095005.log`): 0.20 vs 0.22 medians, paired median −0.02
+(mean −0.004) — the driver call itself is cheap, so the combined saving is ~0.04 µs/draw of the segment and
+total preparation stays within noise. A `SSBU_VK_BDLOG=1` run with both on (`game_20261215_095327.log`)
+dumped healthy full-colour captures (0.00% pure-blue), exit 0, no missing-feature lines; an OpenGL smoke
+run was clean (the change is in the Vulkan draw file only).
+
+Also tested and rejected the same day: a 4-entry MRU front-cache for `ring_put`'s hash probe
+(`SSBU_VK_RINGMRU`), validated exactly like the existing `arlast` fast path. It engaged (0.88 hits/draw vs
+0.00 off) but the paired adjacent-window delta on `ring_put` whole was +0.035 µs/draw median against a
++0.088 µs/draw spurious delta in a control run where the ring was not toggled at all
+(`game_20261215_094010.log`) — probe savings at or below scene-drift noise. Reverted.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS

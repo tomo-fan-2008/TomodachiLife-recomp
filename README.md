@@ -59,7 +59,10 @@ RTX 3070, 1280x720, vsync off) are summarized in [docs/RENDERER_PERFORMANCE_LOG.
   the push-constants segment halved (0.04 to 0.02 us/draw), with total preparation within noise — small,
   targeted cuts, not a headline change. Building the set-0 cache key and write list from the just-built
   buffer list instead of rescanning the stages' bitfields twice (`SSBU_VK_BSET0FAST=0` rollback) saved a
-  further 0.10 us/draw of descriptor preparation in a same-run A/B later that day. Steady-state instrumented preparation remains ~4.0 us/draw in the CBNEG A/B's
+  further 0.10 us/draw of descriptor preparation in a same-run A/B later that day. Caching the vertex-input
+  descriptions keyed on their exact inputs, and skipping a repeat description send when only the vertex
+  buffers changed (`SSBU_VK_VIDCACHE`/`SSBU_VK_VIDSPLIT=0` rollbacks), trimmed a further ~0.04 us/draw in
+  same-run A/Bs. Steady-state instrumented preparation remains ~4.0 us/draw in the CBNEG A/B's
   on-windows. Busy-scene Vulkan remains well below OpenGL and far from 60 fps
   at 3,000+ draws/frame. Remaining targets (`ring_put` streaming, texture resolves, descriptor sets,
   and push descriptors, which need the universal descriptor layout split) are tracked in the plan
