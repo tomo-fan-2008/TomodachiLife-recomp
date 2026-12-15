@@ -619,6 +619,26 @@ Also tested and rejected the same day: a 4-entry MRU front-cache for `ring_put`'
 +0.088 µs/draw spurious delta in a control run where the ring was not toggled at all
 (`game_20261215_094010.log`) — probe savings at or below scene-drift noise. Reverted.
 
+## 2026-12-15 (4) — pass-begin attribution: mostly the driver, no safe cut found
+
+`pass begin` read 0.35–0.45 µs/draw in earlier profiles, so `pass_begin` gained `DRAWPROF` sub-timers
+(only run on draws that actually begin a pass; a local clock, so the per-draw segment is undisturbed and
+the cost with `SSBU_VK_DRAWPROF` off is a few branches per pass). One run
+(`game_20261215_102737.log`, 461 steady-state blocks) attributes it:
+
+- passes begun: ~0.10–0.14 per draw (≈300–420 passes/frame at ~3,000 draws — the game switches targets
+  that often; pass boundaries may not be changed), ~2.3 µs per pass on the draw-measured segment;
+- of the sub-segments (which also count the two non-draw `pass_begin` callers, so they sum above the
+  draw-only segment): the begin-rendering block 0.13–0.15 µs/draw, the pre-loop (`target_layers_of_pure`
+  plus the first `cmd_begin`) 0.07, `vt_get` per target 0.06, layout+view 0.05, alias/rt notes 0.02,
+  the flash-detector/log checks 0.01.
+
+The begin block is `vkCmdBeginRendering` itself — its host tail (`pkey_targets_of`) is trivial — so the
+largest slice is driver work inherent to the pass count. The host slices around it are each ≤0.07 µs/draw,
+and the pre-loop's `eview_of` runs sit next to the layered-pass logic behind the blue-mask fix; shaving
+them was judged not worth the correctness risk for at most ~0.03 µs/draw. No code change beyond the
+timers; the segment is left as measured, for whenever pass-count economics change.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS

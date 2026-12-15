@@ -64,6 +64,9 @@ Vulkan busy frames are CPU-bound in preparation, not GPU-bound: draw preparation
   segment (~0.2 µs/draw) got two exact-repeat cuts on 2026-12-15 — a description cache keyed on
   its raw inputs (`SSBU_VK_VIDCACHE`) and a descriptions-only repeat skip (`SSBU_VK_VIDSPLIT`) —
   worth ~0.04 µs/draw combined in same-run A/Bs; the segment is mostly the buffer bind itself.
+  Pass-begin (~0.25–0.45 µs/draw) was attributed the same day: at ~0.1–0.14 passes/draw its largest
+  slice is `vkCmdBeginRendering` driver work inherent to the game's target-switch rate, with the
+  remaining host slices ≤0.07 µs/draw each — no safe cut found (performance log, 2026-12-15 (4)).
 - Why it is still not enough: at 3,000 draws/frame, 60 fps allows 16.7 ms total;
   preparation alone is ~15 ms. The log's own arithmetic: 60 fps at 3,000+ draws needs
   prep ≲2–3 µs/draw, currently ~4–5.

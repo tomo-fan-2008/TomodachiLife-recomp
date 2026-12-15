@@ -508,8 +508,10 @@ static LONG64 g_dprof_snap, g_dprof_copy, g_dprof_bytes, g_dprof_hits, g_dprof_p
 /* SSBU_VK_DRAWPROF's second line: sub-parts inside draw_prepare's parts (same 20000-draw window). The timers are nested
  * inside the parts' own marks, so they do not double count; a sub-part reads 0 only when its part is 0 too. */
 enum { DPP_TEXT_BX, DPP_TEXT_RES, DPP_BUF_REF, DPP_RING_PUT, DPP_CB_ASM, DPP_PASS_TGT, DPP_PASS_GET, DPP_PASS_BEGIN,
-       DPP_DESC_S0ALLOC, DPP_DESC_S0WRITE, DPP_DESC_S0SEND, DPP_DESC_S1LOOK, DPP_DESC_S1SEND, DPP_VBUF, DPP_N };
-static LONG64 g_dpp[DPP_N], g_dpp_t0;
+       DPP_DESC_S0ALLOC, DPP_DESC_S0WRITE, DPP_DESC_S0SEND, DPP_DESC_S1LOOK, DPP_DESC_S1SEND, DPP_VBUF,
+       DPP_PB_PRE, DPP_PB_VTGET, DPP_PB_ALIAS, DPP_PB_VIEW, DPP_PB_REST, DPP_PB_BEGIN, DPP_N };
+static LONG64 g_dpp[DPP_N], g_dpp_t0, g_pb_passes;   /* g_pb_passes: DRAWPROF count of passes begun (pass_begin's own sub-timers below use a local clock, pb0, so the per-draw DPP_PASS_BEGIN mark is undisturbed) */
+#define PB_ADD(i) do { if (g_dprof > 0) { LONG64 _t = tk(); g_dpp[i] += _t - pb0; pb0 = _t; } } while (0)
 static LONG64 g_dprof_set0, g_dprof_push, g_dprof_nb0[4], g_dprof_smp, g_dprof_smp_hit, g_dprof_bx_cand, g_dprof_bx_scans, g_dprof_bx_skips;
 #define DPP_BEG() do { if (g_dprof > 0) g_dpp_t0 = tk(); } while (0)
 #define DPP_ADD(i) do { if (g_dprof > 0) { LONG64 _t = tk(); g_dpp[i] += _t - g_dpp_t0; g_dpp_t0 = _t; } } while (0)
@@ -2305,6 +2307,7 @@ static int pass_begin(void) {
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
     int w = 0, h = 0;
     if (R.in_pass) return 1;
+    LONG64 pb0 = g_dprof > 0 ? tk() : 0;   /* DRAWPROF sub-split of this pass begin (see PB_ADD) */
     if (g_split < 0) { const char *e = getenv("SSBU_VK_SPLIT"); g_split = e ? atoi(e) : VK_SPLIT_DEFAULT; }
     if (g_split > 0 && R.recording && g_cmd_draws >= g_split) { cmd_submit(NULL, NULL); g_splits++; }      /* round 16: the GPU starts on what is recorded so far (a pass has just ended: nothing is cut in two) */
     /* issue #45: drivers that charge a pool for every descriptor of a layout (Mesa: 61 KB per texture set of the stage libraries' layout) filled 16 pools in one frame. A slot keeps its pools, so this bounds what they hold */
@@ -2336,14 +2339,17 @@ static int pass_begin(void) {
             if (bdlog_on()) { static int nl; Tex *c0 = R.ncol ? R.col[0].tex : NULL; if (nl++ < 20) { View *tv = R.ncol ? &R.col[0].view : NULL; printf("bdlog: layered pass: %d layers, first target %p %dx%dx%d format 0x%x tg%d vset%x lvl%d+%d lay%d+%d, %d colour, depth %d\n", want, c0 ? (void *)c0->mem : NULL, c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? c0->b.depth : 0, c0 ? (int)c0->b.format : 0, c0 ? (int)c0->b.target : 0, tv ? (int)tv->set : 0, tv ? (int)tv->lvl0 : 0, tv ? (int)tv->nlvl : 0, tv ? (int)tv->lay0 : 0, tv ? (int)tv->nlay : 0, R.ncol, R.depth.tex && !R.depth.tex->dead); fflush(stdout); } }
         }
     }
+    PB_ADD(DPP_PB_PRE);
     memset(ca, 0, sizeof ca); memset(&da, 0, sizeof da);
     for (int i = 0; i < R.ncol; i++) {
         Tex *t = R.col[i].tex;
         ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO; ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (!t || t->dead) continue;
         VTex *vt = vt_get(t);
+        PB_ADD(DPP_PB_VTGET);
         if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { nvn_vk_missing("a depth format bound as colour target"); continue; }
         alias_pull_vk(t); nvn_front_rt_note(t); rt_note_cpu_read_vk(t, target_level(&R.col[i]));
+        PB_ADD(DPP_PB_ALIAS);
         t->gpu_written = 1;
         if (bdlog_on() && bd_tex(t)) { static LONG64 bf = -1; static Tex *bt; LONG64 bf_now = nvn_front_frame_next(); if (bf_now != bf || bt != t) { bf = bf_now; bt = t; printf("bdlog: frame %lld pass target%d mem %p guest %llx level %d rt %lld\n", (long long)bf_now, i, (void *)t->mem, (unsigned long long)t->guest, target_level(&R.col[i]), t->rt_tick); if (t == g_bd_fresh && bf_now > 2500 && bf_now - g_bd_fresh_frame < 30) { g_bd_dump = t; if (!g_flk_log) { CreateDirectoryA("flicker", NULL); printf("bdlog: frame %lld fresh-capture draw log on%c", (long long)bf_now, 10); fflush(stdout); g_flk_log = 3; } } } }
         if (bdlog_on() && t->b.format == 0x25 && t->b.width == 240 && t->b.height == 135 && nvn_front_frame_next() > 2500) { static int thumb_done; if (!thumb_done) { thumb_done = 1; g_thumb_tex = t; CreateDirectoryA("flicker", NULL); printf("bdlog: frame %lld thumbnail writer pass mem %p guest %llx: draw log on%c", (long long)nvn_front_frame_next(), (void *)t->mem, (unsigned long long)t->guest, 10); fflush(stdout); if (!g_flk_log) g_flk_log = 2; } }
@@ -2352,15 +2358,19 @@ static int pass_begin(void) {
             vt_layout(bc, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             ca[i].imageView = bc->views->view; ca[i].imageLayout = bc->layout;
             if (!w) { w = bc->w; h = bc->h; }
+            PB_ADD(DPP_PB_VIEW);
             continue;
         }
         vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         ca[i].imageView = target_view(&R.col[i], vt); ca[i].imageLayout = vt->layout;
         if (!w) { w = lvl_(vt->w, target_level(&R.col[i])); h = lvl_(vt->h, target_level(&R.col[i])); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
+        PB_ADD(DPP_PB_VIEW);
     }
     if (R.depth.tex && !R.depth.tex->dead) {
         VTex *vt = vt_get(R.depth.tex);
+        PB_ADD(DPP_PB_VTGET);
         alias_pull_vk(R.depth.tex); nvn_front_rt_note(R.depth.tex);
+        PB_ADD(DPP_PB_ALIAS);
         R.depth.tex->gpu_written = 1;
         if (vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT) nvn_vk_missing("a colour format bound as depth target");
         else if (RS_ON && rs_ui_native() && vt->rs && !R.pass_rs && w && (lvl_(vt->w, target_level(&R.depth)) != w || lvl_(vt->h, target_level(&R.depth)) != h)) g_rs_mixed++;      /* session 9 (SSBU_VK_UI_NATIVE): an unscaled colour target with a scaled depth target: the pass runs WITHOUT depth (counted, reported at exit); PR #8 review: != (not <), above 1.0 the scaled depth is LARGER than the colour */
@@ -2368,6 +2378,7 @@ static int pass_begin(void) {
             vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO; da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             da.imageView = target_view(&R.depth, vt); da.imageLayout = vt->layout;
+            PB_ADD(DPP_PB_VIEW);
             if (vt->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &da;
             if (vt->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &da;
             if (!w) { w = lvl_(vt->w, target_level(&R.depth)); h = lvl_(vt->h, target_level(&R.depth)); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
@@ -2398,6 +2409,7 @@ static int pass_begin(void) {
             if (i < 256) { g_rtlog[i].n++; if (g_in_fight) g_rtlog[i].fight++; }
         }
     }
+    PB_ADD(DPP_PB_REST);
     cmd_begin();                                   /* vt_get may have submitted (ring wrap) */
     ri.renderArea.extent.width = (uint32_t)w; ri.renderArea.extent.height = (uint32_t)h; ri.layerCount = (uint32_t)(R.pass_layers > 1 ? R.pass_layers : 1); ri.colorAttachmentCount = (uint32_t)R.ncol; ri.pColorAttachments = ca;
     if (g_pt_on > 0) { Tex *c0 = R.ncol ? R.col[0].tex : NULL; pt_mark(w, h, R.ncol, c0 ? (int)c0->b.format : 0, ri.pDepthAttachment != NULL, c0 && wintex_is(c0), 0); }
@@ -2408,6 +2420,8 @@ static int pass_begin(void) {
         PKey pk; memset(&pk, 0, sizeof pk); pkey_targets_of(&pk, R.ncol, R.col, &R.depth);
         memcpy(R.pk_cfmt, pk.cfmt, sizeof R.pk_cfmt); R.pk_dfmt = pk.dfmt; R.pk_ncolor = pk.ncolor; R.pk_samples = pk.samples; R.pk_valid = 1;
     }
+    PB_ADD(DPP_PB_BEGIN);
+    if (g_dprof > 0) g_pb_passes++;
     return 1;
 }
 
@@ -4162,6 +4176,9 @@ static void dprof_draw_done(void) {
            g_dpp[DPP_TEXT_BX] * us, g_dpp[DPP_TEXT_RES] * us, g_dpp[DPP_BUF_REF] * us, g_dpp[DPP_RING_PUT] * us, g_dpp[DPP_CB_ASM] * us, g_dpp[DPP_VBUF] * us,
            g_dpp[DPP_PASS_TGT] * us, g_dpp[DPP_PASS_GET] * us, g_dpp[DPP_PASS_BEGIN] * us,
            g_dpp[DPP_DESC_S0ALLOC] * us, g_dpp[DPP_DESC_S0WRITE] * us, g_dpp[DPP_DESC_S0SEND] * us, g_dpp[DPP_DESC_S1LOOK] * us, g_dpp[DPP_DESC_S1SEND] * us);
+    printf("nvn_vk_drawprof:   pass begin split us/draw: pre+cmd_begin %.2f, vt_get %.2f, alias+rt %.2f, layout+view %.2f, rest %.2f, begin-rendering %.2f (of %.2f pass begin over %.3f passes/draw, %.1f us/pass)\n",
+           g_dpp[DPP_PB_PRE] * us, g_dpp[DPP_PB_VTGET] * us, g_dpp[DPP_PB_ALIAS] * us, g_dpp[DPP_PB_VIEW] * us, g_dpp[DPP_PB_REST] * us, g_dpp[DPP_PB_BEGIN] * us,
+           g_dpp[DPP_PASS_BEGIN] * us, (double)g_pb_passes / (double)g_dprof_n, g_pb_passes ? g_dpp[DPP_PASS_BEGIN] * us / ((double)g_pb_passes / (double)g_dprof_n) : 0.0);
     printf("nvn_vk_drawprof:   per draw: %.1f samplers (%.1f from the batch memo), %.1f TEX.B candidates (bx_scan ran for %.3f stage(s), skipped for %.3f); set 0 pushed %.1f, allocated %.1f; buffer bindings 0 / 1-16 / 17-32 / more: %lld / %lld / %lld / %lld\n",
            (double)g_dprof_smp / (double)g_dprof_n, (double)g_dprof_smp_hit / (double)g_dprof_n, (double)g_dprof_bx_cand / (double)g_dprof_n,
            (double)g_dprof_bx_scans / (double)g_dprof_n, (double)g_dprof_bx_skips / (double)g_dprof_n,
@@ -4211,7 +4228,7 @@ static void dprof_draw_done(void) {
     { static int tkdone; if (!tkdone) { tkdone = 1; LONG64 a = tk(), b; for (int i = 0; i < 200000; i++) b = tk(); b = tk(); printf("nvn_vk_drawprof:   tk() costs %.1f ns per call\n", (double)(b - a) * us * (double)g_dprof_n * 1000.0 / 200000.0); } }
     memset(g_dprof_t, 0, sizeof g_dprof_t); g_dprof_n = 0; g_dprof_snap = g_dprof_copy = g_dprof_bytes = g_dprof_hits = g_dprof_puts = g_dprof_kept = g_dprof_fast = 0;
     g_dprof_cbq = g_dprof_cbit = g_dprof_cbold = 0;
-    memset(g_dpp, 0, sizeof g_dpp); g_dprof_set0 = g_dprof_push = g_dprof_smp = g_dprof_smp_hit = g_dprof_bx_cand = g_dprof_bx_scans = g_dprof_bx_skips = 0;
+    memset(g_dpp, 0, sizeof g_dpp); g_pb_passes = 0; g_dprof_set0 = g_dprof_push = g_dprof_smp = g_dprof_smp_hit = g_dprof_bx_cand = g_dprof_bx_scans = g_dprof_bx_skips = 0;
     memset(g_dprof_nb0, 0, sizeof g_dprof_nb0);
     g_ub_hit = g_ub_new = 0;
 }
