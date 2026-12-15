@@ -5047,6 +5047,9 @@ static void rs_pass(Tex *t) {                         /* the scale of the target
 static void set_targets(int n, const TargetRef *col, const TargetRef *depth) {
     FboKey k;
     Fmt f;
+    static int dup_log;                              /* duplicate render targets (below), logged first 20 */
+    Tex *seen_t[8] = {0};
+    int seen_lvl[8] = {0}, seen_lay[8] = {0}, nseen = 0;
     if (g_bcsh_n) { HS_IN("render targets: compressed targets copied in (bc_flush)", 0); bc_flush(); HS_OUT(); }      /* what was drawn into compressed textures goes into them now */
     memset(&k, 0, sizeof k);
     S.have_fbo = 0; S.color0 = NULL; S.depth_tex = NULL; S.fbo_w = S.fbo_h = 0;
@@ -5059,12 +5062,28 @@ static void set_targets(int n, const TargetRef *col, const TargetRef *depth) {
         alias_pull(t);
         t->gpu_written = 1; t->rt_gen++; rt_alias_note(t);
         k.layer[i] = -1;
-        g_col_level[i] = (col[i].view.set & 0x81) == 0x81 ? col[i].view.lvl0 : 0; g_ncol++;
-        if (layered_rt(t, &col[i].view)) {
-            k.color[i] = t->o.gl;
-            k.layer[i] = (col[i].view.set & 0x82) == 0x82 ? col[i].view.lay0 : 0;
-            k.level[i] = (col[i].view.set & 0x81) == 0x81 ? col[i].view.lvl0 : 0;
-        } else k.color[i] = rt_view(t, &col[i].view)->gl;
+        {   /* the subresource this slot attaches (for the duplicate test below): the level, and the layer (-1: the whole texture) */
+            int lvl = (col[i].view.set & 0x81) == 0x81 ? col[i].view.lvl0 : 0;
+            int lay = layered_rt(t, &col[i].view) ? ((col[i].view.set & 0x82) == 0x82 ? col[i].view.lay0 : 0)
+                      : (col[i].view.set & 0x82) == 0x82 && col[i].view.nlay == 1 ? col[i].view.lay0 : -1;
+            g_col_level[i] = lvl; g_ncol++;
+            if (layered_rt(t, &col[i].view)) {
+                k.color[i] = t->o.gl;
+                k.layer[i] = lay;
+                k.level[i] = lvl;
+            } else k.color[i] = rt_view(t, &col[i].view)->gl;
+            /* The same subresource bound as two colour targets (the soft-shadow map binds twice, issue #34): two
+             * attachments on one storage race on NVIDIA (the three-level shadow flicker) and make the framebuffer
+             * incomplete elsewhere. The later slot keeps its place (S.color, feedback checks) but attaches nothing,
+             * so its fragment output is discarded and only the first slot's write lands. Keyed on the texture and
+             * subresource, not the GL name: rt_view mints a distinct view object per slot of one storage. */
+            for (int j = 0; j < nseen; j++) if (seen_t[j] == t && seen_lvl[j] == lvl && (seen_lay[j] == lay || seen_lay[j] < 0 || lay < 0)) {
+                if (dup_log++ < 20) printf("nvn_gl: colour target %d repeats %d (%dx%d format 0x%x level %d layer %d): its output is discarded\n", i, j, t->b.width, t->b.height, (int)t->b.format, lvl, lay);
+                k.color[i] = 0; k.layer[i] = -1; k.level[i] = 0;
+                break;
+            }
+            seen_t[nseen] = t; seen_lvl[nseen] = lvl; seen_lay[nseen] = lay; nseen++;
+        }
         k.n = i + 1;
         if (!S.fbo_w) { int l = (col[i].view.set & 0x81) == 0x81 ? col[i].view.lvl0 : 0; S.fbo_w = lvl(t->b.width, l); S.fbo_h = lvl(t->b.height, l); }
         if (i == 0) S.color0 = t;
@@ -5084,6 +5103,17 @@ static void set_targets(int n, const TargetRef *col, const TargetRef *depth) {
             k.dlevel = (depth->view.set & 0x81) == 0x81 ? depth->view.lvl0 : 0;
         } else k.depth = rt_view(t, &depth->view)->gl;
         k.dkind = fmt_get(t->b.format, &f) ? f.kind : 1;
+        {   /* the depth target repeating a colour subresource (same test as above): one storage at two attachment
+             * points is an incomplete framebuffer; the colour slot keeps the storage, the depth attaches nothing */
+            int lvl = (depth->view.set & 0x81) == 0x81 ? depth->view.lvl0 : 0;
+            int lay = layered_rt(t, &depth->view) ? ((depth->view.set & 0x82) == 0x82 ? depth->view.lay0 : 0)
+                      : (depth->view.set & 0x82) == 0x82 && depth->view.nlay == 1 ? depth->view.lay0 : -1;
+            for (int j = 0; j < nseen; j++) if (seen_t[j] == t && seen_lvl[j] == lvl && (seen_lay[j] == lay || seen_lay[j] < 0 || lay < 0)) {
+                if (dup_log++ < 20) printf("nvn_gl: depth target repeats colour %d (%dx%d format 0x%x level %d layer %d): the depth attaches nothing\n", j, t->b.width, t->b.height, (int)t->b.format, lvl, lay);
+                k.depth = 0;
+                break;
+            }
+        }
         if (!S.fbo_w) { S.fbo_w = t->b.width; S.fbo_h = t->b.height; }
     }
     HS_OUT();

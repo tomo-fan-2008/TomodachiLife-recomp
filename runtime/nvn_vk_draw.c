@@ -2300,13 +2300,52 @@ static void bc_rt_flush(void) {      /* (the pass has ended) the scratches' texe
     }
     g_bcpend_n = 0;
 }
+/* Duplicate colour targets (the same subresource bound twice, issue #34): the later slot draws into a scratch
+ * attachment instead. The scratch matches the first slot's format, size, layers and samples, so the pipeline built
+ * for the guest's target list still validates; its texels are thrown away. One scratch per size, and never two in
+ * one pass (the generation marks the ones this pass has taken). */
+static struct { VkFormat fmt; int w, h, layers, samples; unsigned gen; VTex *vt; } g_discard[64];
+static int g_discard_n;
+static unsigned g_discard_gen;
+static VTex *discard_image(VkFormat fmt, int w, int h, int layers, int samples) {
+    for (int i = 0; i < g_discard_n; i++) if (g_discard[i].fmt == fmt && g_discard[i].w == w && g_discard[i].h == h && g_discard[i].layers == layers && g_discard[i].samples == samples && g_discard[i].gen != g_discard_gen) {
+        g_discard[i].gen = g_discard_gen;
+        return g_discard[i].vt;
+    }
+    if (g_discard_n == 64) return NULL;
+    VTex *vt = calloc(1, sizeof *vt);
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    VkMemoryRequirements rq;
+    vt->magic = 0x56544558; vt->fmt = fmt; vt->aspect = VK_IMAGE_ASPECT_COLOR_BIT; vt->w = w; vt->h = h; vt->d = vt->levels = 1; vt->layers = layers; vt->samples = samples;
+    ci.imageType = VK_IMAGE_TYPE_2D; ci.format = fmt; ci.extent.width = (uint32_t)w; ci.extent.height = (uint32_t)h; ci.extent.depth = 1;
+    ci.mipLevels = 1; ci.arrayLayers = (uint32_t)layers; ci.samples = (VkSampleCountFlagBits)samples; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkResult rr = vkCreateImage(V.device, &ci, NULL, &vt->img);
+    if (rr != VK_SUCCESS) vkd_fail("vkCreateImage (duplicate-target discard %dx%d format %d): %s", w, h, (int)fmt, vk_result_name(rr));
+    vkGetImageMemoryRequirements(V.device, vt->img, &rq);
+    vt->mem = vmem_alloc(rq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    VKC(vkBindImageMemory(V.device, vt->img, vt->mem.mem, vt->mem.off));
+    vi.image = vt->img; vi.viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; vi.subresourceRange.levelCount = 1; vi.subresourceRange.layerCount = (uint32_t)layers;
+    vt->views = calloc(1, sizeof *vt->views);
+    VKC(vkCreateImageView(V.device, &vi, NULL, &vt->views->view));
+    vt->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g_discard[g_discard_n].fmt = fmt; g_discard[g_discard_n].w = w; g_discard[g_discard_n].h = h; g_discard[g_discard_n].layers = layers;
+    g_discard[g_discard_n].samples = samples; g_discard[g_discard_n].gen = g_discard_gen; g_discard[g_discard_n].vt = vt; g_discard_n++;
+    R.images++; R.images_live++;
+    return vt;
+}
 static void fl_pass(int w, int h, int fmt, int win, int ncol, int depth);      /* nvn_vk_flash.c (session 13) */
 static int g_vk_test;                              /* session 13, TEST ONLY: SSBU_VK_TEST (see the dynamic state) */
 static int pass_begin(void) {
     VkRenderingAttachmentInfo ca[8], da;
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
     int w = 0, h = 0;
+    struct { Tex *t; int level, lay, w, h, layers, samples; VkFormat fmt; } bound[8];   /* subresources attached so far (duplicate test in the loop) */
+    int nbound = 0;
     if (R.in_pass) return 1;
+    g_discard_gen++;
     LONG64 pb0 = g_dprof > 0 ? tk() : 0;   /* DRAWPROF sub-split of this pass begin (see PB_ADD) */
     if (g_split < 0) { const char *e = getenv("SSBU_VK_SPLIT"); g_split = e ? atoi(e) : VK_SPLIT_DEFAULT; }
     if (g_split > 0 && R.recording && g_cmd_draws >= g_split) { cmd_submit(NULL, NULL); g_splits++; }      /* round 16: the GPU starts on what is recorded so far (a pass has just ended: nothing is cut in two) */
@@ -2353,17 +2392,45 @@ static int pass_begin(void) {
         t->gpu_written = 1;
         if (bdlog_on() && bd_tex(t)) { static LONG64 bf = -1; static Tex *bt; LONG64 bf_now = nvn_front_frame_next(); if (bf_now != bf || bt != t) { bf = bf_now; bt = t; printf("bdlog: frame %lld pass target%d mem %p guest %llx level %d rt %lld\n", (long long)bf_now, i, (void *)t->mem, (unsigned long long)t->guest, target_level(&R.col[i]), t->rt_tick); if (t == g_bd_fresh && bf_now > 2500 && bf_now - g_bd_fresh_frame < 30) { g_bd_dump = t; if (!g_flk_log) { CreateDirectoryA("flicker", NULL); printf("bdlog: frame %lld fresh-capture draw log on%c", (long long)bf_now, 10); fflush(stdout); g_flk_log = 3; } } } }
         if (bdlog_on() && t->b.format == 0x25 && t->b.width == 240 && t->b.height == 135 && nvn_front_frame_next() > 2500) { static int thumb_done; if (!thumb_done) { thumb_done = 1; g_thumb_tex = t; CreateDirectoryA("flicker", NULL); printf("bdlog: frame %lld thumbnail writer pass mem %p guest %llx: draw log on%c", (long long)nvn_front_frame_next(), (void *)t->mem, (unsigned long long)t->guest, 10); fflush(stdout); if (!g_flk_log) g_flk_log = 2; } }
+        {   /* the same subresource already attached in this pass (issue #34, as on OpenGL): this slot's output is
+             * discarded into a scratch matching the first slot's attachment; the pipeline still sees the guest's
+             * target list. Keyed on (texture, level, layer), layer -1 = unspecified/whole (overlaps any slice). */
+            int level = target_level(&R.col[i]);
+            int lay = (R.col[i].view.set & 0x82) == 0x82 ? R.col[i].view.lay0 : -1;
+            int dup = -1;
+            for (int j = 0; j < nbound; j++) if (bound[j].t == t && bound[j].level == level && (R.pass_layers > 1 || bound[j].lay == lay || bound[j].lay < 0 || lay < 0)) { dup = j; break; }
+            if (dup >= 0) {
+                VTex *dvt = discard_image(bound[dup].fmt, bound[dup].w, bound[dup].h, bound[dup].layers, bound[dup].samples);
+                if (dvt) {
+                    vt_layout(dvt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    ca[i].imageView = dvt->views->view; ca[i].imageLayout = dvt->layout;
+                    if (!w) { w = bound[dup].w; h = bound[dup].h; }
+                    { static int dlog; if (dlog++ < 20) printf("nvn_vk: colour target %d repeats %d (%dx%d format 0x%x level %d layer %d): its output is discarded\n", i, dup, t->b.width, t->b.height, (int)t->b.format, level, lay); }
+                    PB_ADD(DPP_PB_VIEW);
+                    continue;
+                }   /* no scratch of this size left: bind the repeat as before */
+            }
+        }
         VTex *bc = bc_rt(&R.col[i], vt);
         if (bc) {                                  /* a compressed texture: its scratch is the attachment */
             vt_layout(bc, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             ca[i].imageView = bc->views->view; ca[i].imageLayout = bc->layout;
             if (!w) { w = bc->w; h = bc->h; }
+            bound[nbound].t = t; bound[nbound].level = target_level(&R.col[i]); bound[nbound].lay = (R.col[i].view.set & 0x82) == 0x82 ? R.col[i].view.lay0 : -1;
+            bound[nbound].w = bc->w; bound[nbound].h = bc->h; bound[nbound].layers = R.pass_layers > 1 ? R.pass_layers : 1; bound[nbound].samples = vt->samples; bound[nbound].fmt = bc->fmt; nbound++;
             PB_ADD(DPP_PB_VIEW);
             continue;
         }
         vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         ca[i].imageView = target_view(&R.col[i], vt); ca[i].imageLayout = vt->layout;
         if (!w) { w = lvl_(vt->w, target_level(&R.col[i])); h = lvl_(vt->h, target_level(&R.col[i])); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
+        {   /* remember this subresource (and the attachment drawn into it) for the duplicate test above */
+            VkFormat afmt = vt->fmt;
+            if ((R.col[i].view.set & 0x84) == 0x84 && R.col[i].view.format) { int ex2 = 0, dec2 = 0; VkFormat f2 = tex_vkfmt(R.col[i].view.format, &ex2, &dec2); if (f2 && !ex2 && !dec2) afmt = f2; }
+            bound[nbound].t = t; bound[nbound].level = target_level(&R.col[i]); bound[nbound].lay = (R.col[i].view.set & 0x82) == 0x82 ? R.col[i].view.lay0 : -1;
+            bound[nbound].w = lvl_(vt->w, target_level(&R.col[i])); bound[nbound].h = lvl_(vt->h, target_level(&R.col[i]));
+            bound[nbound].layers = R.pass_layers > 1 ? R.pass_layers : 1; bound[nbound].samples = vt->samples; bound[nbound].fmt = afmt; nbound++;
+        }
         PB_ADD(DPP_PB_VIEW);
     }
     if (R.depth.tex && !R.depth.tex->dead) {
