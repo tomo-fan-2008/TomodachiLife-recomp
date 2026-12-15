@@ -112,6 +112,7 @@ typedef struct {
     int no_alt;                                   /* the cmap has no U+25A1 (a replacement font): see ALT_CHAR */
     int shared;                                   /* one of the system's shared fonts (nn::pl), not a font of the game's own */
     volatile LONG misses, drawn, alt_drawn;       /* counted only when no_alt: CheckGlyphExist misses, glyph maps made, of them U+25A1 */
+    volatile LONG outline_fail, outline_empty;    /* letters that came out blank: GDI refused the outline, or the outline was empty (both logged, first 16) */
     uint32_t miss_codes[48];                      /* the first distinct codes missed (g_lock) */
     int miss_count;
 } FontData;
@@ -456,6 +457,10 @@ static void glyph_path(FontData *f, uint32_t glyph, const int32_t *m, Path *path
         if (size != GDI_ERROR && size) {
             if (size > cap) { cap = size + 4096; buf = realloc(buf, cap); }
             size = GetGlyphOutlineW(g_dc, glyph, fmt, &gm, size, buf, &identity);
+        }
+        if (size == GDI_ERROR) {                  /* a letter drawn as nothing, with no other trace: say so in the log (issues #73, #77) */
+            LONG n = InterlockedIncrement(&f->outline_fail);
+            if (n <= 16) printf("nn::fontll: font \"%s\": GDI refused the outline of glyph %u (failure %ld): that letter will be blank\n", f->name, glyph, (long)n);
         }
         if (size != GDI_ERROR && size) {
             double a = m[0] / 65536.0 / f->upem, b = m[1] / 65536.0 / f->upem, c2 = m[2] / 65536.0 / f->upem, d = m[3] / 65536.0 / f->upem;
@@ -802,6 +807,10 @@ static uint8_t *make_glyphmap(Engine *e, uint32_t code, unsigned type) {
         }
         dx = advance_fixed(e, f, glyph);
         glyph_path(f, glyph, e->scale, &path);
+        if (!path.n && !home && !ps_button(f, code) && glyph && code > 32 && code != 0xa0) {   /* a letter whose outline came out empty is drawn as nothing (a space's glyph is empty rightly) */
+            LONG n = InterlockedIncrement(&f->outline_empty);
+            if (n <= 16) printf("nn::fontll: font \"%s\": U+%04X (glyph %u) has an empty outline (blank letter %ld)\n", f->name, code, glyph, (long)n);
+        }
         if (home) home_path(&path);
         else if (ps_button(f, code)) ps_path(&path, (int)(code & 3));
         rasterise(&path, &g);
