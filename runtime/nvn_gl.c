@@ -3273,6 +3273,36 @@ static void pw_gate(void) {
     g_pw_gate_t0 = 0;
     printf("nvn_gl: shader preparation held the present of frame %lld for %.2f s (%lld jobs)%c", (long long)g_st.frames + 1, (double)(pf_now() - t0) / (double)freq, (long long)(g_shw_done - start_done), 10);
 }
+#ifdef _WIN32
+/* Issue #77: Intel's Windows ICD only exposes the modern core entry points (DSA, bindless,
+ * GetTextureSubImage, ...) in a context created with an explicit version; a legacy
+ * wglCreateContext reports GL 1.1 and wglGetProcAddress returns NULL for most of the table,
+ * which used to end in "this backend needs an NVIDIA driver" + exit 5. Create a compatibility
+ * profile context (4.6, then 4.5, then 4.3) through a temporary legacy context, falling back
+ * to the legacy context itself where attribs are unavailable. The caller has already set the
+ * pixel format on dc. */
+typedef HGLRC (WINAPI *pfn_wglCreateContextAttribsARB)(HDC, HGLRC, int, const int *);
+static HGLRC make_gl_context(HDC dc) {
+    HGLRC tmp = wglCreateContext(dc);
+    if (!tmp || !wglMakeCurrent(dc, tmp)) return tmp;
+    pfn_wglCreateContextAttribsARB mk = (pfn_wglCreateContextAttribsARB)wglGetProcAddress("wglCreateContextAttribsARB");
+    if (mk) {
+        static const int vers[3][2] = {{4, 6}, {4, 5}, {4, 3}};
+        for (int i = 0; i < 3; i++) {
+            const int at2[7] = {0x2091 /*MAJOR*/, vers[i][0], 0x2092 /*MINOR*/, vers[i][1], 0x9121 /*PROFILE_MASK*/, 0x0002 /*COMPATIBILITY*/, 0};
+            HGLRC rc = mk(dc, NULL, 0, at2);
+            if (rc && wglMakeCurrent(dc, rc)) {
+                wglDeleteContext(tmp);
+                printf("nvn_gl: versioned OpenGL %d.%d compatibility context\n", vers[i][0], vers[i][1]); fflush(stdout);
+                return rc;
+            }
+            if (rc) wglDeleteContext(rc);
+        }
+        wglMakeCurrent(dc, tmp);
+    }
+    return tmp;
+}
+#endif
 static DWORD WINAPI shd_worker(LPVOID arg) {
 #ifndef _WIN32
     (void)arg; InterlockedIncrement(&g_shw_ctx_failed); return 0;      /* Linux build: no OpenGL renderer */
@@ -3286,7 +3316,7 @@ static DWORD WINAPI shd_worker(LPVOID arg) {
     pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
     pfd.iPixelType = PFD_TYPE_RGBA; pfd.cColorBits = 32;
     if (!dc || !SetPixelFormat(dc, ChoosePixelFormat(dc, &pfd), &pfd)) return 0;
-    HGLRC rc = wglCreateContext(dc);
+    HGLRC rc = make_gl_context(dc);
     if (!rc || !wglMakeCurrent(dc, rc)) { InterlockedIncrement(&g_shw_ctx_failed); return 0; }
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     { void display_background_thread(void); display_background_thread(); }      /* display.c: off the game's cores */
@@ -6855,7 +6885,7 @@ static void exec(const Cmd *m, int depth) {
     case OP_BLENDCOLOR: { float v[4]; memcpy(v, blob, 16); glBlendColor(v[0], v[1], v[2], v[3]); break; }
     case OP_ALPHAREF: memcpy(&S.alpha_ref, &a[0], 4); break;                       /* applied per draw (draw_prepare) */
     case OP_POINTSIZE: { float v; memcpy(&v, &a[0], 4); glPointSize(g_rsf > 0 ? v * g_rsf : v); break; }      /* resolution scale: in real pixels */
-    case OP_LINEWIDTH: { float v; memcpy(&v, &a[0], 4); glLineWidth(g_rsf > 0 ? v * g_rsf : v); break; }
+    case OP_LINEWIDTH: { float v; memcpy(&v, &a[0], 4); float w = g_rsf > 0 ? v * g_rsf : v; glLineWidth(w >= 1.0f ? w : 1.0f); break; }   /* issue #55: never sub-1.0 (Vulkan clamps the same way); a 0/subpixel width can rasterise to nothing */
     case OP_POLYOFFSET: { float v[3]; memcpy(v, &a[0], 12); glPolygonOffsetClamp(v[0], v[1], v[2]);
         {   static long long dl = -2;
             if (dl == -2) dl = getenv("SSBU_DRAWLOG") ? atoll(getenv("SSBU_DRAWLOG")) : -1;
@@ -8583,8 +8613,8 @@ static DWORD WINAPI render_thread(LPVOID arg) {
     pfd.nSize = sizeof pfd; pfd.nVersion = 1;
     pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
     pfd.iPixelType = PFD_TYPE_RGBA; pfd.cColorBits = 32;
-    SetPixelFormat(g_dc, ChoosePixelFormat(g_dc, &pfd), &pfd);
-    HGLRC rc = wglCreateContext(g_dc);
+    if (!SetPixelFormat(g_dc, ChoosePixelFormat(g_dc, &pfd), &pfd)) { printf("nvn_gl: SetPixelFormat failed (error %lu)\n", GetLastError()); fflush(stdout); ExitProcess(5); }
+    HGLRC rc = make_gl_context(g_dc);
     if (!rc || !wglMakeCurrent(g_dc, rc)) { printf("nvn_gl: cannot create an OpenGL context (error %lu)\n", GetLastError()); fflush(stdout); ExitProcess(5); }
     int missing = 0;
 #define X(ret, name, args) gl##name = (void *)wglGetProcAddress("gl" #name); if (!gl##name) { printf("nvn_gl: the driver lacks gl" #name "\n"); missing++; }
