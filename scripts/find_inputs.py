@@ -514,6 +514,8 @@ def scan(extra=()):
     if unsupported:
         result['notes'].append('%d update(s) of a version this port does not run (only 1.0.4 = v262144; or the base game alone, 1.0.0)'
                                % len(unsupported))
+    if updates and not base and not any(d.get('complete') for d in dumps):   # issue #76: an update alone (the only file some players have) can never build the game
+        result['notes'].append('an update on its own is not enough (it only replaces the files it changes): the base game (1.0.0) is always required, with or without the update')
     if any(g['needs_zstandard'] for g in games):
         result['notes'].append('.nsz/.xcz files need: pip install zstandard pycryptodome (tools/extract/nsz_to_nsp.py)')
     result['seconds'] = round(time.time() - t0, 1)

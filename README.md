@@ -129,6 +129,8 @@ tested (see [docs/LINUX.md](docs/LINUX.md) and [docs/ANDROID.md](docs/ANDROID.md
 - Your game files, dumped from your own Switch:
   - **the base game** (`.nsp`, `.nsz` or `.xci`; title id `010051F0207B2000`), and optionally
   - **the 1.0.4 update** (`.nsp` or `.nsz`; `010051F0207B2800`, version `v262144`). Without it you get 1.0.0.
+    The update on its own is not enough — it only holds the files that changed — so the base game is always
+    required, with or without the update (issues #76, #78).
 - Your console's **`prod.keys`** (dumped with Lockpick_RCM). The installer finds it in `%USERPROFILE%\.switch` or in an
   emulator's key folder; key values are never copied or shown.
 
@@ -211,6 +213,15 @@ The game is played as on a docked Switch.
 | Left stick (the hand) | left stick | W A S D or the arrow keys |
 | Right stick (camera) | right stick | J / I / L / K |
 | D-pad | D-pad | number pad 4 / 8 / 6 / 2 |
+
+**Xbox (and PlayStation, Switch Pro, GameCube) controllers work as they are** (issue #71): just plug the pad in.
+By default (`layout = auto` in `build\config\controllers.ini`) buttons act by their printed letters — an Xbox pad's
+bottom **A** is the confirm button and its right **B** is back, wherever they sit — while the game's prompts go on
+naming them by their Nintendo letters, so read the letter, not the position. If you would rather have Nintendo
+positions decide (the right-hand face button is A, as on a Switch pad), set `layout = positional` in
+`controllers.ini` (`[general]`, or a `[type xbox]` section for Xbox pads only); with the older XInput backend
+(`SSBU_PAD_BACKEND=xinput`) the equivalent is the environment variable `SSBU_PAD_LAYOUT=label` for letters, unset
+for positions. Running the exe with `--pad-test` lists the controllers SDL sees.
 
 Keys move the hand like a stick: a tap nudges it (half speed for the first 0.3 s, for small targets), a held key crosses
 the screen, and diagonals are no faster than straight moves.
