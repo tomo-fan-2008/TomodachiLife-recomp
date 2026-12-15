@@ -76,7 +76,7 @@ static SRWLOCK g_table_lock = SRWLOCK_INIT;
  * took ONE process-wide lock exclusively. Records are never removed and a record's key and next pointer never change
  * once it is in the table, so a look-up can walk the bucket without the lock; only a miss takes the lock (and looks
  * again under it). SSBU_OBJ_LOCKFREE=0: the lock at every look-up, as before. */
-#define OBJ_LOCKFREE_DEFAULT 0
+#define OBJ_LOCKFREE_DEFAULT 1   /* 2026-12-15: the walk above is safe (records immutable once published, miss takes the lock) and every nn::os sync call paid an exclusive SRWLock otherwise; SSBU_OBJ_LOCKFREE=0 restores the locked look-up */
 static int g_obj_lf = -1;
 static Obj *obj(uint64_t key) {
     unsigned h = (unsigned)((key >> 3) * 2654435761u) & (BUCKETS - 1);
