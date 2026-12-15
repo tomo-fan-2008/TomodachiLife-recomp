@@ -3,7 +3,7 @@
 Snapshot of the issue tracker at https://github.com/josiahg2502-glitch/TomodachiLife-recomp/issues, captured 2026-12-15 via the GitHub API.
 One Markdown file per issue (report + comments, verbatim), named `<number>-<slug>.md`.
 
-**43 open issues included.** (The 32 closed issues from the capture were removed on 2026-12-15 at the maintainer's request; the tracker remains the source of truth for their status.)
+**41 open issues included.** (The 32 closed issues from the capture were removed on 2026-12-15 at the maintainer's request; the tracker remains the source of truth for their status. #64 and #44 were also removed on 2026-12-15 as already resolved in this tree — #64 by `de2c5fd`, #44 confirmed fixed by its reporter — even though the tracker still shows them open; both remain in git history at `bb67dd7`.)
 Relevance screening: every tracker issue is a report, question, or feature request about this project (the port, its installer/tooling, or running it on Windows/Linux/Steam Deck/Android).
 
 **Excluded (2 PRs — not issues — and 1 non-issue):**
@@ -21,7 +21,6 @@ Relevance screening: every tracker issue is a report, question, or feature reque
 | 41 | [Graphical Issues on integrated graphics](041-graphical-issues-on-integrated-graphics.md) | open | 2 | 2026-11-06 |
 | 42 | [Can't input text on Steam Deck](042-can-t-input-text-on-steam-deck.md) | open | 3 | 2026-11-06 |
 | 43 | [issues with face paint menu](043-issues-with-face-paint-menu.md) | open | 3 | 2026-11-06 |
-| 44 | [Can't Install?](044-can-t-install.md) | open | 2 | 2026-11-06 |
 | 45 | [Steam Deck: Vulkan crashes with descriptor pool fatal error, OpenGL flickers](045-steam-deck-vulkan-crashes-with-descriptor-pool-fatal-error-o.md) | open | 7 | 2026-11-06 |
 | 46 | [21:9 has a few issues](046-21-9-has-a-few-issues.md) | open | 1 | 2026-11-06 |
 | 47 | [Invisible cursor when selecting things in facepaint and ugc creator/editor](047-invisible-cursor-when-selecting-things-in-facepaint-and-ugc.md) | open | 0 | 2026-11-06 |
@@ -41,7 +40,6 @@ Relevance screening: every tracker issue is a report, question, or feature reque
 | 61 | [Steam Deck: Texture/Shader Flickering + Unstable FPS](061-steam-deck-texture-shader-flickering-unstable-fps.md) | open | 0 | 2026-11-10 |
 | 62 | [Game is slow to close when I close it via the f1 menu](062-game-is-slow-to-close-when-i-close-it-via-the-f1-menu.md) | open | 0 | 2026-11-10 |
 | 63 | [these lights are black at certain angles](063-these-lights-are-black-at-certain-angles.md) | open | 0 | 2026-11-10 |
-| 64 | [Vulkan: a render target that is a slice of a 3D texture always renders into slice 0 (wishing fountain / unlock card background)](064-vulkan-a-render-target-that-is-a-slice-of-a-3d-texture-alway.md) | open | 1 | 2026-11-12 |
 | 65 | [Lifter: STXR emulation succeeds after an ABA change (no exclusive monitor), and STLR→LDAR is not store→load ordered](065-lifter-stxr-emulation-succeeds-after-an-aba-change-no-exclus.md) | open | 0 | 2026-11-12 |
 | 66 | [os_threads.c: timeout conversion can overflow, and a timed wait can last longer than asked](066-os-threads-c-timeout-conversion-can-overflow-and-a-timed-wai.md) | open | 0 | 2026-11-12 |
 | 67 | [SSBU_VK_VALIDATE: synchronization validation is off and messages are capped at 200, hiding most hazards](067-ssbu-vk-validate-synchronization-validation-is-off-and-messa.md) | open | 0 | 2026-11-12 |
@@ -58,4 +56,4 @@ Relevance screening: every tracker issue is a report, question, or feature reque
 | 78 | [can't compile the game with update](078-can-t-compile-the-game-with-update.md) | open | 0 | 2026-12-07 |
 
 ---
-*Captured 2026-12-15 from https://github.com/josiahg2502-glitch/TomodachiLife-recomp/issues (GitHub API, state=all). Closed issues removed 2026-12-15; numbers with no file: #2 and #38 are pull requests (above), #20 excluded as a non-issue, and the 32 closed issues listed in git history (commit bb67dd7).*
+*Captured 2026-12-15 from https://github.com/josiahg2502-glitch/TomodachiLife-recomp/issues (GitHub API, state=all). Closed issues removed 2026-12-15; numbers with no file: #2 and #38 are pull requests (above), #20 excluded as a non-issue, #44/#64 resolved in this tree (above), and the 32 closed issues listed in git history (commit bb67dd7). #66 and #67 are fixed in this tree (commits ac5ee66, 18b4867) but kept here until the tracker is closed.*
