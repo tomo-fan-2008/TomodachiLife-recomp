@@ -724,6 +724,23 @@ pass+pipeline 0.51. The earlier same-style profile (`run_vkprof.log`, frame
 instrumented before/after signal only — window counts and scene drift differ —
 and confirm with an uninstrumented matched island run before quoting fps.
 
+## 2026-12-15 (9) — HEAD uninstrumented capture after the watcher gate: averages above 30 everywhere, spikes remain
+
+Clean 240 s Vulkan run at HEAD (`7ae1d44`): `game_20261215_175146.log`, pristine save copy,
+`SSBU_RENDERER=vk` only (no DRAWPROF), exit 0, 9,666 frames presented, 0 Vulkan call failures, machine idle.
+Steady-state windows from frame 3000 (22 windows): **37.6-48.6 fps at 1,050-4,208 draws/frame** — worst
+37.6 fps @ 3,714 draws (frames 7200-7500), 38.1 @ 3,818, 38.6-40.5 @ ~4,200, 42-48 @ ~1,800-3,600. Every
+busy window now averages above 30 fps, a clear step up from the pre-gate captures in entry (7)
+(28.7-38.3 fps). Batch replay is 10.5-14.9 ms/frame with draw preparation 4.9-8.1 ms (1.7-4.7 us/draw,
+scene dependent) and wait-for-GPU 1.3-2.9 ms.
+
+Honest caveat: the 1% lows are still 11.4-37.6 fps and p99 reaches 87 ms (window 6600-6900, max 161 ms),
+so this is **not** yet a stable 30 fps at all times. The every-300-frames report block in the present job
+costs 6-10 ms on that one frame (front-end frame end ~2.3-3.5 ms + reports/look-ahead ~3-6.5 ms), and the
+look-ahead scan read 5,096 ms in all over the run (~0.5 ms/frame) while sending only 129 draws ahead with
+0 holds — both are candidates for the next cut, but neither explains the 50-160 ms outlier frames; a
+`TOMO_BATCHLOG=1` + `SSBU_HITCH` diagnostic run is the next step before coding.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS
