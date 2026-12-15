@@ -4992,9 +4992,18 @@ static struct { Tex *t; int level; } g_cpurt[32];
 static int g_cpurt_n;
 static LONG64 g_copybacks;
 static int copyback_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("TOMO_COPYBACK"); on = !(e && e[0] == '0'); } return on; }
+/* issue #50: TOMO_COPYLOG=1 (as on the GL side) makes the otherwise silent copy-back skips speak: the island's
+ * GPU cursor-pick textures land (or not) through vk_copy_back, and a gate there left the game reading zeros
+ * ("clicks seen, nothing under the cursor") with nothing in the log. */
+static int vk_copylog(void) { static int on = -1; if (on < 0) on = getenv("TOMO_COPYLOG") != NULL; return on; }
 static void vk_copy_back(Tex *t, int level) {
     VTex *vt = t && !t->dead ? t->vk : NULL;
-    if (!copyback_on() || !vt || !t->mem || t->b.packaged || level < 0 || level >= vt->levels) return;
+    if (!copyback_on() || !vt || !t->mem || t->b.packaged || level < 0 || level >= vt->levels) {
+        if (vk_copylog() && t && (t->cpu_read || t->gpu_written))
+            printf("vk-copyback: skip %dx%d format 0x%x level %d flags 0x%x: %s\n", t->b.width, t->b.height, t->b.format, level, t->b.flags,
+                   !copyback_on() ? "TOMO_COPYBACK=0" : !vt ? "no vk image" : !t->mem ? "no guest memory" : t->b.packaged ? "packaged" : "level out of range");
+        return;
+    }
     /* Only compute writes overlapping this texture need to be landed. The old full cb_sync
      * made every texture readback wait for unrelated compute buffers too (the island does
      * these reads repeatedly for cursor picking). */
@@ -5011,7 +5020,12 @@ static void vk_copy_back(Tex *t, int level) {
         if (nvn_front_tex_land(t, level, 0, (const uint8_t *)vt->bk_mem.map + off)) g_copybacks++;
         return;
     }
-    if (vt->decode || vt->expand || vt->samples > 1 || (t->b.flags & 0x10)) return;
+    if (vt->decode || vt->expand || vt->samples > 1 || (t->b.flags & 0x10)) {
+        if (vk_copylog())   /* issue #50: the silent gate -- say which property kept the GPU's texels from guest memory */
+            printf("vk-copyback: skip %dx%d format 0x%x level %d flags 0x%x samples %d: %s\n", t->b.width, t->b.height, t->b.format, level, t->b.flags, vt->samples,
+                   vt->decode ? "decoded on the GPU" : vt->expand ? "expanded on the GPU" : vt->samples > 1 ? "multisampled" : "linear (flags & 0x10)");
+        return;
+    }
     int w = lvl_(t->b.width, level), h = lvl_(t->b.height, level), d = vt->is3d ? lvl_(t->b.depth > 0 ? t->b.depth : 1, level) : 1;
     size_t cap = (size_t)w * h * d * 16 + 4096;      /* at most 16 bytes a texel (RGBA32F; a 4x4 block of 16 bytes is less) */
     uint8_t *buf = malloc(cap);
@@ -5020,7 +5034,8 @@ static void vk_copy_back(Tex *t, int level) {
         View v;
         int r[6] = {0, 0, 0, w, h, d};
         memset(&v, 0, sizeof v); v.set = 0x83; v.lvl0 = level; v.lay0 = layer;
-        if (read_region(t, &v, r, buf, 0, 0) && nvn_front_tex_land(t, level, layer, buf)) g_copybacks++;
+        if (read_region(t, &v, r, buf, 0, 0)) { if (nvn_front_tex_land(t, level, layer, buf)) g_copybacks++; else if (vk_copylog()) printf("vk-copyback: tex_land refused %dx%d format 0x%x level %d layer %d\n", t->b.width, t->b.height, t->b.format, level, layer); }
+        else if (vk_copylog()) printf("vk-copyback: read_region failed %dx%d format 0x%x level %d layer %d\n", t->b.width, t->b.height, t->b.format, level, layer);
     }
     free(buf);
     {   static int nlog; if (nlog++ < 5) printf("nvn_vk: what the GPU wrote into texture %dx%d format 0x%x level %d (memory the CPU reads) goes back to guest memory\n", t->b.width, t->b.height, t->b.format, level); }
@@ -5067,13 +5082,24 @@ void nvn_vk_memory_invalidate(void *arg) {
         return;
     }
     uint64_t end = range->size > UINT64_MAX - range->addr ? UINT64_MAX : range->addr + range->size;
+    LONG64 landed0 = g_copybacks; int skipped = 0;
     for (size_t i = 0; i < n; i++) {
         Tex *t = overlap[i];
         uint64_t begin = (uint64_t)(uintptr_t)t->mem;
-        if (t->dead || !t->gpu_written || t->b.packaged || !t->vk) continue;
+        if (t->dead || !t->gpu_written || t->b.packaged || !t->vk) {
+            skipped++;
+            if (vk_copylog()) printf("vk-invalidate: skip overlap %dx%dx%d format 0x%x flags 0x%x target %d levels %d mem %p storage %llx: %s\n",
+                                     t->b.width, t->b.height, t->b.depth, t->b.format, t->b.flags, t->b.target, t->glevels, (void *)t->mem, (unsigned long long)t->storage,
+                                     t->dead ? "dead" : !t->gpu_written ? "not gpu_written" : t->b.packaged ? "packaged" : "no vk image");
+            continue;
+        }
         vk_copy_back(t, 0);
+        if (vk_copylog()) printf("vk-invalidate: copy-back %dx%dx%d format 0x%x flags 0x%x target %d mem %p storage %llx\n",
+                                 t->b.width, t->b.height, t->b.depth, t->b.format, t->b.flags, t->b.target, (void *)t->mem, (unsigned long long)t->storage);
         if (range->addr <= begin && begin + t->storage <= end) t->game_inval = 1;
     }
+    if (vk_copylog()) printf("vk-invalidate: %llx+%llx, %lld texture level(s) written back, %d overlap(s) skipped before copy-back, %zu overlap(s) in all\n",
+                             (unsigned long long)range->addr, (unsigned long long)range->size, (long long)(g_copybacks - landed0), skipped, n);
 }
 int album_movie_push_frame(const uint8_t *rgba, int w, int h, int stride, int bottom_up);      /* nnalbum.c, as nvn_gl.c job_present_movie */
 static void vk_present_movie(void *arg) {
