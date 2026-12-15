@@ -1,6 +1,6 @@
 # Renderer performance log — OpenGL vs Vulkan
 
-Last updated: 2026-12-15  
+Last updated: 2026-12-16  
 Sources: `build/logs/game_20261213_234225.log` (OpenGL), `build/logs/game_20261208_162025.log` and
 `build/logs/game_20261214_000543.log` / `build/logs/game_20261214_000819.log` (Vulkan)  
 Code: commit `6c5b861` plus uncommitted `runtime/nvn_vk_draw.c` instrumentation / TEX.B-skip work in the tree at capture time
@@ -761,6 +761,35 @@ So this is **not** yet a stable 30 fps at all times — the remaining hitch clas
 before further cuts. Live window stretching itself was validated separately the same day (scripted
 grow/shrink/regrow sequences on both back ends: the picture refits undistorted at each settled size, targets
 are remade only after the drag ends, with the previous picture carried into the remade targets).
+
+## 2026-12-16 (11) — Vulkan shader parity + retire gate: steady windows 50.3–60.0 fps, worst p99 35.11 ms
+
+Clean 240 s Vulkan run, visible window: `game_20261216_002907.log`, pristine save copy, `SSBU_RENDERER=vk`
+(no DRAWPROF), exit 0, 11,995 frames presented, 0 Vulkan call failures, 0 host exceptions, machine idle.
+Since entry (10): invariant+precise `gl_Position` and zero-initialised `gl_ClipDistance` are now the
+Vulkan defaults (`MX_VK_VERSION` 14; `SSBU_VK_INVARIANT=0` / `SSBU_VK_CLIP=0` restore the old text), and
+`nvnBufferFinalize` retire is gated on a compute-buffer overlap like the invalidate gate
+(`TOMO_VK_RETIRE_GATE=0` restores always-run). The `TOMO_VK_INVAL_DEFER=1` invalidate-defer toggle and the
+`TOMO_SYNCLOG` long-fence-wait log are present but were **not** used in this run (default synchronous
+invalidate retained). Borderless on the 3440x1440 monitor with `widescreen = auto`, targets widened
+1.344x (2.389:1) to fill the monitor, same as entry (10).
+
+Steady-state windows from frame 3000 (29 windows): **50.3–60.0 fps at 753–4,620 draws/frame**. The busiest
+windows average 53.4 fps @ 4,619 draws (frames 5700–6000), 54.4 @ 4,620, and 52.0 @ 4,075; the worst steady
+average is 50.3 fps @ 3,658 draws (frames 4200–4500). Every steady window clears 30 fps on average by a
+wide margin, up from entry (10)'s 43.9–50.9 fps. Batch replay is 8.66–12.57 ms/frame with draw
+preparation 3.95–7.11 ms and wait-for-GPU 0.62–3.13 ms.
+
+Tail improvement is the headline: the worst steady window's p99 is **35.11 ms** with a **28.5 fps 1% low**
+(frames 6600–6900), and every other steady window's 1% low is ≥29.3 fps — against entry (10)'s worst
+window at p99 97.06 ms / 1% low 10.3 fps. So this is materially closer to a stable 30 fps, but the worst
+1% low still dips just below 30, so it is not yet a guaranteed stable 30 at all times. Honest caveats:
+the island route diverged from entry (10) (this run reaches 4,620 draws/frame vs 3,974 previously), so
+the ranges are not a frame-matched A/B; that the busiest windows here are nonetheless faster than entry
+(10)'s busiest is the encouraging signal, not a precise per-commit attribution. Two single-frame spikes
+remain visible in the maxima (121.26 ms in frames 6300–6600, 136.99 ms in frames 9900–10200) without
+moving those windows' p99/1% lows much. The `TOMO_VK_INVAL_DEFER=1` A/B and a fresh `SSBU_HITCH` capture
+on this build are the next steps before claiming the remaining tail's cause.
 
 ## Caveats
 
