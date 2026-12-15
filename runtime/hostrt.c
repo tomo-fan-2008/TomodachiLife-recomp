@@ -311,6 +311,12 @@ void print_hostfn_summary(FILE *out) {
     free(order);
 }
 
+/* The exclusive-monitor version stripes (runtime.h, issue #65): one allocation for the whole process, handed to the
+ * game and NRO DLLs at bind (gamedll.c/nnro.c) so their stores bump the same counters the exe's stores bump. Each
+ * stripe sits on its own cacheline (stride 8). */
+static _Alignas(64) uint64_t ex_seq_storage[EX_SEQ_STRIPES * 8];
+uint64_t *ex_seq_tab = ex_seq_storage;
+
 /* Called on every failed exclusive store; reports a loop that never succeeds. */
 void stx_diag(Ctx *c, uint64_t a, uint64_t expected, uint64_t seen, uint64_t v, int bits) {
     if (++c->ex_fail == 1000 || c->ex_fail == 100000) {

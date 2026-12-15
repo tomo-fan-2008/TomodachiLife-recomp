@@ -18,6 +18,7 @@ typedef struct {
      * them; only a DLL built from a site list calls them. */
     void (*site_inline)(Ctx *, uint64_t);
     int (*site_midhook)(Ctx *, uint64_t);
+    uint64_t *ex_seq_tab;                      /* appended (issue #65, gamedll.c): shared with the exe's own stores */
 } GameHost;
 
 typedef struct {
@@ -28,6 +29,7 @@ typedef struct {
 } GameTables;
 
 static GameHost host;
+uint64_t *ex_seq_tab;                          /* this DLL's pointer at the exe's stripes (runtime.h); set by game_bind, NULL until then */
 
 void call_indirect(Ctx *c, uint64_t addr) { host.call_indirect(c, addr); }
 void host_import(Ctx *c, int sym) { host.host_import(c, sym); }
@@ -44,6 +46,7 @@ int sky_site_midhook(Ctx *c, uint64_t addr) { return host.site_midhook(c, addr);
 
 __declspec(dllexport) void game_bind(const GameHost *h, GameTables *t) {
     host = *h;
+    ex_seq_tab = h->ex_seq_tab;                /* issue #65: exe and DLL are built from the same tree; an older DLL's GameHost has no such field and copies only what it knows */
     t->fn_table = fn_table;
     t->fn_table_count = &fn_table_count;
     t->dyn_syms = dyn_syms;

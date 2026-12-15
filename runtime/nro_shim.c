@@ -17,6 +17,7 @@ typedef struct {
      * nro_bin_sky); only such a DLL calls them, an older host does not have them */
     void (*site_inline)(Ctx *, uint64_t);
     int (*site_midhook)(Ctx *, uint64_t);
+    uint64_t *ex_seq_tab;                      /* appended (issue #65, nnro.c): shared with the exe's own stores */
 } NroHost;
 typedef struct { uint64_t lp; void (*fn)(Ctx *, uint64_t); } NroResume;
 typedef struct { const FnEntry *fns; int fn_count; const DynSym *syms; int sym_count; const NroResume *resume; int resume_count; } NroTables;
@@ -34,6 +35,7 @@ extern const NroResume CAT(resume_table_, NRO_MODULE)[];       /* landing pads o
 extern const int CAT(resume_count_, NRO_MODULE);
 
 static NroHost host;
+uint64_t *ex_seq_tab;                          /* this module DLL's pointer at the exe's stripes (runtime.h); set by nro_bind, NULL until then */
 
 void call_indirect(Ctx *c, uint64_t addr) { host.call_indirect(c, addr); }
 void host_import(Ctx *c, int sym) { host.host_import(c, sym); }
@@ -48,6 +50,7 @@ int sky_site_midhook(Ctx *c, uint64_t addr) { return host.site_midhook(c, addr);
 
 __declspec(dllexport) void nro_bind(const NroHost *h, void *host_module, NroTables *t) {
     host = *h;
+    ex_seq_tab = h->ex_seq_tab;                /* issue #65: exe and module DLLs are built from the same tree */
     CAT(nromod_, NRO_MODULE).host_module = host_module;
     t->fns = CAT(fn_table_, NRO_MODULE);
     t->fn_count = CAT(fn_table_count_, NRO_MODULE);

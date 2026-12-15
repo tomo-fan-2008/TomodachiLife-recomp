@@ -344,6 +344,7 @@ def exclusive_sequences():
     ldar = lambda size, rt, rn: (size << 30) | (0x08 << 24) | (1 << 23) | (1 << 22) | (31 << 16) | (1 << 15) | (31 << 10) | (rn << 5) | rt
     stlr = lambda size, rt, rn: (size << 30) | (0x08 << 24) | (1 << 23) | (31 << 16) | (1 << 15) | (31 << 10) | (rn << 5) | rt
     add16 = lambda rn: 0x91004000 | (rn << 5) | rn                    # add xN, xN, #16
+    st_plain = lambda size, rt, rn: ((0x39000000, 0x79000000, 0xb9000000, 0xf9000000)[size]) | (rn << 5) | rt   # str b/h/w/x rt, [rn]
     k = 0
     for sz in (0, 1):
         for o0l in (0, 1):
@@ -354,11 +355,20 @@ def exclusive_sequences():
                 seqs.append(([ldxp(sz, o0l, rt, rt2, rn), add16(rn), stxp(sz, o0s, rs, a, b, rn)], rn))   # other address: fails
                 st = (0xf9000000 if sz else 0xb9000000) | (rn << 5) | a                                # str x/w a, [rn]: value changed
                 seqs.append(([ldxp(sz, o0l, rt, rt2, rn), st, stxp(sz, o0s, rs, rt, b, rn)], rn))      # fails (value compare)
+                # ABA (issue #65): the location is changed and then restored to the loaded value, so a value-only
+                # CAS would wrongly succeed. Tagged 'aba': Unicorn's single-thread monitor is not cleared by its own
+                # plain stores, so the reference STXP succeeds - the host must FAIL it (see cmd_check).
+                seqs.append(([ldxp(sz, o0l, rt, rt2, rn), st, st_plain(sz + 2, rt, rn), stxp(sz, o0s, rs, a, b, rn)], rn, 'aba'))
         seqs.append(([ldxp(sz, 0, 1, 2, 31), stxp(sz, 1, 3, 4, 5, 31)], 31))                          # base sp
     for size in range(4):
-        rn, rt, rs, a = _regs(k, 4); k += 1
+        rn, rt, rs, a, b = _regs(k, 5); k += 1
         for o0 in (0, 1):
             seqs.append(([ldxr(size, o0, rt, rn), stxr(size, o0, rs, a, rn)], rn))
+            # ABA (issue #65): store a, then store the loaded value back - STXR must fail on the host (the version
+            # stripe moved), though Unicorn's monitor survives its own stores and its STXR succeeds. Also with the
+            # intervening stores as STLR (ordered stores are plain writes to the monitor too).
+            seqs.append(([ldxr(size, o0, rt, rn), st_plain(size, a, rn), st_plain(size, rt, rn), stxr(size, o0, rs, b, rn)], rn, 'aba'))
+            seqs.append(([ldxr(size, o0, rt, rn), stlr(size, a, rn), stlr(size, rt, rn), stxr(size, o0, rs, b, rn)], rn, 'aba'))
         seqs.append(([ldar(size, rt, rn)], rn))
         seqs.append(([stlr(size, a, rn)], rn))
     return seqs
@@ -398,9 +408,9 @@ def build_extra(fn, main_shapes):
             for kk in range(len(SPECIAL[mode])):
                 tests.append({'key': key + ' [special]', 'word': w, 'stmt': stmt, 'mem': 0, 'rn': rn, 'rm': -1,
                               'fpmode': mode, 'k': kk, 'frm': -1})
-    for ws, rn in exclusive_sequences():
+    for ws, rn, *tag in exclusive_sequences():
         stmts = [fn.lift(w, CODE + 4 * i) for i, w in enumerate(ws)]
-        key = '(sequence) ' + ' ; '.join(_shape_key(md, w) for w in ws)
+        key = ('(sequence-aba) ' if tag else '(sequence) ') + ' ; '.join(_shape_key(md, w) for w in ws)
         tests.append({'key': key, 'word': ws[0], 'words': ws, 'stmt': ' '.join(stmts), 'mem': 1, 'rn': rn, 'rm': -1,
                       'fpmode': 0, 'k': 0, 'frm': -1})
     return tests
@@ -469,6 +479,17 @@ def cmd_check():
         regs += b''.join(uc.reg_read(r).to_bytes(16, 'little') for r in vr)
         regs += struct.pack('<I', (uc.reg_read(A.UC_ARM64_REG_NZCV) >> 28) & 0xf)
         ref = (zlib.crc32(regs), zlib.crc32(bytes(uc.mem_read(WIN_LO, WIN_HI - WIN_LO))))
+        if cat == '(sequence-aba)':
+            # Issue #65: the host must FAIL the STXR/STXP here (an intervening store moved the version stripe, even
+            # though the value came back), while Unicorn's single-thread monitor survives its own stores and
+            # succeeds. False exclusive failure is always architecturally legal; succeeding here is the bug. So for
+            # this category a difference is a pass and an identical result is a failure.
+            if host.get(i) != ref:
+                ok += 1
+                ok_cat[cat] += 1
+            else:
+                bad['(sequence-aba) host unexpectedly matched the reference: ' + t['key']].append(i)
+            continue
         if host.get(i) == ref:
             ok += 1
             ok_special += 1 if t.get('fpmode') else 0
@@ -479,7 +500,7 @@ def cmd_check():
     print('tests: %d   identical: %d   different: %d   (reference faults: %d)' % (len(tests), ok, len(tests) - ok, errors))
     print('  random-state tests: %d identical of %d   floating-point special-operand tests: %d identical of %d'
           % (ok - ok_special, len(tests) - n_special, ok_special, n_special))
-    for cat in ('(plugin)', '(added)', '(sequence)'):
+    for cat in ('(plugin)', '(added)', '(sequence)', '(sequence-aba)'):
         if n_cat[cat]:
             print('  %-10s tests: %d identical of %d' % (cat, ok_cat[cat], n_cat[cat]))
     for key, idxs in sorted(bad.items(), key=lambda kv: -len(kv[1]))[:60]:

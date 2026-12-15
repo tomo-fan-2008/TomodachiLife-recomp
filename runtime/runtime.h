@@ -25,8 +25,10 @@ typedef struct {
     uint64_t fn;                 /* entry address of the lifted function entered most recently */
     const char *in_import;       /* name of the host import currently executing on this context, or NULL */
     uint64_t import_from;        /* guest return address of that import call */
-    uint64_t ex_val2;            /* exclusive monitor, LDXP of two X registers: the second (high) doubleword. Last field on
-                                  * purpose: the offsets of the fields above stay those code built with the older Ctx uses. */
+    uint64_t ex_val2;            /* exclusive monitor, LDXP of two X registers: the second (high) doubleword. */
+    uint64_t ex_seq;             /* version stripe of ex_addr at the LDXR/LDXP (issue #65: the ABA guard below). Last
+                                  * field on purpose: the offsets of the fields above stay those code built with the
+                                  * older Ctx uses. */
 } Ctx;
 
 void call_indirect(Ctx *c, uint64_t addr);
@@ -57,10 +59,43 @@ static inline void r1m(uint64_t a) {
 #else
 #define R1M(a, n) ((void)0)
 #endif
+/* Exclusive-monitor version stripes (issue #65). The old STXR was a value compare-and-swap: if another thread (or a
+ * plain store) changed the location and changed it back between LDXR and STXR, the CAS still matched and the store
+ * went through on a stale reservation - the classic ABA breakage of lock-free code. Real monitors are cleared by
+ * intervening writes. So every guest store bumps a per-stripe version counter BEFORE writing, and LDXR/LDXP snapshot
+ * the counter (the lifter emits `c->ex_seq = ex_seq_at(a)`); STXR/STXP then fail if the stripe moved, whatever the
+ * value. A false failure is always legal on ARM (guest loops retry); a false success is the bug. Residual race,
+ * accepted: the seq read and the CAS are not atomic together, so a writer that bumps, writes, restores and writes
+ * again entirely inside that window can still slip through - the window is a few instructions and the guest's own
+ * retry loop sees a consistent value either way. Stripes are cacheline-padded (8 uint64 per slot) and hashed on
+ * (a >> 4) & 1023, so unrelated addresses almost never share a stripe and neighbouring addresses in one line do
+ * (false sharing of the *version* only ever costs a spurious retry). Host-side bulk writes that bypass the wr,
+ * wrl and wrv helpers (memcpy into guest buffers in host imports) do not bump, except the libc memcpy/memmove/memset in boot.c,
+ * which bump their whole range; rendering uploads write host resources, not guest memory the guest locks on.
+ * The table is one process-wide allocation owned by the exe (hostrt.c) and handed to the game/NRO DLLs at bind
+ * (GameHost/NroHost in gamedll.c/nnro.c); ex_seq_tab is NULL until then (and in a binary that never binds), which
+ * disables the check - the pre-#65 value-CAS behaviour. */
+#define EX_SEQ_STRIPES 1024
+extern uint64_t *ex_seq_tab;
+static inline uint64_t *ex_seq_slot(uint64_t a) { return ex_seq_tab ? &ex_seq_tab[((a >> 4) & (EX_SEQ_STRIPES - 1)) * 8] : NULL; }
+static inline void ex_bump(uint64_t a) { uint64_t *s = ex_seq_slot(a); if (s) __atomic_fetch_add(s, 1, __ATOMIC_ACQ_REL); }
+static inline uint64_t ex_seq_at(uint64_t a) { uint64_t *s = ex_seq_slot(a); return s ? __atomic_load_n(s, __ATOMIC_ACQUIRE) : 0; }
+static inline void ex_bump_span(uint64_t a, uint64_t n) {           /* bump the first and last stripe a range touches */
+    if (!n || !ex_seq_tab) return;
+    ex_bump(a);
+    uint64_t last = a + n - 1;
+    if (((a >> 4) & (EX_SEQ_STRIPES - 1)) != ((last >> 4) & (EX_SEQ_STRIPES - 1))) ex_bump(last);
+}
+static inline void ex_bump_range(uint64_t a, uint64_t n) {          /* every stripe a bulk write touches (boot.c) */
+    if (!n || !ex_seq_tab) return;
+    uint64_t last = a + n - 1;
+    for (uint64_t p = a & ~15ull;; p += 16) { ex_bump(p); if (p >= (last & ~15ull)) break; }
+}
+
 /* Guest memory is mapped at its real address: a guest pointer is a host pointer. */
 #define DEF_MEM(bits) \
     static inline uint##bits##_t rd##bits(uint64_t a) { uint##bits##_t v; memcpy(&v, (void *)(uintptr_t)a, sizeof v); return v; } \
-    static inline void wr##bits(uint64_t a, uint##bits##_t v) { R1M(a, sizeof v); memcpy((void *)(uintptr_t)a, &v, sizeof v); }
+    static inline void wr##bits(uint64_t a, uint##bits##_t v) { R1M(a, sizeof v); ex_bump_span(a, sizeof v); memcpy((void *)(uintptr_t)a, &v, sizeof v); }
 DEF_MEM(8) DEF_MEM(16) DEF_MEM(32) DEF_MEM(64)
 /* LDAR / LDAXR (rda) and STLR / STLXR's ordering (wrl), DMB / DSB (DMB_*): the guest's lock-free code and lock releases are
  * ordered by these. Plain accesses let the compiler move a spinlock's releasing store above the stores it protects (a newer
@@ -71,20 +106,28 @@ DEF_MEM(8) DEF_MEM(16) DEF_MEM(32) DEF_MEM(64)
  * STLR sites (258 in the 1.0.0 lift) pay for the locked form. */
 #define DEF_MEM_AR(bits) \
     static inline uint##bits##_t rda##bits(uint64_t a) { return __atomic_load_n((uint##bits##_t *)(uintptr_t)a, __ATOMIC_ACQUIRE); } \
-    static inline void wrl##bits(uint64_t a, uint##bits##_t v) { R1M(a, sizeof v); __atomic_store_n((uint##bits##_t *)(uintptr_t)a, v, __ATOMIC_SEQ_CST); }
+    static inline void wrl##bits(uint64_t a, uint##bits##_t v) { R1M(a, sizeof v); ex_bump_span(a, sizeof v); __atomic_store_n((uint##bits##_t *)(uintptr_t)a, v, __ATOMIC_SEQ_CST); }
 DEF_MEM_AR(8) DEF_MEM_AR(16) DEF_MEM_AR(32) DEF_MEM_AR(64)
 #define DMB_LD() __atomic_thread_fence(__ATOMIC_ACQUIRE)
 #define DMB_ST() __atomic_thread_fence(__ATOMIC_RELEASE)
 #define DMB_ALL() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 
-/* STXR: store only if the location still holds the value the matching LDXR read. Returns 0 on success. */
+/* STXR: store only if the location still holds the value the matching LDXR read AND its version stripe has not
+ * moved since (issue #65: an ABA round-trip through other values leaves the value equal but the stripe bumped; a
+ * seen == expected in the diagnostic with a failure is exactly that case). Returns 0 on success. A successful
+ * store bumps the stripe itself, so it invalidates every other thread's reservation on the location. */
 void stx_diag(Ctx *c, uint64_t a, uint64_t expected, uint64_t seen, uint64_t v, int bits);
 #define DEF_STX(bits) \
     static inline uint32_t stx##bits(Ctx *c, uint64_t a, uint##bits##_t v) { \
         if (c->ex_addr != a) { stx_diag(c, a, 0, 0, v, -bits); return 1; } \
         c->ex_addr = ~0ull; \
         R1M(a, bits / 8); \
-        if (__sync_bool_compare_and_swap((uint##bits##_t *)(uintptr_t)a, (uint##bits##_t)c->ex_val, v)) { c->ex_fail = 0; return 0; } \
+        if (ex_seq_tab && c->ex_seq != ex_seq_at(a)) { \
+            uint##bits##_t seen; memcpy(&seen, (void *)(uintptr_t)a, sizeof seen); \
+            stx_diag(c, a, c->ex_val, seen, v, -bits); \
+            return 1; \
+        } \
+        if (__sync_bool_compare_and_swap((uint##bits##_t *)(uintptr_t)a, (uint##bits##_t)c->ex_val, v)) { ex_bump_span(a, bits / 8); c->ex_fail = 0; return 0; } \
         uint##bits##_t seen; memcpy(&seen, (void *)(uintptr_t)a, sizeof seen); \
         stx_diag(c, a, c->ex_val, seen, v, bits); \
         return 1; \
@@ -98,15 +141,20 @@ __attribute__((target("cx16"))) static inline uint32_t stxp64(Ctx *c, uint64_t a
     if (c->ex_addr != a) { stx_diag(c, a, 0, 0, lo, -128); return 1; }
     c->ex_addr = ~0ull;
     R1M(a, 16);
+    if (ex_seq_tab && c->ex_seq != ex_seq_at(a)) {          /* issue #65: ABA guard, as in DEF_STX */
+        uint64_t seen; memcpy(&seen, (void *)(uintptr_t)a, sizeof seen);
+        stx_diag(c, a, c->ex_val, seen, lo, -128);
+        return 1;
+    }
     unsigned __int128 expected = ((unsigned __int128)c->ex_val2 << 64) | c->ex_val, v = ((unsigned __int128)hi << 64) | lo;
-    if (__sync_bool_compare_and_swap((unsigned __int128 *)(uintptr_t)a, expected, v)) { c->ex_fail = 0; return 0; }
+    if (__sync_bool_compare_and_swap((unsigned __int128 *)(uintptr_t)a, expected, v)) { ex_bump_span(a, 16); c->ex_fail = 0; return 0; }
     uint64_t seen; memcpy(&seen, (void *)(uintptr_t)a, sizeof seen);
     stx_diag(c, a, c->ex_val, seen, lo, 128);
     return 1;
 }
 
 static inline V128 rdv(uint64_t a, int n) { V128 v; v.d[0] = 0; v.d[1] = 0; memcpy(&v, (void *)(uintptr_t)a, (size_t)n); return v; }
-static inline void wrv(uint64_t a, const V128 *v, int n) { R1M(a, (uint64_t)n); memcpy((void *)(uintptr_t)a, v, (size_t)n); }
+static inline void wrv(uint64_t a, const V128 *v, int n) { R1M(a, (uint64_t)n); ex_bump_span(a, (uint64_t)n); memcpy((void *)(uintptr_t)a, v, (size_t)n); }
 static inline void vzero(V128 *v) { v->d[0] = 0; v->d[1] = 0; }
 
 static inline uint64_t adds64(Ctx *c, uint64_t a, uint64_t b, uint32_t cin) {

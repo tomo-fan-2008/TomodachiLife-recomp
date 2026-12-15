@@ -27,6 +27,7 @@ void guest_unimpl(uint64_t pc, uint32_t insn, const char *what) {
     exit(3);
 }
 void guest_svc(Ctx *c, uint32_t number) { (void)c; guest_trap("svc", number); }
+uint64_t *ex_seq_tab;                          /* issue #65: NULL here (no stripes; the demo is single-threaded) - the real definition is hostrt.c's, handed to the DLLs at bind */
 
 /* ---- imports the lifted code calls through the PLT */
 void imp_memcpy(Ctx *c) { memcpy((void *)c->x[0], (void *)c->x[1], (size_t)c->x[2]); }

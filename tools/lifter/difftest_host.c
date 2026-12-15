@@ -25,6 +25,8 @@ void guest_trap(const char *what, uint64_t addr) { (void)what; (void)addr; }
 void guest_unimpl(uint64_t pc, uint32_t insn, const char *what) { (void)pc; (void)insn; (void)what; }
 void guest_svc(Ctx *c, uint32_t n) { (void)c; (void)n; }
 void stx_diag(Ctx *c, uint64_t a, uint64_t e, uint64_t s, uint64_t v, int bits) { (void)c; (void)a; (void)e; (void)s; (void)v; (void)bits; }   /* exclusive sequences */
+static _Alignas(64) uint64_t ex_seq_storage[EX_SEQ_STRIPES * 8];   /* issue #65: the difftest's own stripes (runtime.h) */
+uint64_t *ex_seq_tab = ex_seq_storage;
 
 static uint64_t rng_state;
 static void rng_seed(uint64_t seed) { rng_state = seed * 0x9E3779B97F4A7C15ULL + 0x1234567ULL; }

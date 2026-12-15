@@ -19,6 +19,7 @@ typedef struct {
     void (*stx_diag)(Ctx *, uint64_t, uint64_t, uint64_t, uint64_t, int);
     void (*site_inline)(Ctx *, uint64_t);      /* appended (game_shim.c): an older DLL copies only the fields it knows */
     int (*site_midhook)(Ctx *, uint64_t);
+    uint64_t *ex_seq_tab;                      /* appended (issue #65): the shared exclusive-monitor version stripes (hostrt.c) */
 } GameHost;
 
 typedef struct {
@@ -97,7 +98,7 @@ const DynSym (*game_dyn_syms_p)[];
 const int *game_dyn_sym_count_p;
 
 __attribute__((constructor)) static void bind_game(void) {
-    GameHost h = {call_indirect, host_import, guest_trap, guest_unimpl, guest_svc, stx_diag, sky_site_inline, sky_site_midhook};
+    GameHost h = {call_indirect, host_import, guest_trap, guest_unimpl, guest_svc, stx_diag, sky_site_inline, sky_site_midhook, ex_seq_tab};
     GameTables t;
     load_game_dll();
     game_bind(&h, &t);

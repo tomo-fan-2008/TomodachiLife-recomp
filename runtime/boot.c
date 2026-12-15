@@ -38,9 +38,9 @@ static void i_posix_memalign(Ctx *c) {
 static void i_usable_size(Ctx *c) { RET(A0 ? _aligned_msize(P(0), 16, 0) : 0); }
 
 /* ---- C strings and memory */
-static void i_memcpy(Ctx *c) { memcpy(P(0), P(1), (size_t)A2); }
-static void i_memmove(Ctx *c) { memmove(P(0), P(1), (size_t)A2); }
-static void i_memset(Ctx *c) { memset(P(0), (int)A1, (size_t)A2); }
+static void i_memcpy(Ctx *c) { ex_bump_range(A0, A2); memcpy(P(0), P(1), (size_t)A2); }    /* issue #65: bump first (runtime.h) */
+static void i_memmove(Ctx *c) { ex_bump_range(A0, A2); memmove(P(0), P(1), (size_t)A2); }
+static void i_memset(Ctx *c) { ex_bump_range(A0, A2); memset(P(0), (int)A1, (size_t)A2); }
 static void i_memcmp(Ctx *c) { RET((int64_t)memcmp(P(0), P(1), (size_t)A2)); }
 static void i_memchr(Ctx *c) { RET(memchr(P(0), (int)A1, (size_t)A2)); }
 static void i_strlen(Ctx *c) { RET(strlen(P(0))); }
