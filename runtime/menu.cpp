@@ -1593,10 +1593,10 @@ static void draw_overlay(void) {
 static void exit_game(void) {                              /* F1 -> Exit game: the exit handlers run, then a hard end if one hangs */
     static volatile LONG once;
     if (InterlockedExchange(&once, 1)) return;
-    printf("menu: exit game\n");
+    printf("menu: exit game (the exit handlers run now; a hard end follows after 4 s if one hangs)\n");
     fflush(stdout);
     CreateThread(NULL, 0, restart_thread, NULL, 0, NULL);
-    CreateThread(NULL, 0, [](LPVOID) -> DWORD { Sleep(4000); fflush(stdout); _Exit(0); return 0; }, NULL, 0, NULL);
+    CreateThread(NULL, 0, [](LPVOID) -> DWORD { Sleep(4000); printf("menu: exit handlers took over 4 s (issue #62): ending now\n"); fflush(stdout); _Exit(0); return 0; }, NULL, 0, NULL);
 }
 static void draw_menu(int cw, int ch) {
     if (ImGui::BeginMainMenuBar()) {

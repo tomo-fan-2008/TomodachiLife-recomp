@@ -1162,7 +1162,7 @@ static SOCKET udp_socket(uint32_t ip, uint16_t port, int timeout_ms) {
 static const char *ip_text(uint32_t ip, char *b) { snprintf(b, 16, "%u.%u.%u.%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255); return b; }
 
 static uint16_t g_upnp_mapped;
-static void upnp_cleanup(void) { if (g_upnp_mapped) upnp_unmap_udp(g_upnp_mapped); }
+static void upnp_cleanup(void) { if (g_upnp_mapped) { uint64_t t = ms_now(); upnp_unmap_udp(g_upnp_mapped); say("host: UPnP: unmap on exit took %llu ms", (unsigned long long)(ms_now() - t)); } }   /* issue #62: timed, so a slow close shows where the seconds went */
 /* The room code where the player sees it: the window's title (display.c), and the clipboard, ready to paste to a friend. */
 static void show_room(const char *what, const char *code, int clip) {
     void display_room_note(const char *s);

@@ -32,7 +32,7 @@
 #pragma comment(lib, "oleaut32.lib")
 
 #define UPNP_WAIT_MS 6000
-#define UPNP_UNMAP_WAIT_MS 4000
+#define UPNP_UNMAP_WAIT_MS 1500   /* issue #62: the exit-time unmap is best-effort politeness; a LAN router that answers does so far inside this, and one that does not gains nothing from 4 s (the lease expires on its own, and the 4 s watchdog in menu exit_game used to cut the lobby-leave packet behind it) */
 
 /* own copies of the two GUIDs, so no uuid.lib is needed */
 static const GUID upnp_clsid_nat = { 0xAE1E00AA, 0x3FD5, 0x403C, { 0x8A, 0x27, 0x2B, 0xBD, 0xC3, 0x0C, 0xD0, 0xE1 } };
