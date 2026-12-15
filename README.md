@@ -6,6 +6,8 @@ PC program. The game's own code is translated to C and compiled for your PC — 
 
 Also for **Linux and Steam Deck** ([docs/LINUX.md](docs/LINUX.md)) and **Android handhelds** ([docs/ANDROID.md](docs/ANDROID.md)).
 
+[![Works with RecompLauncher](https://img.shields.io/badge/works%20with-RecompLauncher-2ea44f)](https://recomplauncher.com)
+
 **Nothing from the game is in this repository or in the release downloads.** You build it on your own PC from your own
 dump, with your own console keys. Not affiliated with or endorsed by Nintendo.
 
@@ -157,6 +159,11 @@ launcher (play, settings, save data, install).
 The same files as a zip: **`Tomodachi-Life-PC.zip`** (unpack it into a folder of its own and run
 `Tomodachi Life Launcher.exe`). A zip named `tomodachi-runtime-...` is not the game: it is a part the installer downloads
 by itself.
+
+With [RecompLauncher](https://recomplauncher.com): give it `Tomodachi-Life-PC.zip` and pick your game copy, the optional
+1.0.4 update and (for `.nsp`/`.xci`/`.nsz`/`.nca` copies) your `prod.keys` — or a dump folder, which needs no keys. It
+builds the game on your PC exactly as the installer above does (about 40 minutes; finished steps are not repeated), and
+plays it with `Tomodachi Life.exe` afterwards.
 
 The installer downloads only what it needs, each file checked against a fixed SHA-256: Python 3.13, LLVM/clang 9, the
 prebuilt runtime of this release (our own code only), libopus and FFmpeg.

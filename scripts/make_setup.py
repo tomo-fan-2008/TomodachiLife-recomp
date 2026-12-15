@@ -67,6 +67,12 @@ def payload(ref, out, top):
             z.writestr(PREFIX + 'build/work/' + name, rt.read(name))
         for name, data in top.items():
             z.writestr(PREFIX + name, data)
+        # RecompLauncher reads its manifest at the top of the zip (issues #74/#75); the archive already carries the
+        # same file beside the top exes, at PREFIX + 'recomplauncher.json', for a folder unpacked by hand
+        try:
+            z.writestr('recomplauncher.json', git('show', '%s:recomplauncher.json' % ref))
+        except subprocess.CalledProcessError:
+            pass
     return buf.getvalue(), m.group(1)
 
 

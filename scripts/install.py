@@ -252,7 +252,7 @@ def ask_files(a):
 # ------------------------------------------------------------------------------------------------------ 1. update
 def step_update(cx):
     a = cx.a
-    if a.no_self_update:
+    if a.no_self_update or os.environ.get('RECOMPLAUNCHER') == '1':      # RecompLauncher, not this program, installs new releases
         return 'skip', 'self-update is off (--no-self-update)'
     if a.dry_run:
         return 'dry', 'would ask GitHub for a newer version (scripts/update.py) and start again if files changed'
@@ -1009,7 +1009,7 @@ def make_plan(cx):
             e = int(e * 12.0 / cx.jobs)
         if s == 'dump' and (a.dump or dump_ok(os.path.join(BUILD, 'dump'))):
             e = 5
-        if s == 'update' and a.no_self_update:
+        if s == 'update' and (a.no_self_update or os.environ.get('RECOMPLAUNCHER') == '1'):
             e = 0
         plan.append({'id': s, 'title': TITLES[s], 'est_s': e})
     return plan

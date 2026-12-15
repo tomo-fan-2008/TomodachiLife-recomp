@@ -44,7 +44,7 @@ EXE = setup.EXE
 PACKAGE_FILES = [EXE, 'SDL3.dll', setup.LAUNCHER, setup.BNTX_PNG]
 OPTIONAL_FILES = ['opus.dll', 'ssbu_glslang.dll']
 # what may be in the zip besides PACKAGE_FILES / OPTIONAL_FILES
-PACKAGE_EXTRA = re.compile(r'^(manifest\.json|README\.txt|LICENSE-[A-Za-z0-9_.-]+\.txt)$')
+PACKAGE_EXTRA = re.compile(r'^(manifest\.json|recomplauncher\.json|README\.txt|LICENSE-[A-Za-z0-9_.-]+\.txt)$')
 
 
 def say(s=''):
@@ -372,6 +372,8 @@ def main():
                 'Prebuilt runtime of the Tomodachi Life native port (our own code only; nothing of the game is in it).\n'
                 'scripts/install.py downloads and checks it; scripts/setup.py --runtime <this folder or zip> uses it, and builds\n'
                 'the game DLL from your own dump with LLVM alone. manifest.json lists the files and their SHA-256.\n')
+    if os.path.isfile(os.path.join(REPO, 'recomplauncher.json')):      # RecompLauncher's manifest (issues #74/#75), at the zip's top
+        shutil.copyfile(os.path.join(REPO, 'recomplauncher.json'), os.path.join(pkg, 'recomplauncher.json'))
     # the files git tracks only: a player's copy (the release zip, a clone) has no untracked or ignored file of this one,
     # and a manifest naming one refused the package on every such copy (0.1.0-beta)
     tracked = setup._git_tracked()

@@ -1,0 +1,225 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Tomodachi Life: Living the Dream",
+  "repo": "tomo-fan-2008/TomodachiLife-recomp",
+  "system": {
+    "windows": { "version": "10" }
+  },
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your copy of Tomodachi Life: Living the Dream (.nsp/.xci/.nsz/.nca, or an extracted dump folder with exefs\\ and romfs\\)",
+      "help": "The optional 1.0.4 update is asked for below; without it the game is built as 1.0.0. A dump folder needs no keys.",
+      "role": "game",
+      "formats": [
+        { "type": "file", "extensions": ["nsp", "xci", "nsz", "nca"], "requires": ["prod_keys"] },
+        { "type": "folder" }
+      ],
+      "check": { "ids": ["010051F0207B2000"] }
+    },
+    {
+      "id": "update",
+      "label": "The 1.0.4 update (.nsp/.nsz/.nca) — optional; without it the game is built as 1.0.0",
+      "role": "update",
+      "optional": true,
+      "formats": [
+        { "type": "file", "extensions": ["nsp", "nsz", "nca"], "requires": ["prod_keys"] }
+      ],
+      "check": { "ids": ["010051F0207B2800"] }
+    },
+    {
+      "id": "prod_keys",
+      "label": "Your prod.keys",
+      "help": "Asked only for .nsp/.xci/.nsz/.nca copies. An extracted dump folder needs no keys.",
+      "role": "key",
+      "formats": [{ "type": "file", "extensions": ["keys"] }]
+    }
+  ],
+  "prepare": {
+    "program": [
+      "Tomodachi-Life-PC/build/work/TomodachiLauncher.exe",
+      "build/work/TomodachiLauncher.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}",
+      "--update={input:update}",
+      "--prod-keys={input:prod_keys}"
+    ],
+    "label": "Building Tomodachi Life from your copy (about 40 minutes the first time; about 20 for an update)",
+    "done": ["{install}/Tomodachi-Life-PC/build/work/tomodachi_game.dll"],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": [
+      "Tomodachi-Life-PC/Tomodachi Life.exe",
+      "Tomodachi Life.exe",
+      "Tomodachi-Life-PC/build/work/TomodachiLauncher.exe",
+      "build/work/TomodachiLauncher.exe"
+    ],
+    "args": ["--play"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        { "path": "{install}/Tomodachi-Life-PC/build/config/graphics.ini" }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "renderer",
+      "label": "Renderer",
+      "group": "Display and graphics",
+      "choices": [
+        { "label": "Auto (recommended)", "set": { "renderer": "auto" } },
+        { "label": "Always Vulkan", "set": { "renderer": "always_vulkan" } },
+        { "label": "OpenGL", "set": { "renderer": "opengl" } }
+      ],
+      "defaults": { "renderer": "auto" },
+      "help": "Auto uses OpenGL on NVIDIA cards and Vulkan on every other card."
+    },
+    {
+      "id": "window",
+      "label": "Display",
+      "choices": [
+        { "label": "Window", "set": { "window": "windowed" } },
+        { "label": "Borderless", "set": { "window": "borderless" } },
+        { "label": "Fullscreen", "set": { "window": "fullscreen" } }
+      ],
+      "defaults": { "window": "windowed" }
+    },
+    {
+      "id": "window_size",
+      "label": "Window size",
+      "choices": [
+        { "label": "1280 x 720", "set": { "width": "1280", "height": "720" } },
+        { "label": "1600 x 900", "set": { "width": "1600", "height": "900" } },
+        { "label": "1920 x 1080", "set": { "width": "1920", "height": "1080" } },
+        { "label": "2560 x 1440", "set": { "width": "2560", "height": "1440" } },
+        { "label": "3840 x 2160", "set": { "width": "3840", "height": "2160" } }
+      ],
+      "defaults": { "width": "1280", "height": "720" }
+    },
+    {
+      "id": "resolution_scale",
+      "label": "Resolution",
+      "choices": [
+        { "label": "540p", "set": { "resolution_scale": "0.5" } },
+        { "label": "720p", "set": { "resolution_scale": "0.6667" } },
+        { "label": "1080p (console)", "set": { "resolution_scale": "1.0" } },
+        { "label": "1620p", "set": { "resolution_scale": "1.5" } },
+        { "label": "4K", "set": { "resolution_scale": "2.0" } }
+      ],
+      "defaults": { "resolution_scale": "1.0" },
+      "help": "The internal render resolution. Lower it on a weak graphics card."
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "choices": [
+        { "label": "Automatic", "set": { "vsync": "auto" } },
+        { "label": "Follow the display", "set": { "vsync": "display" } },
+        { "label": "Own 60 Hz clock", "set": { "vsync": "clock" } },
+        { "label": "Off", "set": { "vsync": "off" } }
+      ],
+      "defaults": { "vsync": "auto" }
+    },
+    {
+      "id": "frame_rate",
+      "label": "Frame rate",
+      "choices": [
+        { "label": "60 fps", "set": { "frame_rate": "60" } },
+        { "label": "60 fps, 30 when the PC falls behind", "set": { "frame_rate": "auto" } },
+        { "label": "30 fps (as on the console)", "set": { "frame_rate": "30" } }
+      ],
+      "defaults": { "frame_rate": "60" }
+    },
+    {
+      "id": "widescreen",
+      "label": "Widescreen",
+      "choices": [
+        { "label": "Off (16:9)", "set": { "widescreen": "off" } },
+        { "label": "Fit the screen (up to 21:9)", "set": { "widescreen": "auto" } }
+      ],
+      "defaults": { "widescreen": "off" }
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "group": "Sound",
+      "choices": [
+        { "label": "System", "set": { "volume": "auto" } },
+        { "label": "0 %", "set": { "volume": "0" } },
+        { "label": "10 %", "set": { "volume": "10" } },
+        { "label": "20 %", "set": { "volume": "20" } },
+        { "label": "30 %", "set": { "volume": "30" } },
+        { "label": "40 %", "set": { "volume": "40" } },
+        { "label": "50 %", "set": { "volume": "50" } },
+        { "label": "60 %", "set": { "volume": "60" } },
+        { "label": "70 %", "set": { "volume": "70" } },
+        { "label": "80 %", "set": { "volume": "80" } },
+        { "label": "90 %", "set": { "volume": "90" } },
+        { "label": "100 %", "set": { "volume": "100" } }
+      ],
+      "defaults": { "volume": "auto" }
+    },
+    {
+      "id": "language",
+      "label": "Language",
+      "choices": [
+        { "label": "Automatic", "set": { "language": "auto" } },
+        { "label": "English (US)", "set": { "language": "en-US" } },
+        { "label": "English (UK)", "set": { "language": "en-GB" } },
+        { "label": "Francais (Canada)", "set": { "language": "fr-CA" } },
+        { "label": "Francais (France)", "set": { "language": "fr" } },
+        { "label": "Deutsch", "set": { "language": "de" } },
+        { "label": "Espanol (Latinoamerica)", "set": { "language": "es-419" } },
+        { "label": "Espanol (Espana)", "set": { "language": "es" } },
+        { "label": "Italiano", "set": { "language": "it" } },
+        { "label": "Nederlands", "set": { "language": "nl" } },
+        { "label": "Japanese", "set": { "language": "ja" } },
+        { "label": "Korean", "set": { "language": "ko" } },
+        { "label": "Chinese (Simplified)", "set": { "language": "zh-Hans" } },
+        { "label": "Chinese (Traditional)", "set": { "language": "zh-Hant" } }
+      ],
+      "defaults": { "language": "auto" }
+    },
+    {
+      "id": "mouse",
+      "label": "Mouse controls",
+      "choices": [
+        { "label": "Off", "set": { "mouse": "off" } },
+        { "label": "On", "set": { "mouse": "on" } }
+      ],
+      "defaults": { "mouse": "off" },
+      "help": "On: the mouse moves the game's hand (left click = A, right click = B, wheel = ZL/ZR)."
+    }
+  ],
+  "saves": [
+    "{install}/Tomodachi-Life-PC/build/userdata",
+    "{install}/Tomodachi-Life-PC/build/config/graphics.ini"
+  ],
+  "folders": {
+    "game": [
+      { "path": "{install}/Tomodachi-Life-PC/build/dump" }
+    ],
+    "logs": [
+      { "path": "{install}/Tomodachi-Life-PC/build/logs" }
+    ],
+    "mods": [
+      { "path": "{install}/Tomodachi-Life-PC/build/mods" }
+    ],
+    "saves": [
+      { "path": "{install}/Tomodachi-Life-PC/build/userdata" }
+    ]
+  },
+  "actions": [
+    { "id": "mods", "label": "Open Mods Folder", "help": "One folder per mod, in the layout made for emulators (LayeredFS).", "open": "mods" },
+    { "id": "saves", "label": "Open Saves Folder", "open": "saves" },
+    { "id": "logs", "label": "Open Logs Folder", "open": "logs" }
+  ]
+}

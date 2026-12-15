@@ -19,6 +19,9 @@
  * --import <folder>: SAVE DATA > IMPORT A SAVE with that folder (no dialog), the result printed; for tests.
  * --import-mii <file.ltd> <slot>: IMPORT A MII over the resident in that slot (0..69), no dialog; for tests.
  * --bootstrap: the installer's private Python (boot::bootstrap), no window; the INSTALL screen's first step runs it.
+ * --prepare [--game=<file|dump folder>] [--update=<file>] [--prod-keys=<file>]: RecompLauncher's setup step
+ *             (recomplauncher.json), no window: wraps scripts\install.py, prints "progress <0..1> <text>" lines and,
+ *             for a wrong pick, "wrong-input <id> <reason>" last; "progress 1 Already built" when nothing changed.
  * --play: straight into the game, no window while it runs, gone when it is quit (Tomodachi Life.exe at the top of the
  *          folder, launcher\start.c); the window when the game cannot start or ends with an error.
  * Built by scripts\build_launcher.sh (clang, SDL3 of ..\ssbu-recomp\deps, third_party\stb). */
@@ -52,6 +55,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <cwctype>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -1730,10 +1734,242 @@ void set_icon(SDL_Window* win) {
     SDL_DestroySurface(s);
 }
 
+/* ------------------------------------------------------------------ --prepare: RecompLauncher's setup step
+ * No window, like --bootstrap. RecompLauncher runs this exe (recomplauncher.json: "prepare") after the player picks
+ * their copy, keys and the optional update, and reads "progress <0..1> <text>" lines from stdout; every other line
+ * is only shown on a failure (the last 10), so the reason is printed last. It wraps the same installer the INSTALL
+ * screen runs (boot::bootstrap for Python, then scripts\install.py --progress-json) and translates its ##ssbu events
+ * into the plan's expected seconds. install.py is resumable and skips finished steps, and when the game is already
+ * built from the same inputs for this release it prints "progress 1 Already built" instead of starting it at all.
+ * With no --game (RecompLauncher's keeps_copy rebuild: the copy was deleted) the kept dump in build\dump is rebuilt
+ * from; the arguments are single ("--game=<path>") so the launcher can leave that one out. */
+fs::path prepare_python() {      // Launcher::python(), which needs the window class
+    if (is_file(g_repo / "deps" / "python" / "python.exe")) return g_repo / "deps" / "python" / "python.exe";
+    std::string p;
+    if (FILE* f = _wfopen((g_build / "python_path.txt").wstring().c_str(), L"rb")) { char b[1024]; if (fgets(b, sizeof b, f)) p = b; fclose(f); }
+    while (!p.empty() && (p.back() == '\n' || p.back() == '\r' || p.back() == ' ')) p.pop_back();
+    return p.empty() ? fs::path() : fs::u8path(p);
+}
+bool prepare_installed() { return is_file(g_exe) && is_file(g_work / "tomodachi_game.dll"); }      // Launcher::installed()
+bool prepare_outdated() {      // Launcher::outdated(): install_state.json's version against version.txt
+    std::string st, want;
+    if (FILE* f = _wfopen((g_build / "install_state.json").wstring().c_str(), L"rb")) { char b[4096]; for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) st.append(b, n); fclose(f); }
+    if (FILE* f = _wfopen((g_repo / "version.txt").wstring().c_str(), L"rb")) { char b[64] = ""; if (fgets(b, sizeof b, f)) want = b; fclose(f); }
+    while (!want.empty() && strchr("\r\n \t", want.back())) want.pop_back();
+    return !st.empty() && !want.empty() && is_file(g_repo / "scripts" / "install.py") && parse_json(st)["version"].str() != want;
+}
+bool dump_ready(const fs::path& d) {      // scripts/install.py's dump_ok: exefs\main and the game's RomFS folders
+    return is_file(d / "exefs" / "main") && is_dir(d / "romfs" / "Layout") && is_dir(d / "romfs" / "Mii") && is_dir(d / "romfs" / "Pack");
+}
+std::string lower_of(std::string s) { for (char& c : s) c = char(tolower((unsigned char)c)); return s; }
+bool path_eq(const std::string& a, const std::string& b) {      // the same file, however it was spelled when recorded
+    if (a.empty() || b.empty()) return a.empty() && b.empty();
+    std::error_code e1, e2;
+    std::wstring x = fs::weakly_canonical(fs::u8path(a), e1).wstring(), y = fs::weakly_canonical(fs::u8path(b), e2).wstring();
+    if (e1 || e2) { x = fs::u8path(a).wstring(); y = fs::u8path(b).wstring(); }
+    for (wchar_t& c : x) c = towlower(c);
+    for (wchar_t& c : y) c = towlower(c);
+    while (!x.empty() && x.back() == L'\\') x.pop_back();
+    while (!y.empty() && y.back() == L'\\') y.pop_back();
+    for (wchar_t& c : x) if (c == L'/') c = L'\\';
+    for (wchar_t& c : y) if (c == L'/') c = L'\\';
+    return x == y;
+}
+bool ext_is(const fs::path& p, const char* const* exts, size_t n) {
+    const std::string e = lower_of(p.extension().u8string());
+    for (size_t i = 0; i < n; i++) if (e == std::string(".") + exts[i]) return true;
+    return false;
+}
+
+int prepare_mode(int argc, char** argv) {
+    std::string game, update, keys;
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i];
+        auto take = [&](const char* flag, std::string& out) {
+            const std::string f = flag;
+            if (a.rfind(f + "=", 0) == 0) out = a.substr(f.size() + 1);
+            else if (a == f && i + 1 < argc) out = argv[++i];
+        };
+        take("--game", game);
+        take("--update", update);
+        take("--prod-keys", keys);
+        take("--keys", keys);
+        take("--dump", game);      // a dump folder given under its own name is still the game input
+    }
+    SetEnvironmentVariableA("PYTHONIOENCODING", "utf-8");      // as start_setup: file names such as "Tomodachi Life(TM)_ ..."
+    SetEnvironmentVariableA("PYTHONUNBUFFERED", "1");
+    SetEnvironmentVariableA("PYTHONUTF8", "1");
+    SetEnvironmentVariableA("RECOMPLAUNCHER", "1");            // never self-update under RecompLauncher (install.py also passes --no-self-update)
+    auto progress = [](double f, const std::string& t) {
+        printf("progress %.3f %s\n", std::max(0.0, std::min(1.0, f)), t.c_str());
+        fflush(stdout);
+    };
+    auto wrong_input = [](const char* id, const std::string& why) {      // printed last, so the player reads the reason
+        printf("wrong-input %s %s\n", id, why.c_str());
+        fflush(stdout);
+        return 1;
+    };
+    auto plain_fail = [](const std::string& why) { printf("%s\n", why.c_str()); fflush(stdout); return 1; };
+    if (!is_file(g_repo / "scripts" / "install.py"))
+        return plain_fail("scripts\\install.py is missing: unpack the whole Tomodachi-Life-PC.zip into a folder of its own, then set up again.");
+    const bool ready = dump_ready(g_build / "dump");
+    bool game_is_dump = false;
+    if (!game.empty()) {
+        const fs::path p = fs::u8path(game);
+        if (is_dir(p)) {
+            if (is_dir(p / "exefs") && is_dir(p / "romfs")) game_is_dump = true;      // --dump; a folder holding a package goes as --base, install.py looks inside
+            else if (!is_dir(p / "exefs") && !is_dir(p / "romfs")) { /* a folder of game files: install.py's scan decides */ }
+        } else if (is_file(p)) {
+            static const char* const kBaseExt[] = {"nsp", "xci", "nsz", "nca"};
+            if (!ext_is(p, kBaseExt, 4)) return wrong_input("game", "That isn't a Tomodachi Life package (.nsp, .xci, .nsz or .nca) or a dump folder (exefs\\ and romfs\\). Pick your copy of the game.");
+        } else return wrong_input("game", "Your game copy was not found there. Pick it again (a .nsp/.xci/.nsz/.nca file, or a dump folder with exefs\\ and romfs\\).");
+    }
+    if (!update.empty()) {
+        const fs::path p = fs::u8path(update);
+        static const char* const kUpdExt[] = {"nsp", "nsz", "nca"};
+        if (!is_file(p)) {
+            if (!game.empty() || !ready) return wrong_input("update", "The 1.0.4 update file was not found there. Pick it again, or clear it to build the game as 1.0.0.");
+            update.clear();      // rebuilding from the kept dump: the update file itself is not needed again
+        } else if (!ext_is(p, kUpdExt, 3)) return wrong_input("update", "That isn't the 1.0.4 update (.nsp, .nsz or .nca). Pick the update file, or clear it to build the game as 1.0.0.");
+    }
+    if (!keys.empty() && !is_file(fs::u8path(keys))) {
+        if (!game.empty() || !ready) return wrong_input("prod_keys", "prod.keys was not found there. Pick the prod.keys dumped from your Switch.");
+        keys.clear();
+    }
+    // already built for this release, from these inputs: install.py would only skip every step
+    if (prepare_installed() && !prepare_outdated()) {
+        bool same = game.empty() && update.empty() && keys.empty();
+        if (!same) {
+            std::string st;
+            if (FILE* f = _wfopen((g_build / "install_state.json").wstring().c_str(), L"rb")) { char b[4096]; for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) st.append(b, n); fclose(f); }
+            const Json in = parse_json(st)["inputs"];
+            same = in.kind == Json::kObj &&
+                   (game.empty() || path_eq(game_is_dump ? in["dump"].str() : in["base"].str(), game)) &&
+                   (update.empty() || path_eq(in["update"].str(), update)) &&
+                   (keys.empty() || path_eq(in["keys_file"].str(), keys));
+        }
+        if (same) { printf("progress 1 Already built\n"); fflush(stdout); return 0; }
+    }
+    if (game.empty() && !ready)
+        return wrong_input("game", "The copy you picked is gone, and the extracted game in this folder's build\\dump is gone too. Pick your copy of the game again.");
+    const fs::path log = g_build / "logs" / "launcher_install.log";      // the INSTALL screen's log, where install.py's full output goes
+    fs::path py = prepare_python();
+    if (py.empty() || !boot::python_ok(py)) {      // the installer's first step (the INSTALL screen runs it the same way)
+        progress(0.01, "Setting up the installer's Python");
+        Child child;
+        if (!child.start(boot::quote(g_self) + L" --bootstrap", g_repo, log))
+            return plain_fail("The installer's first step could not be started.");
+        std::string last;
+        while (true) {
+            for (const std::string& l : child.take_lines()) last = l;
+            if (child.running()) { Sleep(100); continue; }
+            break;
+        }
+        const int code = child.finish();
+        for (const std::string& l : child.take_lines()) last = l;
+        py = prepare_python();
+        if (code != 0 || py.empty() || !boot::python_ok(py)) {
+            if (!last.empty()) printf("%s\n", last.c_str());
+            return plain_fail("The installer's Python could not be set up (it needs the internet the first time). See build\\logs\\launcher_install.log, then press Set Up again.");
+        }
+    }
+    std::wstring cmd = boot::quote(py) + L" -u " + boot::quote(g_repo / "scripts" / "install.py") +
+                       L" --no-gui --progress-json --no-self-update --no-shortcuts --build-dir " + boot::quote(g_build);
+    if (game_is_dump) cmd += L" --dump " + boot::quote(fs::u8path(game));
+    else if (!game.empty()) cmd += L" --base " + boot::quote(fs::u8path(game));
+    if (!update.empty()) cmd += L" --update " + boot::quote(fs::u8path(update));
+    if (!keys.empty()) cmd += L" --keys " + boot::quote(fs::u8path(keys));
+    struct PStep { std::string id, title; double est; int state; };
+    std::vector<PStep> steps;
+    int cur = -1;
+    double step_done = 0, step_total = 0;
+    ULONGLONG step_t0 = GetTickCount64(), last_shown = 0;
+    std::string fail, hint, last_line;
+    auto frac_now = [&]() {
+        double total = 0, done = 0;
+        for (const PStep& s : steps) total += s.est;
+        for (int k = 0; k < int(steps.size()); k++) {
+            if (steps[k].state == 2) done += steps[k].est;
+            else if (k == cur) {
+                const double el = (GetTickCount64() - step_t0) / 1000.0;
+                const double f = step_total > 0 ? step_done / step_total : std::min(0.95, el / steps[k].est);
+                done += steps[k].est * std::min(1.0, f);
+            }
+        }
+        return total > 0 ? done / total : 0.0;
+    };
+    auto show = [&]() {
+        progress(frac_now(), cur >= 0 && cur < int(steps.size()) ? steps[cur].title : "Building Tomodachi Life");
+        last_shown = GetTickCount64();
+    };
+    auto event = [&](const Json& j) {
+        const std::string ev = j["ev"].str();
+        if (ev == "plan") {
+            steps.clear();
+            for (const Json& s : j["steps"].a) steps.push_back({s["id"].str(), s["title"].str(), std::max(1.0, s["est_s"].n), 0});
+        } else if (ev == "step") {
+            const std::string id = j["id"].str(), st = j["state"].str();
+            int k = 0;
+            while (k < int(steps.size()) && steps[k].id != id) k++;
+            if (k == int(steps.size())) steps.push_back({id, id, 1, 0});
+            if (st == "start") { steps[k].state = 1; cur = k; step_t0 = GetTickCount64(); step_done = step_total = 0; show(); }
+            else { steps[k].state = 2; if (cur == k) cur = -1; if (st == "fail" && fail.empty()) fail = j["msg"].str(); if (st == "done" || st == "skip") show(); }
+        } else if (ev == "progress") {
+            step_done = j["done"].n; step_total = j["total"].n;
+            show();
+        } else if (ev == "error") {
+            fail = j["msg"].str(); hint = j["hint"].str();
+        } else if (ev == "done" && !j["ok"].b && fail.empty()) fail = j["msg"].str();
+    };
+    Child child;
+    if (!child.start(cmd, g_repo, log)) return plain_fail("The installer's Python could not be started.");
+    progress(0.01, "Building Tomodachi Life from your copy");
+    while (true) {
+        for (const std::string& l : child.take_lines()) {
+            if (l.rfind("##ssbu ", 0) == 0) event(parse_json(l.substr(7)));
+            else {
+                const size_t a = l.find_first_not_of(" \t");
+                if (a != std::string::npos) last_line = l.substr(a);
+            }
+        }
+        if (child.running()) {
+            if (!steps.empty() && GetTickCount64() - last_shown > 30000) show();      // a long step (unpacking, compiling) still prints now and then
+            Sleep(100);
+            continue;
+        }
+        break;
+    }
+    const int code = child.finish();
+    for (const std::string& l : child.take_lines()) {
+        if (l.rfind("##ssbu ", 0) == 0) event(parse_json(l.substr(7)));
+        else {
+            const size_t a = l.find_first_not_of(" \t");
+            if (a != std::string::npos) last_line = l.substr(a);
+        }
+    }
+    if (code == 0 && prepare_installed()) { progress(1.0, "Done: Tomodachi Life is built"); return 0; }
+    const std::string why = fail.empty() ? last_line : fail;
+    auto has = [&](const char* s) { return why.find(s) != std::string::npos; };
+    if (has("dump folder") && has("has no"))
+        return wrong_input("game", "That folder is not a Tomodachi Life dump: it needs exefs\\ and romfs\\ inside. Pick the folder that holds both, or your .nsp/.xci/.nsz/.nca copy.");
+    if (has("missing:") && has("base game"))
+        return wrong_input("game", "Tomodachi Life (.nsp/.xci/.nsz/.nca) was not found in that pick. Pick your copy of the game, or a dump folder with exefs\\ and romfs\\.");
+    if (has("missing:") && has("prod.keys"))
+        return wrong_input("prod_keys", "prod.keys was not found. Pick the prod.keys dumped from your Switch (asked for only with .nsp/.xci/.nsz/.nca copies).");
+    if (has("base game") && has("not found"))
+        return wrong_input("game", "The base game file was not found in that folder. Pick the folder the .nsp/.xci/.nsz/.nca is in, or the file itself.");
+    if (has("update") && has("not found"))
+        return wrong_input("update", "The 1.0.4 update file was not found. Pick it again, or clear it to build the game as 1.0.0.");
+    if (!hint.empty()) printf("%s\n", hint.c_str());
+    if (!why.empty()) return plain_fail(why);
+    return plain_fail("The build stopped with an error. See build\\logs\\launcher_install.log, fix what it says, then press Set Up again.");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "--bootstrap")) { paths_init(); return boot::bootstrap(); }      // the INSTALL screen's first step: no window
+    if (argc > 1 && !strcmp(argv[1], "--prepare")) { paths_init(); return prepare_mode(argc, argv); }      // RecompLauncher's setup step: no window
     if (argc > 7 && !strcmp(argv[1], "--shortcut")) return boot::make_shortcut(argv + 2);
     const char* shot = nullptr;
     std::string shot_screen;
