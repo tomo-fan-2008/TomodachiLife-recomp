@@ -4429,7 +4429,7 @@ static int draw_prepare(unsigned prim) {
             printf("nvn_vk_windraw: off %d targets %d vp %.0f %.0f %.0f %.0f (%d) sc %d %d %d %d (%d) mask %x blend %x pass %dx%d prim %u\n", R.render_off, R.have_targets, R.viewport[0], R.viewport[1], R.viewport[2], R.viewport[3],
                    R.have_viewport, R.scissor[0], R.scissor[1], R.scissor[2], R.scissor[3], R.have_scissor, (unsigned)R.chanmask, (unsigned)R.blend_on, R.pass_w, R.pass_h, prim);
     }
-    static const int8_t topo[7] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, -1, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN};
+    static const int8_t topo[7] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN};      /* prim 2 (line loop; no Vulkan topology): a strip, the closing segment is added by the draw ops (issue #55) */
     static const uint8_t tclass[7] = {0, 1, 1, 1, 2, 2, 2};
     if (!R.have_targets || R.render_off) return 0;
     if (prim > 6 || topo[prim] < 0) { static char msg[64]; snprintf(msg, sizeof msg, "a draw with NVN primitive type %u", prim); nvn_vk_missing(msg); return 0; }
@@ -5510,7 +5510,22 @@ static void exec(const Cmd *m, int depth) {
     case OP_DRAW_ARRAYS:
         { LONG64 t0 = tk(); int ok = draw_prepare((unsigned)a[0]); g_tm[8] += tk() - t0; { int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), ok, m, 0, NULL); } if (!ok) { R.frame_skipped++; nvn_front_count(1, 1); break; } }
         if (D.has_ckpt) ckpt_mark(0, (unsigned)a[0], (uint32_t)a[2], (uint32_t)a[4], (uint32_t)a[1], 0, 0);
-        vkCmdDraw(R.cmd, (uint32_t)a[2], (uint32_t)a[4], (uint32_t)a[1], (uint32_t)a[3]);
+        if (a[0] == 2 && a[2] > 2) {             /* line loop (issue #55): Vulkan has no loop topology; the strip is drawn from a staged index buffer (0..count-1, 0) so the closing segment exists */
+            uint32_t cnt = (uint32_t)a[2];
+            uint64_t bytes = ((uint64_t)cnt + 1) * 4, pos = (R.ring_pos + RING_ALIGN - 1) & ~(uint64_t)(RING_ALIGN - 1);
+            if (cnt <= 262144 && pos + bytes <= R.ring_size) {
+                uint64_t off = ring_raw(NULL, bytes);
+                uint32_t *dst = (uint32_t *)((uint8_t *)R.ring_mem.map + off);
+                for (uint32_t i = 0; i < cnt; i++) dst[i] = i;
+                dst[cnt] = 0;
+                vkCmdBindIndexBuffer(R.cmd, R.ring, off, VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexed(R.cmd, cnt + 1, (uint32_t)a[4], 0, (int32_t)a[1], (uint32_t)a[3]);
+                { static int ll; if (ll++ < 5) printf("nvn_vk: line-loop draw of %u vertices closed with a staged index buffer\n", cnt); }
+            } else {
+                vkCmdDraw(R.cmd, cnt, (uint32_t)a[4], (uint32_t)a[1], (uint32_t)a[3]);      /* too large to stage: a strip, closing segment skipped */
+                { static int ll; if (ll++ < 5) printf("nvn_vk: line-loop draw of %u vertices drawn as a strip (closing segment skipped)\n", cnt); }
+            }
+        } else vkCmdDraw(R.cmd, (uint32_t)a[2], (uint32_t)a[4], (uint32_t)a[1], (uint32_t)a[3]);
         R.frame_draws++; g_cmd_draws++; nvn_front_count(0, 1);
         break;
     case OP_DRAW_ELEMENTS: {
@@ -5524,6 +5539,20 @@ static void exec(const Cmd *m, int depth) {
         vkCmdBindIndexBuffer(R.cmd, ib.buf, ib.off, t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         if (D.has_ckpt) ckpt_mark(1, (unsigned)a[0], (uint32_t)count, (uint32_t)a[6], 0, (int32_t)a[4], t);
         vkCmdDrawIndexed(R.cmd, (uint32_t)count, (uint32_t)a[6], 0, (int32_t)a[4], (uint32_t)a[5]);
+        if (a[0] == 2 && count > 2) {            /* line loop (issue #55): the strip above lacks the closing segment; draw it (last index, first index) from a staged pair */
+            unsigned sz = 1u << t;
+            uint64_t pos = (R.ring_pos + RING_ALIGN - 1) & ~(uint64_t)(RING_ALIGN - 1);
+            if (pos + 2ull * sz <= R.ring_size) {
+                uint64_t off = ring_raw(NULL, 2ull * sz);
+                uint8_t *dst = (uint8_t *)R.ring_mem.map + off;
+                memcpy(dst, (const uint8_t *)P(a[3]) + (uint64_t)(count - 1) * sz, sz);
+                memcpy(dst + sz, (const uint8_t *)P(a[3]), sz);
+                vkCmdSetPrimitiveTopology(R.cmd, VK_PRIMITIVE_TOPOLOGY_LINE_LIST); g_topo_last = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+                vkCmdBindIndexBuffer(R.cmd, R.ring, off, t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexed(R.cmd, 2, (uint32_t)a[6], 0, (int32_t)a[4], (uint32_t)a[5]);
+                { static int ll; if (ll++ < 5) printf("nvn_vk: line-loop draw of %d indices closed with a staged segment\n", count); }
+            } else { static int ll; if (ll++ < 5) printf("nvn_vk: line-loop draw of %d indices: closing segment skipped (stream ring full)\n", count); }
+        }
         R.frame_draws++; g_cmd_draws++; nvn_front_count(0, 1);
         break;
     }
