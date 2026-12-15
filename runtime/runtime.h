@@ -65,10 +65,13 @@ DEF_MEM(8) DEF_MEM(16) DEF_MEM(32) DEF_MEM(64)
 /* LDAR / LDAXR (rda) and STLR / STLXR's ordering (wrl), DMB / DSB (DMB_*): the guest's lock-free code and lock releases are
  * ordered by these. Plain accesses let the compiler move a spinlock's releasing store above the stores it protects (a newer
  * clang does, LLVM 9 happened not to: the Linux and Android builds corrupted the game's lists, 2026-11-03), and an arm64 host
- * reorders them itself. On x86 the acquire / release forms cost no instruction, only the full fence is an mfence. */
+ * reorders them itself. On x86 the acquire load is still a plain move and only the full fence is an mfence, but the release
+ * store is seq_cst (an xchg): STLR followed by LDAR must not reorder on ARM (RCsc), and two plain x86 moves let the store
+ * sit in the store buffer while the load reads the other side stale -- the SB litmus gave (0,0) (issue #65). Only the guest's
+ * STLR sites (258 in the 1.0.0 lift) pay for the locked form. */
 #define DEF_MEM_AR(bits) \
     static inline uint##bits##_t rda##bits(uint64_t a) { return __atomic_load_n((uint##bits##_t *)(uintptr_t)a, __ATOMIC_ACQUIRE); } \
-    static inline void wrl##bits(uint64_t a, uint##bits##_t v) { R1M(a, sizeof v); __atomic_store_n((uint##bits##_t *)(uintptr_t)a, v, __ATOMIC_RELEASE); }
+    static inline void wrl##bits(uint64_t a, uint##bits##_t v) { R1M(a, sizeof v); __atomic_store_n((uint##bits##_t *)(uintptr_t)a, v, __ATOMIC_SEQ_CST); }
 DEF_MEM_AR(8) DEF_MEM_AR(16) DEF_MEM_AR(32) DEF_MEM_AR(64)
 #define DMB_LD() __atomic_thread_fence(__ATOMIC_ACQUIRE)
 #define DMB_ST() __atomic_thread_fence(__ATOMIC_RELEASE)
