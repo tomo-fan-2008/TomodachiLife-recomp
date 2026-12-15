@@ -1814,7 +1814,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
                 emit(&h, "layout(location = 2) uniform float mx_wide = 1.0;\n"
                          "layout(location = 3) uniform float mx_wfill = 0.0;\n"
                          "void mx_wide_fix() { float x = gl_Position.x, w = gl_Position.w, q = abs(mx_wide);\n"
-                         "  if (mx_wfill > 0.0 && abs(w - 1.0) > 1e-4 && w > 0.0 && abs(x) >= (mx_wfill - 1e-3) * w) { gl_Position.x = sign(x) * w; return; }\n"
+                         "  if (mx_wfill > 0.0 && abs(w - 1.0) > 1e-4 && w > 0.0 && abs(x) >= (mx_wfill - 1e-3) * w && abs(gl_Position.y) >= 0.99 * w) { gl_Position.x = sign(x) * w; return; }\n"   /* issue #46: the y term keeps small near-edge art (Mii-location icons, the NEW bubble) from being stretched to the screen edge by the fill snap; fills/backdrops are full-height quads whose corners satisfy it */
                          "  if (q == 1.0 || abs(w - 1.0) > 1e-4) return;\n"
                          "  if (mx_wide < 0.0 && (abs(abs(x / w) - 1.0) < 1e-4 || abs(abs(x / w) - 3.0) < 1e-4)) return;\n"
                          "  gl_Position.x = x * q; }\n");
