@@ -133,7 +133,13 @@ Vulkan busy frames are CPU-bound in preparation, not GPU-bound: draw preparation
 - The kept/trusted decision depends on the **write watch**: one scan per batch over guest
   pages; a range is trusted only when the last scan that applied asked for its chunks
   (`DEVELOPMENT.md`, "Write watch"). That scan is correctness-sensitive — shortcutting it
-  was explicitly ruled out in the log — and it is 7–9% of a core in the busiest view.
+  was explicitly ruled out in the log — and it is 7–9% of a core in the busiest view. The
+  *validation* side got cheaper on 2026-12-15 without touching the scan: the sampler memo,
+  `ring_put` reuse and the `bx_scan` memo now ask the bounded question (`SSBU_VK_WWLE`) —
+  trusted and newest stamp still <= the remembered one — stopping at the first page past
+  the limit with identical decisions, and the region scan gained a containment-checked
+  last-region hint. In same-run A/Bs the cross-batch validation segment fell 0.15 → 0.11
+  µs/draw (details in the performance log); the scan itself remains the cost.
 - Without a write watch (Android, Linux before 6.7; `SSBU_NO_WRITEWATCH=1` simulates it),
   change detection falls back to hashing: textures are polled less and less often
   (`cold_n`) and large linear textures are compared in stripes

@@ -519,6 +519,12 @@ static LONG64 g_dprof_set0, g_dprof_push, g_dprof_nb0[4], g_dprof_smp, g_dprof_s
  * write-watched (Linux before 6.7, Android) is copied once per batch, as before. SSBU_VK_RINGKEEP=0 (2: in-run A/B, off in
  * the odd 300-frame windows): per batch only. */
 uint64_t nvn_front_range_keep(uint64_t addr, uint64_t size);
+int nvn_front_range_kept_le(uint64_t addr, uint64_t size, uint64_t limit);   /* 1: trusted and newest <= limit, 2: trusted, newer, 0: not kept */
+static int wwle_on(void) {   /* SSBU_VK_WWLE (default on, =0: ask the exact stamp, =2: in-run A/B): the bounded stamp validation in nvn_gl.c */
+    static int mode = -1;
+    if (mode < 0) { const char *e = getenv("SSBU_VK_WWLE"); mode = e ? atoi(e) : 1; }
+    return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
+}
 uint64_t nvn_front_ww_stamp(void);
 void nvn_front_ww_note(uint64_t addr, uint64_t size);
 static uint32_t g_ring_kgen;                       /* raised when this thread wrote guest memory somewhere it cannot name */
@@ -559,9 +565,13 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
     }
     LONG64 t0 = g_dprof > 0 ? tk() : 0;
     const uint8_t *cp = nvn_front_snap_copy(addr, size);      /* the game rewrote it after the submission: what it held then */
-    const uint64_t now = !cp && (mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1))) ? nvn_front_range_keep(addr, size) : 0;
+    int keptst = 0;   /* SSBU_VK_WWLE: 1 = kept-trusted and not newer than the cached entry's stamp (reused below), 2 = trusted (the new entry takes the ww stamp), 0 = not kept */
+    if (!cp && (mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1)))) {
+        if (wwle_on() && found < 8192) keptst = nvn_front_range_kept_le(addr, size, R.acache[found].stamp);
+        else { const uint64_t now = nvn_front_range_keep(addr, size); keptst = now ? 2 : 0; if (found < 8192 && now && R.acache[found].stamp && now <= R.acache[found].stamp) keptst = 1; }
+    }
     LONG64 t1 = g_dprof > 0 ? tk() : 0;
-    if (found < 8192 && now && R.acache[found].stamp && now <= R.acache[found].stamp && R.acache[found].wraps == R.ring_wraps && R.acache[found].kgen == g_ring_kgen) {
+    if (found < 8192 && keptst == 1 && R.acache[found].stamp && R.acache[found].wraps == R.ring_wraps && R.acache[found].kgen == g_ring_kgen) {
         R.acache[found].gen = R.gen;
         R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = R.acache[found].off;
         R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = found; R.arlast.probe = (uint8_t)((found - h) & 8191); R.arlast.valid = 1;
@@ -569,7 +579,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
         return R.acache[found].off;
     }
     const unsigned to = found < 8192 ? found : pick < 8192 ? pick : h & 8191;
-    const uint64_t stamp = now ? nvn_front_ww_stamp() : 0;      /* before it is read: a write after this gets a larger stamp */
+    const uint64_t stamp = keptst ? nvn_front_ww_stamp() : 0;      /* before it is read: a write after this gets a larger stamp */
     uint64_t off = ring_raw(cp ? cp : P(addr), size);
     if (g_dprof > 0) { g_dprof_snap += t1 - t0; g_dprof_copy += tk() - t1; g_dprof_bytes += (LONG64)size; }
     R.acache[to].addr = addr; R.acache[to].size = size; R.acache[to].off = off; R.acache[to].gen = R.gen;
@@ -2733,7 +2743,12 @@ static void bx_scan(int s, const VStage *v) {      /* TEX.B on Vulkan: the bindl
             if (g_dprof > 0) { if (ranges_match) g_bx_genmiss++; else g_bx_rangemiss++; }
             if (ranges_match && bxww && me->blseq == nvn_front_bl_ins_seq() && me->evgen == nvn_front_bl_evict_gen()) {
                 int ok = 1;
-                for (int i = 0; i < np; i++) { const uint64_t st = nvn_front_range_keep(a[i], z[i]); if (!st || st != me->stamp[i]) { ok = 0; break; } }
+                for (int i = 0; i < np; i++) {   /* newest <= the fill's stamp is equality here: the stamps only grow (SSBU_VK_WWLE=0: the exact stamp) */
+                    int bad;
+                    if (wwle_on()) bad = nvn_front_range_kept_le(a[i], z[i], me->stamp[i]) != 1;
+                    else { const uint64_t st = nvn_front_range_keep(a[i], z[i]); bad = !st || st != me->stamp[i]; }
+                    if (bad) { ok = 0; break; }
+                }
                 if (ok) {
                     if (g_dprof > 0) { g_bx_wwhit++; g_bx_memo_t += tk() - _bt0; }
                     me->gen = R.gen;
@@ -2841,8 +2856,10 @@ static void resolve_sampler(int s, VStage *v, int i) {
             for (int k = 0; xt && !at && k < R.ncol; k++) at |= R.col[k].tex == xt;
             if ((xr & 1) && xt == rm->t && !memcmp(&xv, &rm->pview, sizeof xv) && ((xr & 2) != 0) == rm->has_sp && (!rm->has_sp || !memcmp(&xs, &rm->spm, sizeof xs)) &&
                 xt->vk == rm->vt && rm->vt->t == xt && !xt->alias_from && !xt->dirty && !xt->dec_pending && !at && xt->mem && xt->data_size) {
-                uint64_t now = nvn_front_range_keep((uint64_t)(uintptr_t)xt->mem, xt->data_size);
-                if (now && now <= rm->stamp) {
+                int kept = 0;
+                if (wwle_on()) kept = nvn_front_range_kept_le((uint64_t)(uintptr_t)xt->mem, xt->data_size, rm->stamp) == 1;
+                else { const uint64_t now = nvn_front_range_keep((uint64_t)(uintptr_t)xt->mem, xt->data_size); kept = now && now <= rm->stamp; }
+                if (kept) {
                     if (rm->vt->layout != rm->layout) vt_layout(rm->vt, rm->layout);   /* as the miss path: the stored layout is the sampled one (not attached, above) */
                     rm->gen = R.gen;
                     g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_dtex[g_ndtex].id = rm->view_id; g_ndtex++;
@@ -4652,7 +4669,14 @@ static int draw_prepare(unsigned prim) {
             float fcs = R.pass_rs ? 1.0f / R.pass_sx : 1.0f, ps = R.pass_rs ? R.point_size * R.pass_sx : R.point_size;
             memcpy(&pc[3], &fcs, 4); memcpy(&pc[2], &ps, 4);
         }
-        vkCmdPushConstants(R.cmd, p->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
+        /* the same values on the same layout in this command buffer were already pushed: not sent again (SSBU_VK_PUSHSKIP=0: every draw, as before; =2: in-run A/B). Push state is per layout and survives binds and passes; the epoch guards command-buffer reuse. */
+        static uint32_t pc_last[4]; static VkPipelineLayout pc_layout; static VkCommandBuffer pc_cmd; static uint64_t pc_epoch; static int pc_valid, pushskip = -1;
+        if (pushskip < 0) { const char *e = getenv("SSBU_VK_PUSHSKIP"); pushskip = e ? atoi(e) : 1; }
+        const int pskip = fast && (pushskip == 1 || (pushskip == 2 && !((nvn_front_frame_next() / 300) & 1))) && pc_valid && pc_cmd == R.cmd && pc_epoch == g_cmd_epoch && pc_layout == p->layout && !memcmp(pc_last, pc, sizeof pc);
+        if (!pskip) {
+            vkCmdPushConstants(R.cmd, p->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
+            memcpy(pc_last, pc, sizeof pc); pc_layout = p->layout; pc_cmd = R.cmd; pc_epoch = g_cmd_epoch; pc_valid = 1;
+        }
     }
     if (g_dprof > 0) { dprof_mark(6); dprof_draw_done(); }
     return 1;

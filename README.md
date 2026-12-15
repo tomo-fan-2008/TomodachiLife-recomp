@@ -51,7 +51,13 @@ RTX 3070, 1280x720, vsync off) are summarized in [docs/RENDERER_PERFORMANCE_LOG.
   profile that found it measured 1.13-1.97 s of ASTC source reads in single 300-frame load intervals and
   a 248 ms single-frame at-use upload, while the GPU path's check run (`SSBU_VK_ACD_CHECK=1`) compared
   3,000 decoded levels against the software decoder with 0 differing texels and reduced those intervals'
-  ASTC reads to tens of ms. Steady-state instrumented preparation remains ~4.0 us/draw in the CBNEG A/B's
+  ASTC reads to tens of ms. Bounded write-watch validation (`SSBU_VK_WWLE=0` rollback) and a push-constants
+  repeat skip (`SSBU_VK_PUSHSKIP=0` rollback) followed on 2026-12-15: the stamp questions the sampler memo
+  and the stream ring ask ~2-3 times a draw now stop at the first page past the remembered stamp (with
+  identical trust marking), and an unchanged push on the same layout in the same command buffer is not
+  re-sent; in same-run alternating-window A/Bs the cross-batch validation cost fell 0.15 to 0.11 us/draw and
+  the push-constants segment halved (0.04 to 0.02 us/draw), with total preparation within noise — small,
+  targeted cuts, not a headline change. Steady-state instrumented preparation remains ~4.0 us/draw in the CBNEG A/B's
   on-windows. Busy-scene Vulkan remains well below OpenGL and far from 60 fps
   at 3,000+ draws/frame. Remaining targets (`ring_put` streaming, texture resolves, descriptor sets,
   and push descriptors, which need the universal descriptor layout split) are tracked in the plan

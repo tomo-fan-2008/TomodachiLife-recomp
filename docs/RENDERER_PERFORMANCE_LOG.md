@@ -1,6 +1,6 @@
 # Renderer performance log — OpenGL vs Vulkan
 
-Last updated: 2026-12-14  
+Last updated: 2026-12-15  
 Sources: `build/logs/game_20261213_234225.log` (OpenGL), `build/logs/game_20261208_162025.log` and
 `build/logs/game_20261214_000543.log` / `build/logs/game_20261214_000819.log` (Vulkan)  
 Code: commit `6c5b861` plus uncommitted `runtime/nvn_vk_draw.c` instrumentation / TEX.B-skip work in the tree at capture time
@@ -532,6 +532,39 @@ read at their use totalling 2,441 ms; **149,509 ASTC level parts decoded on the 
 Against the CBNEG capture the matched windows are in the same range or better (~2,700 draws: 44.2–48.1 fps
 vs 44.4 @ 2,593; ~4,150 draws: 35.9–37.6 vs 32.5 @ 4,172), but the routes differ, so this is recorded as the
 newest headline/no steady-state regression, not a precise fps claim for the change.
+
+## 2026-12-15 — bounded write-watch validation (`SSBU_VK_WWLE`) and push-constants repeat skip (`SSBU_VK_PUSHSKIP`)
+
+Two small preparation cuts, each with an `=0` rollback (exact pre-change behaviour) and an `=2`
+same-run alternating-window mode.
+
+- **Bounded stamp validation.** `ring_put`'s kept reuse, the sampler cross-batch memo (XB) hit and the
+  `bx_scan` memo asked `nvn_front_range_keep` — the range's newest write stamp — ~2-3 times a draw just to
+  compare it against a stamp taken earlier. `nvn_front_range_kept_le` (`runtime/nvn_gl.c`) asks the bounded
+  question instead: trusted (identical `ww_chunk_mark_trusted` marking) and newest <= the remembered stamp?
+  It skips chunks whose newest stamp fits and stops at the first page past the limit. Because stamps only
+  grow, `newest <= stamp` is equality against a `range_keep` result, so every call site keeps its exact
+  hit/miss decision. The write-watch region scan also gained a containment-checked last-region hint
+  (`ww_region_of`), shared with OpenGL's stamp questions.
+- **Push-constants repeat skip.** When the same 16 bytes were already pushed on the same pipeline layout
+  into the same command buffer (same `g_cmd_epoch`), the draw does not re-send them. Push state is per
+  layout and survives binds and passes; the epoch guards command-buffer reuse, like the existing set-0
+  and vertex-input bind skips.
+
+Evidence (`SSBU_VK_DRAWPROF=1`, steady-state blocks from frame 2000, medians over alternating 300-frame
+windows; controls — ring ranges/draw, stages, buffers — flat in both runs):
+
+- `game_20261215_072933.log` (WWLE toggling only, push-skip always on; 292 on / 309 off blocks):
+  cross-batch validation cost 0.11 vs 0.15 µs/draw, sampler memo hits 0.29 vs 0.33 µs/draw, textures
+  0.86 vs 0.90 µs/draw; total preparation 3.91 vs 3.97 µs/draw (median; means within noise).
+- `game_20261215_072058.log` (both toggling): push-constants segment 0.02 vs 0.04 µs/draw.
+- Pictures: a 150 s `SSBU_VK_BDLOG=1` Vulkan run with both on (`game_20261215_072514.log`) dumped healthy
+  full-colour captures (0.00% pure-blue pixels); a 70 s OpenGL smoke (`game_20261215_073320.log`, exercises
+  the shared region hint) exited cleanly at normal frame rates. No missing-feature or device errors in
+  either.
+
+Honest scope: these are targeted segment cuts (~0.06 µs/draw combined), not a headline change — the
+headline busy-island range in the README table is unchanged.
 
 ## Caveats
 

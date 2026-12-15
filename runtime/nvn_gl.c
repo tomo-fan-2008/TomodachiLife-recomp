@@ -1221,9 +1221,15 @@ static void ww_scan_apply(uint64_t seq) {           /* render thread, at the sta
     g_wws_n = 0; g_wws_all = 0;
     ReleaseSRWLockExclusive(&g_wws_lock);
 }
+static int g_wwr_hint = -1;      /* render thread: the region the last range question hit (containment-checked on every use, so a stale hint only costs the scan) */
+static int ww_region_of(uint64_t addr, uint64_t size) {
+    int r = g_wwr_hint;
+    if (r >= 0 && r < g_wwr_n && addr >= g_wwr_base[r] && addr + size <= g_wwr_base[r] + g_wwr_size[r]) return r;
+    for (r = 0; r < g_wwr_n; r++) if (addr >= g_wwr_base[r] && addr + size <= g_wwr_base[r] + g_wwr_size[r]) { g_wwr_hint = r; return r; }
+    return g_wwr_n;
+}
 static uint64_t ww_range_stamp(uint64_t addr, uint64_t size, uint64_t seen) {      /* newest stamp of the range's pages; 0 = not write-watched */
-    int r = 0;
-    while (r < g_wwr_n && !(addr >= g_wwr_base[r] && addr + size <= g_wwr_base[r] + g_wwr_size[r])) r++;
+    int r = ww_region_of(addr, size);
     if (r == g_wwr_n || !size) return 0;
     return ww_pages_newest(addr >> 12, (addr + size - 1) >> 12, g_ww_floor ? g_ww_floor : 1, seen);
 }
@@ -1272,6 +1278,27 @@ uint64_t nvn_front_range_keep(uint64_t addr, uint64_t size) {
     uint64_t now = ww_range_stamp(addr, size, 0);
     if (!now) return 0;
     return ww_chunk_mark_trusted(addr, size) ? now : 0;
+}
+/* The bounded form of the same question, for validation against a stamp a range_keep took earlier (the Vulkan sampler
+ * memo's cross-batch hit and ring_put's kept reuse ask it ~2-3 times a draw): is the range kept-trusted and its newest
+ * stamp still <= limit? 1 = yes, 2 = trusted but newer, 0 = not kept (not write-watched, or a chunk no applied scan
+ * asked for yet). The page walk stops at the first page past limit, and a chunk whose newest stamp fits skips its
+ * pages entirely (the stamps only grow, so newest <= limit is equality against a stamp range_keep returned; a chunk
+ * the table has no room for counts through the floor, exactly as in ww_pages_newest). The chunk marking is the same as
+ * range_keep's. SSBU_VK_WWLE=0: the callers ask the exact stamp instead. Render thread only. */
+int nvn_front_range_kept_le(uint64_t addr, uint64_t size, uint64_t limit) {
+    if (ww_region_of(addr, size) == g_wwr_n || !size) return 0;
+    if (!ww_chunk_mark_trusted(addr, size)) return 0;
+    if ((g_ww_floor ? g_ww_floor : 1) > limit) return 2;
+    const uint64_t first = addr >> 12, last = (addr + size - 1) >> 12;
+    for (uint64_t ch = first >> 9; ch <= last >> 9; ch++) {
+        int i = wwk_find(ch, 0);
+        if (i < 0 || g_wwk[i].stamp <= limit) continue;
+        const uint64_t *pg = g_wwk[i].pages;
+        for (uint64_t k = ch == first >> 9 ? first & 511 : 0, hi = ch == last >> 9 ? last & 511 : 511; k <= hi; k++)
+            if (pg[k] > limit) return 2;
+    }
+    return 1;
 }
 uint64_t nvn_front_ww_stamp(void) { return g_ww_stamp; }      /* a write stamped later gets a larger one */
 void nvn_front_ww_note(uint64_t addr, uint64_t size) { ww_note(addr, size); }      /* the render thread wrote guest memory */
