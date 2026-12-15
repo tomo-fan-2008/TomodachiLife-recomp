@@ -3,7 +3,7 @@
 Snapshot of the issue tracker at https://github.com/josiahg2502-glitch/TomodachiLife-recomp/issues, captured 2026-12-15 via the GitHub API.
 One Markdown file per issue (report + comments, verbatim), named `<number>-<slug>.md`.
 
-**41 open issues included.** (The 32 closed issues from the capture were removed on 2026-12-15 at the maintainer's request; the tracker remains the source of truth for their status. #64 and #44 were also removed on 2026-12-15 as already resolved in this tree — #64 by `de2c5fd`, #44 confirmed fixed by its reporter — even though the tracker still shows them open; both remain in git history at `bb67dd7`.)
+**32 open issues included.** (The 32 closed issues from the capture were removed on 2026-12-15 at the maintainer's request; the tracker remains the source of truth for their status. #64 and #44 were also removed on 2026-12-15 as already resolved in this tree — #64 by `de2c5fd`, #44 confirmed fixed by its reporter — even though the tracker still shows them open; both remain in git history at `bb67dd7`. Nine more were removed the same day as resolved in this tree: #54 fail-soft (`d08da33`), #62 exit wait cut to 1.5 s (`33abaf9`), #66 timeout clamp/deadlines (`ac5ee66`), #67 sync validation counted by id (`18b4867`), #68 duplicate LoadFont (`94f04de`), #69 answered by continued releases and commits, #71/#76/#78 answered in the README (`18f7cf1`).)
 Relevance screening: every tracker issue is a report, question, or feature request about this project (the port, its installer/tooling, or running it on Windows/Linux/Steam Deck/Android).
 
 **Excluded (2 PRs — not issues — and 1 non-issue):**
@@ -30,7 +30,6 @@ Relevance screening: every tracker issue is a report, question, or feature reque
 | 51 | [Tomodachi Life won't let me enter the island](051-tomodachi-life-won-t-let-me-enter-the-island.md) | open | 0 | 2026-11-06 |
 | 52 | [weird room shadow activity](052-weird-room-shadow-activity.md) | open | 0 | 2026-11-06 |
 | 53 | [weird ghost thing during sprinkler dream](053-weird-ghost-thing-during-sprinkler-dream.md) | open | 0 | 2026-11-06 |
-| 54 | [run ahead causes instant crash](054-run-ahead-causes-instant-crash.md) | open | 0 | 2026-11-07 |
 | 55 | [grid not rendered in island builder](055-grid-not-rendered-in-island-builder.md) | open | 0 | 2026-11-07 |
 | 56 | [visual clunks](056-visual-clunks.md) | open | 0 | 2026-11-07 |
 | 57 | [failed at "link the game"](057-failed-at-link-the-game.md) | open | 0 | 2026-11-07 |
@@ -38,22 +37,14 @@ Relevance screening: every tracker issue is a report, question, or feature reque
 | 59 | [Mouse seems to have stick drift](059-mouse-seems-to-have-stick-drift.md) | open | 0 | 2026-11-08 |
 | 60 | [Android version crashes on every device.](060-android-version-crashes-on-every-device.md) | open | 0 | 2026-11-09 |
 | 61 | [Steam Deck: Texture/Shader Flickering + Unstable FPS](061-steam-deck-texture-shader-flickering-unstable-fps.md) | open | 0 | 2026-11-10 |
-| 62 | [Game is slow to close when I close it via the f1 menu](062-game-is-slow-to-close-when-i-close-it-via-the-f1-menu.md) | open | 0 | 2026-11-10 |
 | 63 | [these lights are black at certain angles](063-these-lights-are-black-at-certain-angles.md) | open | 0 | 2026-11-10 |
 | 65 | [Lifter: STXR emulation succeeds after an ABA change (no exclusive monitor), and STLR→LDAR is not store→load ordered](065-lifter-stxr-emulation-succeeds-after-an-aba-change-no-exclus.md) | open | 0 | 2026-11-12 |
-| 66 | [os_threads.c: timeout conversion can overflow, and a timed wait can last longer than asked](066-os-threads-c-timeout-conversion-can-overflow-and-a-timed-wai.md) | open | 0 | 2026-11-12 |
-| 67 | [SSBU_VK_VALIDATE: synchronization validation is off and messages are capped at 200, hiding most hazards](067-ssbu-vk-validate-synchronization-validation-is-off-and-messa.md) | open | 0 | 2026-11-12 |
-| 68 | [Simplified Chinese (zh-Hans) causes a crash with 0x00000003 error](068-simplified-chinese-zh-hans-causes-a-crash-with-0x00000003-er.md) | open | 0 | 2026-11-17 |
-| 69 | [is this abandonned?](069-is-this-abandonned.md) | open | 1 | 2026-11-18 |
 | 70 | [Big Islands ( 30+ ppl)  imported from switch imported to Rog Xbox Ally does not run](070-big-islands-30-ppl-imported-from-switch-imported-to-rog-xbox.md) | open | 0 | 2026-11-18 |
-| 71 | [Xbox controller layout](071-xbox-controller-layout.md) | open | 0 | 2026-11-25 |
 | 72 | [VIRUS IN THE SETUP](072-virus-in-the-setup.md) | open | 3 | 2026-11-26 |
 | 73 | [cant see text on screen after launching game](073-cant-see-text-on-screen-after-launching-game.md) | open | 0 | 2026-11-27 |
 | 74 | [RecompLauncher support](074-recomplauncher-support.md) | open | 0 | 2026-11-27 |
 | 75 | [RecompLauncher support for tomodachi life LTD](075-recomplauncher-support-for-tomodachi-life-ltd.md) | open | 0 | 2026-11-28 |
-| 76 | [RomFS tool requires 2 files](076-romfs-tool-requires-2-files.md) | open | 0 | 2026-11-30 |
 | 77 | [Intel UHD 620 (Vulkan): missing letters, flat colors, blurry screen](077-intel-uhd-620-vulkan-missing-letters-flat-colors-blurry-scre.md) | open | 0 | 2026-11-30 |
-| 78 | [can't compile the game with update](078-can-t-compile-the-game-with-update.md) | open | 0 | 2026-12-07 |
 
 ---
-*Captured 2026-12-15 from https://github.com/josiahg2502-glitch/TomodachiLife-recomp/issues (GitHub API, state=all). Closed issues removed 2026-12-15; numbers with no file: #2 and #38 are pull requests (above), #20 excluded as a non-issue, #44/#64 resolved in this tree (above), and the 32 closed issues listed in git history (commit bb67dd7). #66 and #67 are fixed in this tree (commits ac5ee66, 18b4867) but kept here until the tracker is closed. #54 is fail-soft in this tree (d08da33: run-ahead without marks now refuses cleanly instead of stopping the process). #50's likely cause predates the Nov 29 Vulkan-invalidate fix (941264c); copy-back verified landing on Vulkan 2026-12-15 (23b4b41) — needs an interactive mouse retest, kept open. #62's exit-time wait is cut and timed (33abaf9). #71 (Xbox pads work by printed letter by default) and #76/#78 (the base game is always required; an update alone cannot build) are answered in the README's Controls/game-files sections, kept open for the reporters.*
+*Captured 2026-12-15 from https://github.com/josiahg2502-glitch/TomodachiLife-recomp/issues (GitHub API, state=all). Closed issues removed 2026-12-15; numbers with no file: #2 and #38 are pull requests (above), #20 excluded as a non-issue, #44/#64 resolved in this tree (above), and the 32 closed issues listed in git history (commit bb67dd7). #54, #62, #66, #67, #68, #69, #71, #76 and #78 were likewise removed as resolved in this tree (commits listed above). #65's STLR→LDAR half is fixed (2972edf); the STXR ABA half is still open. #50's likely cause predates the Nov 29 Vulkan-invalidate fix (941264c); copy-back verified landing on Vulkan 2026-12-15 (23b4b41) — needs an interactive mouse retest, kept open.*
