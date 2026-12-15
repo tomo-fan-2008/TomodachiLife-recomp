@@ -984,9 +984,9 @@ static void crash_file_report(EXCEPTION_POINTERS *ep) {
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)er->ExceptionAddress, &mod);
     char mname[MAX_PATH] = "?";
     if (mod) GetModuleFileNameA(mod, mname, MAX_PATH);
-    fprintf(f, "=== %04d-%02d-%02d %02d:%02d:%02d  HOST EXCEPTION 0x%08lx at %p (%s + 0x%llx)\n", st.wYear, st.wMonth, st.wDay, st.wHour,
+    fprintf(f, "=== %04d-%02d-%02d %02d:%02d:%02d  HOST EXCEPTION 0x%08lx at %p (%s + 0x%llx) pid %lu\n", st.wYear, st.wMonth, st.wDay, st.wHour,
             st.wMinute, st.wSecond, er->ExceptionCode, er->ExceptionAddress, base_name(mname),
-            mod ? (unsigned long long)((uintptr_t)er->ExceptionAddress - (uintptr_t)mod) : 0ull);
+            mod ? (unsigned long long)((uintptr_t)er->ExceptionAddress - (uintptr_t)mod) : 0ull, (unsigned long)GetCurrentProcessId());      /* the pid: this file is appended across runs, and a stale entry read as this run's crash is how issue #58's attachments disagreed */
     if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
         fprintf(f, "  %s address 0x%llx\n", er->ExceptionInformation[0] == 1 ? "writing" : "reading", (unsigned long long)er->ExceptionInformation[1]);
     fprintf(f, "thread %lu (%s), on logical processor %lu\n", tid, tn ? tn : "not a guest thread, or the main thread", GetCurrentProcessorNumber());

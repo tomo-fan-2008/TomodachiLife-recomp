@@ -8673,14 +8673,38 @@ static DWORD WINAPI render_thread(LPVOID arg) {
  * to it), the renderer made on NVIDIA's driver; Vulkan on every other card: AMD's OpenGL driver crashed inside atio6axx.dll,
  * showed a black screen or ran at 1 fps (issues #18, #23, #24). SSBU_GPU_VENDOR=nvidia|other: a test of the choice on any PC. */
 static int gpu_has_nvidia(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
     const char *t = getenv("SSBU_GPU_VENDOR");
-    if (t && t[0]) return !_stricmp(t, "nvidia");
+    if (t && t[0]) return cached = !_stricmp(t, "nvidia");
 #ifdef _WIN32
     DISPLAY_DEVICEA d;
     d.cb = sizeof d;
-    for (DWORD i = 0; EnumDisplayDevicesA(NULL, i, &d, 0); i++, d.cb = sizeof d) if (strstr(d.DeviceID, "VEN_10DE")) return 1;
+    for (DWORD i = 0; EnumDisplayDevicesA(NULL, i, &d, 0); i++, d.cb = sizeof d) if (strstr(d.DeviceID, "VEN_10DE")) return cached = 1;
+    {   /* a dGPU with no display of its own (Optimus: the panel is on the iGPU) is no display device above, so auto
+       * sent the game to Vulkan on a 2 GB card whose heap then filled (issue #49). DXGI lists every adapter. */
+        HMODULE h = LoadLibraryA("dxgi.dll");
+        if (h) {
+            typedef HRESULT (WINAPI *pfn_create_dxgifactory1)(const GUID *, void **);
+            pfn_create_dxgifactory1 pf = (pfn_create_dxgifactory1)GetProcAddress(h, "CreateDXGIFactory1");
+            static const GUID k_iid_factory1 = {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};      /* IID_IDXGIFactory1 */
+            IDXGIFactory1 *fa = NULL;
+            if (pf && SUCCEEDED(pf(&k_iid_factory1, (void **)&fa))) {
+                for (UINT i = 0;; i++) {
+                    IDXGIAdapter *ad = NULL;
+                    DXGI_ADAPTER_DESC dsc;
+                    if (FAILED(IDXGIFactory1_EnumAdapters(fa, i, &ad))) break;
+                    int nv = SUCCEEDED(IDXGIAdapter_GetDesc(ad, &dsc)) && dsc.VendorId == 0x10de;
+                    IDXGIAdapter_Release(ad);
+                    if (nv) { IDXGIFactory1_Release(fa); FreeLibrary(h); return cached = 1; }
+                }
+                IDXGIFactory1_Release(fa);
+            }
+            FreeLibrary(h);
+        }
+    }
 #endif
-    return 0;
+    return cached = 0;
 }
 int nvn_renderer_is_vk(void) {                     /* boot.c --renderer (the installer) asks too */
     const char *e = getenv("SSBU_RENDERER");

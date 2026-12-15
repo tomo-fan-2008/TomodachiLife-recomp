@@ -208,6 +208,24 @@ static VMem vmem_alloc(VkMemoryRequirements rq, VkFlags want, int cls) {
         k->size = rq.size > (16u << 20) ? rq.size : (64u << 20); k->type = type; k->cls = rq.size > (16u << 20) ? 100 + b : cls;      /* large: a block of its own */
         ai.allocationSize = k->size; ai.memoryTypeIndex = type;
         VkResult r = vkAllocateMemory(V.device, &ai, NULL, &k->mem);
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY) {        /* issue #49: a 2 GB laptop GPU filled its heap at the Press-A island load and died here; first give back blocks nobody is using, then try another heap */
+            static int oom_log;
+            int freed = 0;
+            for (int b2 = 0; b2 < g_nblk; b2++) if (g_blk[b2] && g_blk[b2]->type == type && g_blk[b2]->used == 0 && g_blk[b2]->cls < 100) {
+                vkFreeMemory(V.device, g_blk[b2]->mem, NULL); g_mem_total -= (LONG64)g_blk[b2]->size; free(g_blk[b2]); g_blk[b2] = NULL; freed++;
+            }
+            if (freed) { if (oom_log++ < 5) printf("nvn_vk: device memory full: freed %d unused blocks (%lld MB now allocated), retrying\n", freed, (long long)(g_mem_total >> 20)); r = vkAllocateMemory(V.device, &ai, NULL, &k->mem); }
+            if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                uint32_t alt = 32;                       /* another heap than the one that filled: prefer host-visible (system memory) */
+                for (uint32_t i = 0; i < D.mp.memoryTypeCount; i++) if ((rq.memoryTypeBits >> i & 1) && D.mp.memoryTypes[i].heapIndex != D.mp.memoryTypes[type].heapIndex && (D.mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) { alt = i; break; }
+                if (alt == 32) for (uint32_t i = 0; i < D.mp.memoryTypeCount; i++) if ((rq.memoryTypeBits >> i & 1) && D.mp.memoryTypes[i].heapIndex != D.mp.memoryTypes[type].heapIndex) { alt = i; break; }
+                if (alt != 32) {
+                    if (oom_log++ < 5) printf("nvn_vk: device memory full (type %u heap): allocating %llu MB in memory type %u (heap %llu MB) instead\n", type, (unsigned long long)(k->size >> 20), alt, (unsigned long long)(D.mp.memoryHeaps[D.mp.memoryTypes[alt].heapIndex].size >> 20));
+                    type = alt; k->type = alt; ai.memoryTypeIndex = alt;
+                    r = vkAllocateMemory(V.device, &ai, NULL, &k->mem);
+                }
+            }
+        }
         if (r != VK_SUCCESS) vkd_fail("vkAllocateMemory of %llu MB (type %u): %s; %lld MB allocated so far", (unsigned long long)(k->size >> 20), type, vk_result_name(r), (long long)(g_mem_total >> 20));
         if (D.mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) VKC(vkMapMemory(V.device, k->mem, 0, VK_WHOLE_SIZE, 0, &k->map));
         k->nfree = 1; k->fr[0].off = 0; k->fr[0].size = k->size;
