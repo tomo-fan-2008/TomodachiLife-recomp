@@ -21,7 +21,9 @@
 - Report any untested changes.
 
 ## Playtests
-- After every playtest run, update the README performance numbers per `PLAYTEST.md` (busy-island gameplay only, never menus).
+- After every major change (code, not a docs-only change), playtest before calling the unit done: build, launch into a busy island scene, and move/pan the camera around so the view is actively busy (never menus, the title screen, loading areas, or an idle camera). Let shader preparation finish first.
+- Report the fps from that run to the README per `PLAYTEST.md` (steady busy-island windows at frame >= 3000, pristine save, clean exit, idle machine), updating only the measured renderer's row; append the detailed per-window numbers and caveats to `docs/RENDERER_PERFORMANCE_LOG.md`.
+- Minimized/off-screen smoke runs are for crash/stability and hitch validation only; they never count as the fps playtest above.
 
 ## Commits
 - Commit your changes when a unit of work is complete, built, and validated. Write a clear message describing what changed and why.
