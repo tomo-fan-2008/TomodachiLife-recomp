@@ -332,11 +332,27 @@ static struct {
 
 static void probe_pass(void);
 static void bc_rt_flush(void);
+/* Graphics-stage SSBO writes (2026-12-16 barrier audit): a vertex/fragment stage that writes a storage buffer
+ * (671 fragment variants in the prepared cache, the occlusion-flag writers; no vertex writers) used to be bound the
+ * ring copy like a reader, so its writes vanished with the ring slot. OpenGL binds a kept CBuf instead and copies it
+ * back to guest memory. draw_prepare now binds a compute buffer for written slots; this flag defers the visibility
+ * barrier to the next pass end or draw prepare, after the writing draw. SSBU_VK_FSW=0 restores the ring binding. */
+static int g_fsw_pending, g_fsw_draws;
+static int fsw_on(void) { static int on = -1; if (on < 0) on = !(getenv("SSBU_VK_FSW") && !atoi(getenv("SSBU_VK_FSW"))); return on; }
+static void fsw_flush(void) {
+    if (!g_fsw_pending) return;
+    g_fsw_pending = 0;
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
 /* SSBU_VK_PASSWHY=1 (test): which line of this file ends the passes, counted for the small passes (both sides at most 4
  * pixels: the 2x2 pass took half of the island's GPU time in 68 pieces a frame) and for the others; the top lines at exit */
 static int g_pe_on = -1;
 static LONG64 g_pe_n[2][8192], g_pe_tgt[2], g_pe_same;
 static void pass_end_at(int line) {
+    fsw_flush();        /* a writing draw's SSBO writes are visible to whatever follows the pass (dispatches, copies, the host through a landing) */
     if (!R.in_pass) return;
     if (g_pe_on < 0) g_pe_on = getenv("SSBU_VK_PASSWHY") && atoi(getenv("SSBU_VK_PASSWHY"));
     if (g_pe_on && line > 0 && line < 8192) g_pe_n[R.pass_w <= 4 && R.pass_h <= 4 ? 0 : 1][line]++;
@@ -4269,7 +4285,12 @@ static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uin
     vkCmdDispatch(R.cmd, gx, gy, gz);
     if (v->ssbo_w) {                               /* what the dispatch wrote is read by later dispatches and draws of this command buffer */
         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        /* UNIFORM_READ + INDIRECT_COMMAND_READ (2026-12-16 barrier audit): GL's post-dispatch barrier covers
+         * SHADER_STORAGE|BUFFER_UPDATE|UNIFORM|VERTEX_ATTRIB|ELEMENT|COMMAND, because later draws read these buffers
+         * as uniforms and indirect data too (the island's shadow fit is computed this way and jumped a frame when the
+         * barrier missed a consumer). Without them here, a draw reading a compute-written buffer as a UBO (buf_ref
+         * hands it the kept CB) had no visibility guarantee. */
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
         vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
         CDisp *d = &g_cdisp[g_ncdisp++];
         d->wm_off = wm_off; d->written = v->ssbo_w; memcpy(d->cb, wcb, sizeof wcb);
@@ -4544,6 +4565,7 @@ static int draw_prepare(unsigned prim) {
     if (vs) { uint32_t need = fs ? fs->in_attr & ~(vs->out_attr & ~vs->fo) : 0; if (need != vs->fo) vs = vstage_get(R.prog[0], 0, key0, need); }
     if (g_skip_flag) { g_skip_flag = 0; if (!vs || (!depth_only && !fs)) return 0; }      /* shader_wait = skip: the draw is left out (counted in vstage_get) */
     if (!vs || (!depth_only && !fs)) { nvn_vk_missing("a draw whose vertex or fragment stage could not be translated or compiled (the log names the stage)"); return 0; }
+    fsw_flush();        /* the previous writing draw's SSBO writes are visible to this draw's reads */
     DPROF(0);
     {   static int uil = -2; if (uil == -2) uil = getenv("SSBU_VK_UILOG") ? atoi(getenv("SSBU_VK_UILOG")) : -1;      /* TEST: the window texture's draws: their stages */
         Tex *c0 = R.ncol ? R.col[0].tex : NULL;
@@ -4612,7 +4634,20 @@ static int draw_prepare(unsigned prim) {
             BufRef *b = &bufs[nbuf];
             bufs_bind[nbuf++] = 40u * (unsigned)s + 20u + k;
             b->zero = !(R.ssbo[s][k].addr && R.ssbo[s][k].size); b->buf = R.ring;
-            if (!b->zero) buf_ref(R.ssbo[s][k].addr, R.ssbo[s][k].size, sal, b);
+            if (!b->zero && (v->ssbo_w >> k & 1) && fsw_on()) {
+                /* a stage that writes this slot: bind a kept compute buffer, as compute_dispatch_run does, so the
+                 * writes survive the draw and land in guest memory (OpenGL's kept CBuf for the same programs). The
+                 * ring copy written to before was thrown away. Selection mirrors the dispatch: a live buffer over
+                 * the range syncs first, then a fresh one is filled from guest memory. */
+                Range r = R.ssbo[s][k];
+                CB *c = g_cb_live ? cb_inside(r.addr, r.size) : NULL;
+                if (c && (r.addr - c->addr) % sal) c = NULL;
+                if (!c) { if (g_cb_live && cb_overlap(r.addr, r.size)) { CB_WHY(CBW_WRITE, r.addr, r.size); cb_sync(); } c = cb_new(r.addr, r.size); }
+                b->buf = c->buf; b->off = r.addr - c->addr; b->size = r.size;
+                g_fsw_pending = 1;
+                if (++g_fsw_draws <= 5) printf("nvn_vk: program #%d %s stage writes storage buffer %u (%llu bytes): bound a kept buffer so the writes land in guest memory\n", R.prog[s]->serial, s ? "fragment" : "vertex", k, (unsigned long long)r.size);
+            }
+            else if (!b->zero) buf_ref(R.ssbo[s][k].addr, R.ssbo[s][k].size, sal, b);
         }
     }
     DPP_ADD(DPP_BUF_REF);
