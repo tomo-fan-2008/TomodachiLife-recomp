@@ -826,6 +826,62 @@ and audit candidate #3 for shadow-edge flicker — VK maps sampler wrap 0 to cla
 shadow-compare forcing where GL returns a defined depth/border (`nvn_vk_draw.c:1730-1732,1757` vs
 `nvn_gl.c:1915,1955-1957`), so outside-frustum shadow taps may read edge depth in Vulkan.
 
+## 2026-12-16 (13) — Vulkan sampler parity: averages up at the busiest draws, two hitchy windows remain; invalidate-defer A/B verdict
+
+Clean 240 s Vulkan run, visible window: `game_20261216_013503.log`, pristine save copy, `SSBU_RENDERER=vk`
+(no DRAWPROF), exit 0, 9,921 frames presented, 0 Vulkan call failures, 0 host exceptions. Since entry (12):
+Vulkan sampler parity (`3af40b7`) — NVN wrap 0 now maps to `CLAMP_TO_BORDER` (was `CLAMP_TO_EDGE`; GL index 0
+is `GL_CLAMP`, a border mode, and index 4 `GL_MIRROR_CLAMP_TO_BORDER_EXT` has no Vulkan equivalent so it keeps
+`MIRROR_CLAMP_TO_EDGE`), and `resolve_sampler` strips compare mode for colour/compressed textures as GL's
+`handle_make` does (depth kinds 1/3 keep the game's compare mode). This is a correctness fix for out-of-frustum
+shadow taps reading edge depth in Vulkan where OpenGL reads the sampler border colour; it is not expected to
+change fps. Visual verdict is still outstanding: whether the vertex explosions / shadow-edge flicker stopped
+during this window has not been confirmed by the user, and the numbers below do not prove it. Borderless
+3440x1440, targets widened 1.344x, same as (10)-(12).
+
+Steady-state windows from frame 3000 (22 windows): **37.1–59.1 fps at 936–5,163 draws/frame**. Busiest windows:
+45.9 fps @ 5,163 draws (frames 4200–4500, p99 29.40 ms, 1% low 34.0), 46.0 @ 5,117 (p99 31.32 ms, 1% low 31.9),
+41.9 @ 4,922 and 43.0 @ 4,918; worst averages 37.1 @ 4,975 (frames 4800–5100) and 37.3 @ 4,785. Batch replay
+8.52–17.10 ms/frame with draw preparation 3.81–10.35 ms and wait-for-GPU 0.61–2.43 ms. Per-draw preparation at
+>=3,000 draws: median **2.00 µs/draw** (range 1.67–2.16), vs 2.35 in entry (12) and 1.99 in the defer A/B below.
+
+Tail is worse than entry (12) in two windows despite the better averages: worst steady p99 **74.28 ms** (frames
+8700–9000, 42.4 fps @ 4,216 draws, 1% low 13.5 fps) and 71.98 ms (frames 4500–4800, 38.9 fps @ 5,021 draws,
+1% low 13.9 fps); 1% lows across steady windows span 13.5–42.5 fps. Against entry (12)'s worst p99 57.52 ms /
+1% low 17.4 fps and entry (11)'s 35.11 ms / 28.5 fps, the tail has not improved — so stable 30 fps at all times
+is still unproven. The worst single steady frame is 259.12 ms (frames 6000–6300, whose p99 is 36.37 ms).
+Caveats, as before: the route is not frame-matched to (12)/(11); the busiest segment is similar (5,163 vs 5,226
+draws/frame max) and at matched ~5,100 draws the averages are better (45.9–46.0 vs 32.3 fps), but scene
+composition differs and the sampler fix should not move fps, so treat the average improvement as directional,
+not attribution. Per-draw preparation is the usable metric, and it is unchanged-to-slightly-better.
+
+### Invalidate-defer A/B verdict (`TOMO_VK_INVAL_DEFER=1`, instrumented — default stays synchronous)
+
+Separate visible 200 s run `game_20261216_012004.log` (`SSBU_HITCH=34 TOMO_VK_INVAL_DEFER=1 TOMO_SYNCLOG=1`,
+9,257 frames presented, exit 0, 0 Vulkan call failures, 0 exceptions), compared with the older synchronous
+capture `game_20261215_231308.log` (different build/route, so the hitch-table disappearance and the primary
+causes are the signal, not a frame-matched fps delta):
+
+- Frames over 34 ms: **3,974 of 5,468 (72.7%, 154,575 ms)** synchronous → **338 of 9,253 (3.7%, 15,052 ms)**
+  deferred. Invalidate rows vanish from the top-60 table entirely (synchronous:
+  `nvnMemoryPoolInvalidateMappedRange` blocked-meanwhile summed 67,932 ms over 3 pools / 6,140 appearances —
+  secondary "meanwhile" buckets double-count dt and are never additive with primary; they are cited here only
+  for their disappearance).
+- Primary causes collapse accordingly: main `WaitLightEvent` (blocked) 125,650 ms (top in 3,938 frames) →
+  6,020 ms (top in 147) plus 1,659 ms plain wait; `render: submitted commands` 3,585 ms and `SyncWait job`
+  1,371 ms become the next primaries. `nvnQueueSubmitCommands` blocked-meanwhile falls 24,580 ms / 3,250
+  appearances → 2,319 ms / 260.
+- Steady windows in the defer run: 47.6–60.0 fps at 634–6,382 draws/frame, worst steady p99 39.02 ms, worst
+  1% low 25.6 fps, batch replay 8.57–17.83 ms, preparation 3.48–10.85 ms, wait-for-GPU 0.64–2.79 ms,
+  per-draw preparation median 1.99 µs/draw at >=3,000 draws. Synclog sampled only 80 fence waits: 40 window
+  waits (all >5 ms, 25 >10 ms, max 18.72 ms) and non-window max 6.66 ms; `vk_sync_wait` still logs 26 waits
+  over 20 ms (max 114.49 ms, frames 3978/5781 clusters) — the remaining tail is real work, not invalidate.
+- **Verdict: the A/B is clean and large, but the default stays synchronous** (`TOMO_VK_INVAL_DEFER` default 0).
+  The audit found host-mediated reads FIFO-safe after a posted invalidate, but lifted guest direct reads and
+  guest-thread `snap_fill` copies at submit remain a race; one clean island A/B is not enough. Flip only after
+  island + menus + Edit Mii ordering evidence, plus a pending-check at `snap_fill`/`queue_submit` as the
+  minimum guard. Until then this is the largest known reserve win in the Vulkan path, measured but not shipped.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS

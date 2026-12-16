@@ -23,20 +23,24 @@ especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. Th
 | Renderer | Menus (~10 draws/frame) | Busy island (~2,000-5,000 draws/frame) | Log |
 |---|---|---|---|
 | OpenGL | ~59 fps | 50.9-56.9 fps at 2,515-3,216 draws/frame (steady-state windows from frame 3000; worst 50.9 fps at 3,149 sampled draws/frame) | `build/logs/game_20261214_151442.log` |
-| Vulkan | 60.0 fps | 30.9-59.3 fps at 780-5,226 draws/frame (steady-state windows from frame 3000 in the 2026-12-16 capture, borderless on a 3440x1440 ultrawide monitor with the picture fitted live; this route reached a busier island segment than the previous capture — worst 30.9 fps at 4,863 draws/frame, most windows 43-59 fps; worst steady p99 57.52 ms, 1% lows 17.4-42.9 fps) | `build/logs/game_20261216_011248.log` |
+| Vulkan | 60.0 fps | 37.1-59.1 fps at 936-5,163 draws/frame (steady-state windows from frame 3000 in the 2026-12-16 capture, borderless on a 3440x1440 ultrawide monitor with the picture fitted live; worst 37.1 fps at 4,975 draws/frame; worst steady p99 74.28 ms, 1% lows 13.5-42.5 fps) | `build/logs/game_20261216_013503.log` |
 
 - In the 2026-12-14 paired captures, at matched draw counts OpenGL delivered roughly **1.2x** Vulkan's
   busy-scene frame rate at ~2,600-2,800 draws/frame (54.4 fps OpenGL at 2,759 draws vs 44.2 fps Vulkan at
   2,696 draws—and 48.1 fps at 2,725 draws). The newest Vulkan capture (after the STXR watcher gate, the
   lock-free sync-object look-up, the set-1 key/bind cuts, the texture-invalidate gate, the
-  Vulkan shader-parity / retire-gate fixes and the SSBO barrier fixes; borderless on a 3440x1440 ultrawide
-  monitor, targets widened 1.344x to fit) averages 30.9-59.3 fps across steady windows from frame 3000.
-  This route diverged into a busier segment (up to 5,226 draws/frame, vs 4,620 previously) where windows
-  average 30.9-39.2 fps at 3,252-5,226 draws; per-draw preparation is unchanged (~2.3-2.5 us/draw in the
-  busiest windows, as before), so the ranges are not a frame-matched comparison with the previous capture
-  (50.3-60.0 fps, worst p99 35.11 ms / 1% low 28.5 fps; this run's worst steady window: p99 57.52 ms,
-  1% low 17.4 fps). Busy Vulkan is still not a stable 30 fps at all times in the heaviest segment
-  (see the performance log). The Vulkan gap is CPU
+  Vulkan shader-parity / retire-gate fixes, the SSBO barrier fixes and the Vulkan sampler parity fix;
+  borderless on a 3440x1440 ultrawide monitor, targets widened 1.344x to fit) averages 37.1-59.1 fps
+  across steady windows from frame 3000 at 936-5,163 draws/frame. At the busiest matched draw counts
+  (~5,100 draws/frame) the averages improved to 45.9-46.0 fps (vs 32.3 fps at 5,226 draws in the previous
+  capture), and per-draw preparation at >=3,000 draws is a median 2.00 us/draw (vs 2.35 previously);
+  the routes are not frame-matched, so this is directional, not a precise per-commit attribution, and
+  the sampler change itself is a correctness fix, not a performance change. Two steady windows still
+  hitch badly (worst p99 74.28 ms, worst 1% low 13.5 fps), so busy Vulkan is still not a stable 30 fps
+  at all times (see the performance log). A separate instrumented A/B with `TOMO_VK_INVAL_DEFER=1`
+  cut frames over 34 ms from 72.7% to 3.7% and removed the invalidate-blocked hitch rows, but the
+  default stays synchronous pending ordering evidence for guest direct reads and `snap_fill` copies
+  (details in the log). The Vulkan gap is CPU
   draw-preparation cost per draw (about 4.0-5.1 us/draw instrumented depending on scene, ~13-15 ms/frame at 3,000 draws), not GPU
   throughput (GPU work is ~6-8 ms/frame busy; wait-for-GPU is now ~2.4-3.5 ms/frame after submission
   splitting, down from ~12.6 ms). OpenGL's equivalent submit cost is about 2-3 us/draw including in-submit waits (preparation alone
