@@ -791,6 +791,41 @@ remain visible in the maxima (121.26 ms in frames 6300–6600, 136.99 ms in fram
 moving those windows' p99/1% lows much. The `TOMO_VK_INVAL_DEFER=1` A/B and a fresh `SSBU_HITCH` capture
 on this build are the next steps before claiming the remaining tail's cause.
 
+## 2026-12-16 (12) — SSBO barrier fixes: busier route reached (5,226 draws), ranges not comparable to (11)
+
+Clean 240 s Vulkan run, visible window: `game_20261216_011248.log`, pristine save copy, `SSBU_RENDERER=vk`
+(no DRAWPROF), exit 0, 10,743 frames presented, 0 Vulkan call failures, 0 host exceptions. Since entry
+(11): the post-dispatch barrier covers `UNIFORM_READ`/`INDIRECT_COMMAND_READ` like OpenGL's, and
+graphics-stage SSBO writes (671 fragment variants in the prepared cache; program #9303 slot 0, 23,232
+bytes, confirmed firing in this run's log) bind kept compute buffers so their writes land in guest memory
+instead of a discarded ring copy (`SSBU_VK_FSW=0` rollback). Borderless 3440x1440, targets widened
+1.344x, same as (10)/(11).
+
+Steady-state windows from frame 3000 (25 windows): **30.9–59.3 fps at 780–5,226 draws/frame**. Windows
+before frame 9000 average 43.4–59.3 fps; frames 9000–10500 reach a busier segment (3,252–5,226
+draws/frame) averaging 30.9–39.2 fps. Batch replay is 9.21–21.73 ms/frame with draw preparation
+4.15–13.77 ms and wait-for-GPU 0.64–2.3 ms. Worst steady p99 is 57.52 ms (frames 9300–9600, 1% low
+17.4 fps); a 314.31 ms single-frame maximum appears in frames 8700–9000 without moving that window's
+p99 (53.72 ms) beyond the same class.
+
+Honest caveats, stronger than usual: the route diverged further than in (11) — this run's busiest
+segment (5,226 draws/frame) is heavier than anything in (11) (max 4,620), and at matched draw counts
+the fps differ (35.6 fps @ 4,554 draws here vs 53.4 @ 4,619 in (11)), so scene composition, not draw
+count, drives the difference. Per-draw preparation in the busiest windows is unchanged (~2.5 µs/draw
+here vs ~2.53 µs/draw in (11)'s window 3000), and no `cb_sync` stall signature appears, so there is no
+evidence the SSBO fixes cost performance; equally, two non-matched routes cannot prove they are free.
+The (11) numbers (50.3–60.0 fps, worst p99 35.11 ms) remain the better segment's record; this entry's
+heavier segment is why the README headline now quotes the wider, worse range. A matched-route A/B
+(`SSBU_VK_FSW=0`) is the only clean way to price the SSBO change, and route divergence makes even that
+approximate — per-draw preparation is the usable metric.
+
+Remaining queued work: the `TOMO_VK_INVAL_DEFER=1` visible A/B (audit verdict: host-mediated reads are
+FIFO-safe after a posted invalidate; lifted guest direct reads and guest-thread `snap_fill` copies are
+the residual race, so the default stays synchronous pending island+menus+Edit Mii ordering evidence);
+and audit candidate #3 for shadow-edge flicker — VK maps sampler wrap 0 to clamp-to-edge and has no
+shadow-compare forcing where GL returns a defined depth/border (`nvn_vk_draw.c:1730-1732,1757` vs
+`nvn_gl.c:1915,1955-1957`), so outside-frustum shadow taps may read edge depth in Vulkan.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS
