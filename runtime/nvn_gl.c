@@ -5665,11 +5665,12 @@ static int draw_prepare(void) {
                      * heuristic. Mirrors Vulkan: only 3D scene passes with a colour target skip the squeeze. */
                 } else if (q != 1.0f && g_wide_camera && !depth_only) {     /* a full-screen 2D quad keeps the width only to read a widened texture or to fill with
                                                                   * no texture (fades); 2D art keeps its 16:9 shape (no stretching) */
-                    int screen = 1;
+                    int screen = 1, depth_samp = 0;
                     for (uint32_t m = units_sampled(1), u = 0; m && u < 32; m >>= 1, u++) {
-                        Tex *t;
+                        Tex *t; Fmt f;
                         if (!(m & 1) || !(t = unit_tex(1, u)) || t->dead) continue;
                         screen = t->rw && t->rh && (float)t->rw * (float)t->b.height != (float)t->rh * (float)t->b.width;
+                        if (fmt_get(t->b.format, &f) && (f.kind == 1 || f.kind == 2 || f.kind == 3)) depth_samp = 1; /* depth / depth-stencil sample: shadow/water/effect, not menu UI */
                         if (screen) break;
                     }
                     if (screen) q = -q;
@@ -5678,9 +5679,12 @@ static int draw_prepare(void) {
                      * off screen showed at the sides); a fill or a captured backdrop reaching the edge covers the sides instead.
                      * Menu art is also squeezed into the 16:9 middle (mx_wfill < 0: mx_wide_fix squeezes even though the layout-plane
                      * quads have w != 1): the layout camera stays 16:9 (tomo.c, so the world-anchored icons/banners are not squeezed
-                     * twice), so this squeeze is what puts menus back in the middle. */
+                     * twice), so this squeeze is what puts menus back in the middle. Skip for passes sampling depth/shadow textures
+                     * (water shadow/reflection composites): those are full-screen 3D effects, not 16:9 UI, so clipping/squeezing them
+                     * leaves the effect at 16:9 inside a 21:9 target (Vulkan has no menu clip/fill and renders them correctly). */
                     static int menu = -1; if (menu < 0) menu = !(getenv("TOMO_WIDE_MENU") && getenv("TOMO_WIDE_MENU")[0] == '0');
-                    if (menu && !S.depth_tex) { if (screen) fill = fabsf(q); else { clip = 1; fill = -fabsf(q); } }
+                    if (depth_samp && !S.depth_tex) { if (q > 0.0f) q = -q; /* full-screen effect: keep whole width */ }
+                    else if (menu && !S.depth_tex) { if (screen) fill = fabsf(q); else { clip = 1; fill = -fabsf(q); } }
                 }
                 /* depth-only shadow pass: keep q (target-width compensation) but never menu fill/clip. */
             }
