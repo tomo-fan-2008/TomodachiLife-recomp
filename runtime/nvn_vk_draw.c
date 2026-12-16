@@ -1728,7 +1728,13 @@ static uint16_t g_smp_hash[4096];                  /* 1 + the index of a sampler
 static VkSampler g_smp_default;
 static uint64_t fnv(uint64_t h, const void *p, size_t n);
 static VkSampler sampler_get(const SamplerParams *p) {
-    static const VkSamplerAddressMode wrap[8] = {VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE,
+    /* NVN wrap index -> GL (nvn_gl.c sampler_gl) -> Vulkan. GL: 0 GL_CLAMP, 1 REPEAT, 2 MIRROR_CLAMP_EXT (0x8742),
+     * 3 MIRROR_CLAMP_TO_EDGE (0x8743), 4 MIRROR_CLAMP_TO_BORDER_EXT (0x8912), 5 CLAMP_TO_BORDER, 6 MIRRORED_REPEAT,
+     * 7 CLAMP_TO_EDGE. Vulkan has no legacy GL_CLAMP, mirror-clamp-once or mirror-clamp-to-border; index 0 takes
+     * CLAMP_TO_BORDER and index 4 keeps MIRROR_CLAMP_TO_EDGE, the nearest available modes.
+     * (2026-12-16 audit: index 0 was CLAMP_TO_EDGE here, so out-of-range shadow taps read edge texels in Vulkan
+     * where OpenGL reads the sampler border colour.) */
+    static const VkSamplerAddressMode wrap[8] = {VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE,
                                                  VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
     typedef char smp_params_are_48_bytes[sizeof *p == 48 ? 1 : -1];
     uint64_t w[6], hw = 0x9E3779B97F4A7C15ull;      /* 8 bytes a step: fnv's byte steps were 5 % of the render thread at every sampler of every draw (in-memory table only) */
@@ -2995,6 +3001,19 @@ static LONG64 g_res_xb_t, g_res_xb_n;   /* DRAWPROF: cross-batch (SSBU_VK_RESMEM
 static LONG64 g_res_vtget_t, g_res_eview_t, g_res_layout_t, g_res_view_t, g_res_smp_t, g_res_out_store, g_res_out_ok, g_res_out_shadow, g_res_out_dummy, g_res_out_none;   /* DRAWPROF: miss-path segments + outcomes */
 static LONG64 g_pre_texb_t, g_pre_bx_t;   /* DRAWPROF: textures-window pre segments (stage_texb, bx_scan) */
 static LONG64 g_tex_pre_t, g_tex_post_t;   /* DRAWPROF: textures window before/after resolve_stage */
+/* The sampler for one texture binding: as the OpenGL path (handle_make, nvn_gl.c), a comparison sampler shared with a
+ * colour texture loses its compare mode there (in GL it made the colour texture incomplete, reading (0,0,0,1) - the
+ * island sun mask; in Vulkan compareEnable is only defined for depth/stencil views). Depth and depth-stencil formats
+ * (Fmt kinds 1 and 3, after the view's format override) keep the game's compare mode. */
+static VkSampler sampler_for(const SamplerParams *p, Tex *t, const View *view) {
+    if (!t || !p->cmode) return sampler_get(p);
+    Fmt cf;
+    int ef = (view->set & 0x84) == 0x84 && view->format ? view->format : t->b.format;
+    if (!nvn_front_fmt(ef, &cf) || cf.kind == 1 || cf.kind == 3) return sampler_get(p);
+    SamplerParams q = *p;
+    q.cmode = 0;
+    return sampler_get(&q);
+}
 static void resolve_sampler(int s, VStage *v, int i) {
     LONG64 rt0 = g_dprof > 0 ? tk() : 0;
     if (g_dprof > 0) g_dprof_smp++;
@@ -3086,7 +3105,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
             if (g_dprof > 0) g_res_view_t += tk() - _mt;
             if (rm && !attached && !t->alias_from) {
                 if (g_dprof > 0) g_res_out_store++;
-                if (r & 2) { _mt = g_dprof > 0 ? tk() : 0; g_dtex[g_ndtex].smp = sampler_get(&sp); if (g_dprof > 0) g_res_smp_t += tk() - _mt; }
+                if (r & 2) { _mt = g_dprof > 0 ? tk() : 0; g_dtex[g_ndtex].smp = sampler_for(&sp, t, &view); if (g_dprof > 0) g_res_smp_t += tk() - _mt; }
                 rm->nh = rm_nh; rm->tp = R.tpool; rm->sp = R.spool; rm->t = t; rm->vt = vt; rm->view = g_dtex[g_ndtex].view; rm->smp = g_dtex[g_ndtex].smp; rm->layout = vt->layout; rm->view_id = g_dtex[g_ndtex].id; rm->gen = R.gen; rm->dim = dim;
                 rm->pview = view; rm->has_sp = (r & 2) != 0; if (r & 2) rm->spm = sp;
                 {   /* after vt_get synced it: a later guest write stamps higher. keep==0 here (chunk not trusted yet) stores the
@@ -3102,7 +3121,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
         } else { static int n; R.dummy_kind++; if (g_dprof > 0) g_res_out_dummy++;
             if (n < 3) printf("nvn_vk: (detail of the next line) frame %lld, program #%d, texture format 0x%x, %d x %d x %d, %d levels, draws so far with a dummy for a view-kind mismatch: %lld\n", (long long)nvn_front_frame_next(), R.prog[s] ? R.prog[s]->serial : -1, t->b.format, t->b.width, t->b.height, t->b.depth, nvn_front_tex_levels(t), (long long)R.dummy_kind);
             if (n++ < 20) printf("nvn_vk: texture unit %u of the %s stage: the shader declares view kind %d, the texture is kind %d (target %d, %d samples): a dummy is bound\n", u, s ? "fragment" : "vertex", dim, have, e.target, vt->samples); }
-        if (r & 2) { LONG64 _mt2 = g_dprof > 0 ? tk() : 0; g_dtex[g_ndtex].smp = sampler_get(&sp); if (g_dprof > 0) g_res_smp_t += tk() - _mt2; }
+        if (r & 2) { LONG64 _mt2 = g_dprof > 0 ? tk() : 0; g_dtex[g_ndtex].smp = sampler_for(&sp, t, &view); if (g_dprof > 0) g_res_smp_t += tk() - _mt2; }
     }
     if (!(r & 1) && g_dprof > 0) g_res_out_none++;
     g_ndtex++;
