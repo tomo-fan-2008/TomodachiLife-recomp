@@ -5644,11 +5644,14 @@ static int draw_prepare(void) {
             static int nosq = -1; if (nosq < 0) nosq = getenv("TOMO_WIDE_NOSQUEEZE") != NULL;      /* TEST ONLY: the picture stretched instead */
             float q = S.prs && S.prsy && !nosq ? S.prsy / S.prs : 1.0f, fill = 0.0f;
             int clip = 0;
-            if (S.depth_tex && !depth_only) {
+            if (S.depth_tex && S.color0 && !depth_only) {
                 /* 3D scene pass (color + depth): the 3D projection is already widened (tomo.c). Do not squeeze.
                  * World-anchored layout sprites (NEW! banners, house icons) are projected with that widened camera,
                  * so squeezing here shifts them toward the centre. Depth-only shadow passes are handled below
-                 * (they need the target-width squeeze because their projection was not widened). */
+                 * (they need the target-width squeeze because their projection was not widened). Requires a colour
+                 * target too (matches Vulkan): a depth-only pass with a fragment shader (e.g. alpha-tested shadow
+                 * map, no colour attachment) must keep the target-width squeeze or its 16:9 projection is rendered
+                 * unstretched into a widened target and the shadows appear offset / drift when panning (21:9). */
                 q = 1.0f;
             } else {
                 if (q == 1.0f && !nosq && g_wide_camera && S.color0 && S.color0->rw && S.color0->rh && S.color0->b.width && S.color0->b.height) {
@@ -5656,7 +5659,11 @@ static int draw_prepare(void) {
                     float tx = (float)S.color0->rw / (float)S.color0->b.width, ty = (float)S.color0->rh / (float)S.color0->b.height;
                     if (tx > 0.0f && ty > 0.0f && fabsf(tx - ty) > 0.001f) q = ty / tx;
                 }
-                if (q != 1.0f && g_wide_camera && !depth_only) {     /* a full-screen 2D quad keeps the width only to read a widened texture or to fill with
+                if (q != 1.0f && g_wide_camera && S.depth_tex && !S.color0) {
+                    /* Depth-only shadow pass (including alpha-tested depth passes with a fragment shader): keep the
+                     * target-width compensation, never menu fill/clip, and do not apply the 2D screen/fullscreen
+                     * heuristic. Mirrors Vulkan: only 3D scene passes with a colour target skip the squeeze. */
+                } else if (q != 1.0f && g_wide_camera && !depth_only) {     /* a full-screen 2D quad keeps the width only to read a widened texture or to fill with
                                                                   * no texture (fades); 2D art keeps its 16:9 shape (no stretching) */
                     int screen = 1;
                     for (uint32_t m = units_sampled(1), u = 0; m && u < 32; m >>= 1, u++) {
