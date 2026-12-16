@@ -835,8 +835,9 @@ is `GL_CLAMP`, a border mode, and index 4 `GL_MIRROR_CLAMP_TO_BORDER_EXT` has no
 `MIRROR_CLAMP_TO_EDGE`), and `resolve_sampler` strips compare mode for colour/compressed textures as GL's
 `handle_make` does (depth kinds 1/3 keep the game's compare mode). This is a correctness fix for out-of-frustum
 shadow taps reading edge depth in Vulkan where OpenGL reads the sampler border colour; it is not expected to
-change fps. Visual verdict is still outstanding: whether the vertex explosions / shadow-edge flicker stopped
-during this window has not been confirmed by the user, and the numbers below do not prove it. Borderless
+change fps. Visual verdict (user, after this run): the vertex explosions / shadow-edge flicker were
+**reduced, not stopped** — the sampler fix helped, so the remaining candidates (push-constant collision,
+scissor rounding, depth-range clamp) stay queued. Borderless
 3440x1440, targets widened 1.344x, same as (10)-(12).
 
 Steady-state windows from frame 3000 (22 windows): **37.1–59.1 fps at 936–5,163 draws/frame**. Busiest windows:
@@ -881,6 +882,24 @@ causes are the signal, not a frame-matched fps delta):
   guest-thread `snap_fill` copies at submit remain a race; one clean island A/B is not enough. Flip only after
   island + menus + Edit Mii ordering evidence, plus a pending-check at `snap_fill`/`queue_submit` as the
   minimum guard. Until then this is the largest known reserve win in the Vulkan path, measured but not shipped.
+
+### Update — `snap_fill` pending-check implemented (default still synchronous)
+
+The minimum guard is in (`runtime/nvn_gl.c`): deferred invalidates are sequenced under a lock across the
+`gl_post` (sequence order = queue order, exact done watermark), `snap_begin` captures the watermark, and
+`snap_range` waits for a posted-but-not-run invalidate only when it overlaps the range being copied and was
+posted before the batch — those jobs stand ahead of the batch's submit job, so the wait cannot deadlock
+against the render thread's snap-ready wait. Validation: off-screen smoke (`game_20261216_015001.log`,
+defer on, frame 4200 at 58–59 fps, 0 exceptions) and a visible instrumented island run
+(`game_20261216_015203.log`, `TOMO_VK_INVAL_DEFER=1 SSBU_HITCH=34 TOMO_SYNCLOG=1`, exit 0, 10,151 frames,
+0 failures): frames over 34 ms **269 of 10,145 (2.7%, 12,404 ms)**, invalidate hitch rows absent, steady
+windows 46.8–60.0 fps at 1,841–5,743 draws (busiest 52.3 fps @ 5,743 draws, p99 23.98 ms, 1% low 41.7),
+per-draw preparation median 2.13 µs/draw at >=3,000 draws; one tail window remains (p99 63.54 ms, 1% low
+15.7 fps @ frames 8400–8700). The guard **never waited** in either run — snap ranges (uniform/vertex buffers)
+rarely overlap the texture/compute ranges invalidates cover — so its cost is currently ~zero and the race it
+closes is rare in practice. The default still stays synchronous: lifted guest direct reads (outside any host
+copy) remain unguarded, and menus/Edit Mii ordering evidence is still missing. Reviewer/user visual check of
+the defer-on run: outstanding.
 
 ## Caveats
 

@@ -2556,7 +2556,7 @@ static void rt_note_cpu_read(Tex *t, const View *v) {
 #define SNAP_MAX_UBO 65536
 #define SNAP_MAX_VBUF 32768
 typedef struct { uint64_t addr, size; size_t off, aoff; LONG64 emu_at; uint32_t aserial; int state; } SnapEnt;      /* state: 0 not looked at in the replay, 1 guest memory, 2 the copy (uploaded at aoff) */
-typedef struct SnapSet { SnapEnt *e; unsigned cap, n; int bad; uint8_t *data; size_t len, dcap; LONG64 emu; struct SnapSet *next; volatile LONG ready; } SnapSet;
+typedef struct SnapSet { SnapEnt *e; unsigned cap, n; int bad; uint8_t *data; size_t len, dcap; LONG64 emu; uint64_t inval_seq; struct SnapSet *next; volatile LONG ready; } SnapSet;   /* inval_seq: deferred-invalidate watermark at snap_begin (below) */
 static SnapSet *g_snap_cur;                              /* the batch being replayed (render thread) */
 static SnapSet *g_snap_pool;                             /* sets to use again (g_snap_lock) */
 static SRWLOCK g_snap_lock = SRWLOCK_INIT;
@@ -7796,6 +7796,47 @@ static int snap_hot(uint64_t addr, uint64_t size) {      /* a page of it written
     for (uint64_t pg = addr >> 12, last = (addr + size - 1) >> 12; pg <= last; pg++) if (fr - g_hot_page[HOT_BUCKET(pg)] < 300) return 1;
     return 0;
 }
+/* Deferred Vulkan invalidates (TOMO_VK_INVAL_DEFER=1, nvn_front_memory_invalidate): the posted jobs land in FIFO order,
+ * but this thread's submission copies (snap_range) read guest memory in parallel, so a copy of a range a posted-but-not-run
+ * invalidate covers would snapshot the pre-landing contents. The copy therefore waits for that invalidate first -- but only
+ * for invalidates posted before this batch (the SnapSet watermark from snap_begin): those jobs stand ahead of this batch's
+ * submit job in the queue, so the render thread runs them before it waits for these copies; waiting for a later one would
+ * deadlock against that wait. The sequence is assigned under g_inval_lock across the gl_post, so sequence order is queue
+ * order and the done watermark is exact. (2026-12-16: the minimum guard the defer audit asked for; the default stays
+ * synchronous -- lifted guest direct reads are outside any host copy and remain the residual race.) */
+#define INVAL_RING 4096
+typedef struct { uint64_t addr, size, seq; } InvalRingEnt;
+static InvalRingEnt g_inval_ring[INVAL_RING];
+static volatile LONG64 g_inval_posted_seq, g_inval_done_seq;
+static SRWLOCK g_inval_lock = SRWLOCK_INIT;
+static volatile LONG64 g_snap_inval_waits, g_snap_inval_ticks;
+typedef struct { Range r; uint64_t seq; } InvalPost;
+static void inval_posted_run(void *arg) { InvalPost *p = arg; nvn_vk_memory_invalidate(&p->r); InterlockedExchange64(&g_inval_done_seq, (LONG64)p->seq); }
+static void inval_post_deferred(Range *r) {
+    InvalPost p;
+    AcquireSRWLockExclusive(&g_inval_lock);
+    p.r = *r; p.seq = (uint64_t)InterlockedIncrement64(&g_inval_posted_seq);
+    InvalRingEnt *e = &g_inval_ring[(p.seq - 1) % INVAL_RING];
+    e->addr = r->addr; e->size = r->size; e->seq = p.seq;
+    gl_post(inval_posted_run, &p, sizeof p);
+    ReleaseSRWLockExclusive(&g_inval_lock);
+}
+static void snap_inval_guard(SnapSet *s, uint64_t addr, uint64_t size) {
+    uint64_t want = s->inval_seq;
+    if (!want) return;
+    uint64_t done = (uint64_t)InterlockedCompareExchange64(&g_inval_done_seq, 0, 0);
+    if (done >= want) return;
+    uint64_t end = addr + size, target = 0;
+    for (uint64_t q = done + 1; q <= want; q++) {
+        const InvalRingEnt *e = &g_inval_ring[(q - 1) % INVAL_RING];
+        if (e->seq == q && e->addr < end && addr < e->addr + e->size) target = q;
+    }
+    if (!target) return;
+    LONG64 t0 = pf_now();
+    while ((uint64_t)InterlockedCompareExchange64(&g_inval_done_seq, 0, 0) < target) SwitchToThread();
+    InterlockedIncrement64(&g_snap_inval_waits); InterlockedExchangeAdd64(&g_snap_inval_ticks, pf_now() - t0);
+    static int said; if (said++ < 10) printf("snap-inval-guard: waited %.3f ms for posted invalidate #%lld overlapping %llx+%llx%c", (double)(pf_now() - t0) / 1e4, (long long)target, (unsigned long long)addr, (unsigned long long)size, 10);
+}
 static void snap_range(SnapSet *s, uint64_t addr, uint64_t size, uint64_t max) {
     if (!addr || !size || size > max || s->bad || !snap_hot(addr, size)) return;
     if ((s->n + 1) * 2 > s->cap) {
@@ -7814,6 +7855,7 @@ static void snap_range(SnapSet *s, uint64_t addr, uint64_t size, uint64_t max) {
         if (!nd) { s->bad = 1; return; }
         s->data = nd; s->dcap = nc;
     }
+    snap_inval_guard(s, addr, size);      /* a deferred invalidate posted before this batch must land before its copy snapshots the range */
 #ifdef _WIN32
     __try { memcpy(s->data + s->len, P(addr), (size_t)size); } __except (1) { return; }      /* (a binding no draw uses may name memory that is gone) */
 #else
@@ -7859,6 +7901,7 @@ static SnapSet *snap_begin(void) {                         /* game thread, at th
     ReleaseSRWLockExclusive(&g_snap_lock);
     if (!s && !(s = calloc(1, sizeof *s))) return NULL;
     s->ready = 0;
+    AcquireSRWLockExclusive(&g_inval_lock); s->inval_seq = (uint64_t)InterlockedCompareExchange64(&g_inval_posted_seq, 0, 0); ReleaseSRWLockExclusive(&g_inval_lock);   /* deferred invalidates posted up to here stand ahead of this batch's submit job */
     s->emu = g_emu_serial;                                 /* (read before the copies: a write of ours racing them counts as later) */
     return s;
 }
@@ -10193,9 +10236,9 @@ static void present_fence(long long frame) {
     g_pf_frame[k] = frame;
     if (frame % 600 == 0 && (g_frz_rest || g_frz_skip)) printf("nvn_gl: frozen scene so far: %lld restores, %lld of them followed by 3D in the same frame (wrong), %lld left out (frames that start with 2D)%c", (long long)g_frz_rest, (long long)g_frz_wrong, (long long)g_frz_skip, 10);
     if (frame % 600 == 0 && g_snap_sets) { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
-        printf("nvn_gl: submit copies: %lld batches, %.0f ranges and %.0f KB a batch, %.3f ms a batch on the game's thread; %lld ranges the game rewrote before the replay read them (the copy was used)%c",
-               (long long)g_snap_sets, (double)g_snap_ranges / (double)g_snap_sets, (double)g_snap_bytes / 1024.0 / (double)g_snap_sets, (double)g_snap_ticks * 1000.0 / (double)fq.QuadPart / (double)g_snap_sets, (long long)g_snap_used, 10);
-        g_snap_sets = g_snap_ranges = g_snap_bytes = g_snap_ticks = g_snap_used = 0; }
+        printf("nvn_gl: submit copies: %lld batches, %.0f ranges and %.0f KB a batch, %.3f ms a batch on the game's thread; %lld ranges the game rewrote before the replay read them (the copy was used); snap copies waited on %lld posted invalidates (%.3f ms)%c",
+               (long long)g_snap_sets, (double)g_snap_ranges / (double)g_snap_sets, (double)g_snap_bytes / 1024.0 / (double)g_snap_sets, (double)g_snap_ticks * 1000.0 / (double)fq.QuadPart / (double)g_snap_sets, (long long)g_snap_used, (long long)g_snap_inval_waits, (double)g_snap_inval_ticks / 1e4, 10);
+        g_snap_sets = g_snap_ranges = g_snap_bytes = g_snap_ticks = g_snap_used = 0; g_snap_inval_waits = g_snap_inval_ticks = 0; }
     if (frame % 600 == 0) { static LONG64 cb0, tn0, tb0; printf("nvn_gl: one frame in flight: %lld early waits, %lld of them landed read-backs first; %.2f MB a frame read back from GPU-written buffers, %.2f texture levels (%.3f MB) for the CPU%c", (long long)g_early_n, (long long)g_full_n,
                                    (double)(g_st.compute_bytes - cb0) / 600.0 / 1048576.0, (double)(g_st.copyback_n - tn0) / 600.0, (double)(g_st.copyback_bytes - tb0) / 600.0 / 1048576.0, 10); cb0 = g_st.compute_bytes; tn0 = g_st.copyback_n; tb0 = g_st.copyback_bytes; }
 }
@@ -11156,11 +11199,12 @@ void nvn_front_memory_invalidate(uint64_t addr, uint64_t size) {
     LONG64 w0 = pf_now();
     /* TOMO_VK_INVAL_DEFER=1 (TEST, 2026-12-16 hitch attribution): post the Vulkan invalidate instead of running it, so
      * AppJob threads stop stalling behind batch replays (measured 6.3 ms/frame of guest wait, present in 97% of steady
-     * hitch frames). The job still lands in FIFO order, before any later fence/sync job the guest waits on. Default OFF:
-     * the NVN contract lets the CPU read mapped memory as soon as this returns, so synchronous remains the safe default
-     * until a busy-island capture shows the game's fence-before-read pattern holds. A/B control only. */
+     * hitch frames). The job still lands in FIFO order, before any later fence/sync job the guest waits on, and the
+     * submission copies wait for it where they overlap (snap_inval_guard, above) -- but lifted guest code reading the
+     * range directly is still outside that guard. Default OFF: the NVN contract lets the CPU read mapped memory as soon
+     * as this returns, so synchronous remains the safe default until the ordering evidence covers those reads too. */
     { static int defer = -1; if (defer < 0) { const char *e = getenv("TOMO_VK_INVAL_DEFER"); defer = e ? atoi(e) : 0; }
-      if (hit && defer && g_rb == &rb_vk) gl_post(nvn_vk_memory_invalidate, &j, sizeof j);
+      if (hit && defer && g_rb == &rb_vk) inval_post_deferred(&j);
       else if (hit) gl_run(g_rb == &rb_vk ? nvn_vk_memory_invalidate : job_invalidate, &j); }
     static int log = -1; if (log < 0) log = getenv("TOMO_COPYLOG") != NULL;
     if (log && hit) printf("invalidate: the game waited %.3f ms%c", (double)(pf_now() - w0) / 1e4, 10);
