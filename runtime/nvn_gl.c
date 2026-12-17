@@ -755,6 +755,9 @@ static float rs_factor(void) {
  * resolution adjusts on the fly, not only the picture's fit. */
 static volatile float g_wide_k = -1.0f;              /* volatile: the game's cameras read it (nvn_wide_k) from guest threads while the render thread re-widens the targets */
 static int g_wide_live;                            /* widescreen = auto (and no fixed TOMO_WIDESCREEN): the window's aspect is followed live */
+static volatile LONG g_wide_169_until;                 /* GetTickCount deadline: force 16:9 while active (Mii editor workaround, issue #46) */
+void nvn_wide_169_hold_ms(int ms) { InterlockedExchange(&g_wide_169_until, ms > 0 ? (LONG)(GetTickCount() + (DWORD)ms) : 0); }
+static int wide_169_forced(void) { LONG until = g_wide_169_until; return until && (LONG)((DWORD)GetTickCount() - (DWORD)until) < 0; }
 static float wide_k_from_aspect(float a) {
     if (a > 4.0f) a = 4.0f;                         /* sanity cap only: ultrawide and onwards (21:9, 32:9, ...) */
     float k = a > 0 ? a / (16.0f / 9.0f) : 1.0f;
@@ -5161,6 +5164,11 @@ static void wide_menu_scissor(int clip) {             /* widescreen: the menu sc
     int y0 = (int)floorf((float)v[1] * sy + 0.5f);
     int x1 = (int)floorf((float)(v[0] + v[2]) * s + 0.5f);
     int y1 = (int)floorf((float)(v[1] + v[3]) * sy + 0.5f);
+    if (wide_169_forced()) {                           /* issue #46: Mii editor/UI capture shows invisible elements in 21:9; temporarily crop menu draws to 16:9 */
+        int w16 = (int)floorf((float)t->rw / wide_k() + 0.5f), c0 = (t->rw - w16) / 2;
+        if (x0 < c0) x0 = c0;
+        if (x1 > c0 + w16) x1 = c0 + w16;
+    }
     if (x1 < x0) x1 = x0;
     glScissorIndexed(0, x0, y0, x1 - x0, y1 - y0);
     g_wsc = 1;
@@ -5687,7 +5695,24 @@ static int draw_prepare(void) {
                      * ±w, which zooms/stretches 3D water effects; negative q alone keeps a widened sample full width. */
                     static int menu = -1; if (menu < 0) menu = !(getenv("TOMO_WIDE_MENU") && getenv("TOMO_WIDE_MENU")[0] == '0');
                     if (depth_samp && !S.depth_tex) { if (q > 0.0f) q = -q; /* full-screen effect: keep whole width */ }
-                    else if (menu && !S.depth_tex) { if (screen) fill = sampled ? 0.0f : fabsf(q); else { clip = 1; fill = -fabsf(q); } }
+                    else if (menu && !S.depth_tex) {
+                        if (screen) fill = sampled ? 0.0f : fabsf(q);
+                        else {
+                            /* issue #46: world-anchored UI (Mii locator icons / NEW bubble) can sit outside the 16:9 middle in 21:9.
+                             * If this menu-class draw's scissor is entirely outside the 16:9 centre, don't squeeze/clip it to the middle. */
+                            Tex *ct = S.color0;
+                            int off_center = 0;
+                            if (ct && ct->rw && ct->b.width) {
+                                float sx = S.prs ? S.prs : (float)ct->rw / (float)ct->b.width;
+                                int w16 = (int)floorf((float)ct->rw / (wide_k() > 0 ? wide_k() : 1.0f) + 0.5f);
+                                int c0 = (ct->rw - w16) / 2;
+                                int x0 = (int)floorf((float)S.gsc[0][0] * sx + 0.5f);
+                                int x1 = (int)floorf((float)(S.gsc[0][0] + S.gsc[0][2]) * sx + 0.5f);
+                                off_center = (x1 <= c0 || x0 >= c0 + w16);
+                            }
+                            if (!off_center) { clip = 1; fill = -fabsf(q); }
+                        }
+                    }
                 }
                 /* depth-only shadow pass: keep q (target-width compensation) but never menu fill/clip. */
             }
