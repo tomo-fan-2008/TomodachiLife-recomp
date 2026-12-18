@@ -755,9 +755,19 @@ static float rs_factor(void) {
  * resolution adjusts on the fly, not only the picture's fit. */
 static volatile float g_wide_k = -1.0f;              /* volatile: the game's cameras read it (nvn_wide_k) from guest threads while the render thread re-widens the targets */
 static int g_wide_live;                            /* widescreen = auto (and no fixed TOMO_WIDESCREEN): the window's aspect is followed live */
+<<<<<<< Updated upstream
 static volatile LONG g_wide_169_until;                 /* GetTickCount deadline: force 16:9 while active (Mii editor workaround, issue #46) */
 void nvn_wide_169_hold_ms(int ms) { InterlockedExchange(&g_wide_169_until, ms > 0 ? (LONG)(GetTickCount() + (DWORD)ms) : 0); }
 static int wide_169_forced(void) { LONG until = g_wide_169_until; return until && (LONG)((DWORD)GetTickCount() - (DWORD)until) < 0; }
+=======
+/* Issue #46: the Mii editor's UI is authored 16:9 and its buttons/controls can be misplaced or invisible on a widened
+ * target. TOMO_WIDE_EDITOR=1 keeps menu/UI clipping and squeezing inside the 16:9 centre for the whole editor session
+ * (the user sets it when entering the editor, unsets it when leaving). The deadline is refreshed from editor activity
+ * hooks (runtime/tomo.c) so a held session keeps cropping until the editor is left. */
+static volatile LONG g_wide_editor_169_until;        /* GetTickCount deadline: force 16:9 menu/UI while active */
+void nvn_wide_editor_169_hold_ms(int ms) { InterlockedExchange(&g_wide_editor_169_until, ms > 0 ? (LONG)(GetTickCount() + (DWORD)ms) : 0); }
+static int wide_editor_169_forced(void) { return g_wide_editor_169_until && (LONG)((DWORD)GetTickCount() - (DWORD)g_wide_editor_169_until) < 0; }
+>>>>>>> Stashed changes
 static float wide_k_from_aspect(float a) {
     if (a > 4.0f) a = 4.0f;                         /* sanity cap only: ultrawide and onwards (21:9, 32:9, ...) */
     float k = a > 0 ? a / (16.0f / 9.0f) : 1.0f;
@@ -5164,7 +5174,11 @@ static void wide_menu_scissor(int clip) {             /* widescreen: the menu sc
     int y0 = (int)floorf((float)v[1] * sy + 0.5f);
     int x1 = (int)floorf((float)(v[0] + v[2]) * s + 0.5f);
     int y1 = (int)floorf((float)(v[1] + v[3]) * sy + 0.5f);
+<<<<<<< Updated upstream
     if (wide_169_forced()) {                           /* issue #46: Mii editor/UI capture shows invisible elements in 21:9; temporarily crop menu draws to 16:9 */
+=======
+    if (wide_editor_169_forced()) {              /* issue #46: editor UI is 16:9-layout; crop menu draws to the 16:9 centre */
+>>>>>>> Stashed changes
         int w16 = (int)floorf((float)t->rw / wide_k() + 0.5f), c0 = (t->rw - w16) / 2;
         if (x0 < c0) x0 = c0;
         if (x1 > c0 + w16) x1 = c0 + w16;
@@ -5696,6 +5710,7 @@ static int draw_prepare(void) {
                     static int menu = -1; if (menu < 0) menu = !(getenv("TOMO_WIDE_MENU") && getenv("TOMO_WIDE_MENU")[0] == '0');
                     if (depth_samp && !S.depth_tex) { if (q > 0.0f) q = -q; /* full-screen effect: keep whole width */ }
                     else if (menu && !S.depth_tex) {
+<<<<<<< Updated upstream
                         if (screen) fill = sampled ? 0.0f : fabsf(q);
                         else {
                             /* issue #46: world-anchored UI (Mii locator icons / NEW bubble) can sit outside the 16:9 middle in 21:9.
@@ -5712,6 +5727,11 @@ static int draw_prepare(void) {
                             }
                             if (!off_center) { clip = 1; fill = -fabsf(q); }
                         }
+=======
+                        if (wide_editor_169_forced()) { clip = 1; fill = -fabsf(q); }   /* issue #46: editor UI is 16:9-layout; crop/squeeze menu/UI to the 16:9 centre */
+                        else if (screen) fill = sampled ? 0.0f : fabsf(q);
+                        else { clip = 1; fill = -fabsf(q); }
+>>>>>>> Stashed changes
                     }
                 }
                 /* depth-only shadow pass: keep q (target-width compensation) but never menu fill/clip. */

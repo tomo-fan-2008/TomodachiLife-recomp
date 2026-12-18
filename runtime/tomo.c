@@ -1884,7 +1884,11 @@ static void pen_place_hook(Ctx *c, void *user) {
     int nnhid_mouse(float xy[2]);
     float xy[2];
     (void)user;
+<<<<<<< Updated upstream
     { void nvn_wide_169_hold_ms(int ms); nvn_wide_169_hold_ms(500); }      /* issue #46: face-paint/editor UI is 16:9-layout in 21:9; keep 16:9 while the editor is active */
+=======
+    { void nvn_wide_editor_169_hold_ms(int ms); nvn_wide_editor_169_hold_ms(500); }      /* issue #46: editor UI is 16:9-layout; keep it cropped to the 16:9 centre while the pen editor is active */
+>>>>>>> Stashed changes
     if (nnhid_mouse(xy)) { wrf(A0 + 8, xy[0]); wrf(A0 + 12, xy[1]); }
     g_pen_place(c);
 }
