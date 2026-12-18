@@ -1,0 +1,71 @@
+# Recommendations for Applying mkw-recomp Insights to Tomodachi Life
+
+**Updated 2026-12-18 after source audit at `98af418`.** Most recommendations from the original
+research pass were already implemented in the tree when checked; they are listed below as shipped
+defaults, not open work. The only code change from this pass is `SSBU_VK_CBNEGRING`.
+
+## Shipped already (verified in source)
+
+- **Deferred mutation (Phase 1):** `SSBU_VK_DEFER_MUT=1` default on (`=0` rollback) posts ordered
+  `gl_post` jobs in `tex_finalize`/`tpool_register`/`spool_register` instead of draining with
+  `gl_barrier`. Do not re-implement.
+- **Invalidate deferral:** `TOMO_VK_INVAL_DEFER=1` is implemented with a `snap_fill` pending-check
+  but remains **default 0**. It is the largest measured reserve win (instrumented A/B cut frames
+  over 34 ms from 72.7% to 3.7% and removed invalidate-blocked hitch rows), but stays off pending
+  lifted guest direct-read and menus/Edit Mii ordering evidence.
+- **Texture/sampler memos:** `SSBU_VK_RESMEMO`, `SSBU_VK_RESMEMO_XB` default on; GPU ASTC decode
+  `SSBU_VK_GPU_ASTC` default on (`=0` software decoder); `SSBU_VK_BXSKIP`/`SSBU_VK_BXWW` default on.
+- **Buffers:** `SSBU_VK_CBKEEP`, `SSBU_VK_CBASM`, `SSBU_VK_CBASM2`, `SSBU_VK_CBASMBOUND`,
+  `SSBU_VK_CBKEPTIDX`, `SSBU_VK_CBKEPTRANGE`, `SSBU_VK_CBNEG` default on. The earlier
+  "implement bounded collect / kept index / negative cache" items are done.
+- **Descriptors:** `SSBU_VK_SETRECYCLE`, `SSBU_VK_BSET0`, `SSBU_VK_BSET0FAST` default on.
+- **Vertex input:** `SSBU_VK_VIDCACHE`, `SSBU_VK_VIDSPLIT` default on; repeat bind skips
+  `SSBU_VK_FASTDRAW` default on.
+- **Other default-on cuts:** `SSBU_VK_WWLE` (bounded write-watch validation), `SSBU_VK_PUSHSKIP`
+  (push-constant repeat skip), `SSBU_VK_BLID` (bindless scan bounds filter), `SSBU_VK_LAYERED`.
+- **Submission splitting:** default split 250 (`SSBU_VK_SPLIT=0` rollback).
+
+Use `=0` for the corresponding flag as the rollback for any default-on optimization above.
+
+## New in this unit: `SSBU_VK_CBNEGRING`
+
+- **Default on**, `SSBU_VK_CBNEGRING=0` restores the previous path, `=2` disables it in odd
+  300-frame windows for in-run A/B.
+- Extends the existing `CbNeg` kept-fallthrough negative cache in `runtime/nvn_vk_draw.c` to keep
+  the stream-ring offset (`roff`) of each cached fallthrough.
+- Existing cache key (`addr`, `size`, `align`, `g_cb_epoch`, `g_cb_landver`, `g_cb_batch`) is
+  still fully validated every hit; the cached offset additionally requires matching `R.gen` and
+  `R.ring_wraps`. Ring wraps wait for the GPU and bump both, so offsets cannot survive a mutation.
+  On a mismatch the entry takes the normal `ring_put` path and is refreshed afterward.
+- **Measured:** in-batch cached offsets hit ~2.5-3.7/draw. Directional instrumented runs:
+  `CBNEGRING=0` -> `=1` gave all preparation median 4.055 -> 3.790 us/draw and `buf_ref` whole
+  1.560 -> 1.250 us/draw (routes differed, so directional). Alternating in-run A/B measured on/off
+  4.27/4.43 us/draw total and 1.80/1.96 `buf_ref` (route drifted; DRAWPROF adds overhead).
+- **Validation:** clean uninstrumented default-on playtest `game_20261218_210647.log` (240 s,
+  standard 1280x720 windowed, vsync off, active camera panning, pristine save, exit 0, 6,876
+  frames, 0 Vulkan failures); README Vulkan row and performance-log entry (14) updated.
+- **Scope:** Vulkan-only inside `runtime/nvn_vk_draw.c`; OpenGL path untouched.
+
+## Verified remaining work
+
+1. **Stream-ring cost** outside cached repeat fallthroughs: `ring_put` probe/copy/validation on
+   uncached ranges. Pure data copy is real work; look for skipped bookkeeping, not skipped copies.
+2. **Texture resolution**: genuine `vt_get` misses and resolve work (`textures` bucket still
+   ~1.1-1.5 us/draw instrumented).
+3. **Descriptor layout split / push descriptors**: the 66-binding universal layout blocks
+   per-stage descriptors; high risk, requires OpenGL parity validation and extensive A/B.
+4. **`TOMO_VK_INVAL_DEFER` default flip**: only after ordering evidence for lifted guest direct
+   reads and menus/Edit Mii; keep default 0 until then.
+5. **Pass/pipeline preparation**: attributed mostly to driver work; no safe code cut found yet.
+
+## Validation rules (from PLAYTEST.md / project instructions)
+
+- Build after every change (`scripts/stage.py`, then `build.py host` under VsDevCmd); test.
+- Keep a default-on flag with a rollback (`=0`) for new optimizations; keep Vulkan changes behind
+  `g_rb == &rb_vk` and never regress OpenGL.
+- For README numbers: uninstrumented renderer-only run (`SSBU_RENDERER=vk`), pristine save copy,
+  idle machine, visible window, busy-island gameplay with active camera movement, shader
+  preparation finished, steady windows only from frame >= 3000, exit 0, 0 Vulkan failures.
+- Update only the measured renderer's README row; append per-window numbers and caveats to
+  `docs/RENDERER_PERFORMANCE_LOG.md`. Never present DRAWPROF runs or minimized/off-screen smoke
+  runs as README fps, and never claim frame-matched attribution when routes/settings differ.

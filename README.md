@@ -17,27 +17,31 @@ dump, with your own console keys. Not affiliated with or endorsed by Nintendo.
 
 The port boots, runs its intro, reaches the island, and runs gameplay. Performance is the main open work item,
 especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. The newest captures (OpenGL
-2026-12-14; Vulkan 2026-12-16, RTX 3070, 1280x720, vsync off) are summarized in
+2026-12-14; Vulkan 2026-12-18, RTX 3070, 1280x720 windowed, vsync off) are summarized in
 [docs/RENDERER_PERFORMANCE_LOG.md](docs/RENDERER_PERFORMANCE_LOG.md):
 
 | Renderer | Menus (~10 draws/frame) | Busy island (~2,000-5,000 draws/frame) | Log |
 |---|---|---|---|
 | OpenGL | ~59 fps | 50.9-56.9 fps at 2,515-3,216 draws/frame (steady-state windows from frame 3000; worst 50.9 fps at 3,149 sampled draws/frame) | `build/logs/game_20261214_151442.log` |
-| Vulkan | 60.0 fps | 37.1-59.1 fps at 936-5,163 draws/frame (steady-state windows from frame 3000 in the 2026-12-16 capture, borderless on a 3440x1440 ultrawide monitor with the picture fitted live; worst 37.1 fps at 4,975 draws/frame; worst steady p99 74.28 ms, 1% lows 13.5-42.5 fps) | `build/logs/game_20261216_013503.log` |
+| Vulkan | 60.0 fps | 26.1-29.4 fps at 5,257-6,088 draws/frame (steady-state windows from frame 3000 in the 2026-12-18 capture, 1280x720 windowed, vsync off, resolution scale 1.00, active camera panning; worst 26.1 fps at 5,932 draws/frame; worst steady p99 57.91 ms, 1% lows 17.3-22.3 fps) | `build/logs/game_20261218_210647.log` |
 
 - In the 2026-12-14 paired captures, at matched draw counts OpenGL delivered roughly **1.2x** Vulkan's
   busy-scene frame rate at ~2,600-2,800 draws/frame (54.4 fps OpenGL at 2,759 draws vs 44.2 fps Vulkan at
-  2,696 draws—and 48.1 fps at 2,725 draws). The newest Vulkan capture (after the STXR watcher gate, the
+  2,696 draws—and 48.1 fps at 2,725 draws). The previous Vulkan capture (after the STXR watcher gate, the
   lock-free sync-object look-up, the set-1 key/bind cuts, the texture-invalidate gate, the
   Vulkan shader-parity / retire-gate fixes, the SSBO barrier fixes and the Vulkan sampler parity fix;
-  borderless on a 3440x1440 ultrawide monitor, targets widened 1.344x to fit) averages 37.1-59.1 fps
+  borderless on a 3440x1440 ultrawide monitor, targets widened 1.344x to fit) averaged 37.1-59.1 fps
   across steady windows from frame 3000 at 936-5,163 draws/frame. At the busiest matched draw counts
   (~5,100 draws/frame) the averages improved to 45.9-46.0 fps (vs 32.3 fps at 5,226 draws in the previous
   capture), and per-draw preparation at >=3,000 draws is a median 2.00 us/draw (vs 2.35 previously);
   the routes are not frame-matched, so this is directional, not a precise per-commit attribution, and
   the sampler change itself is a correctness fix, not a performance change. Two steady windows still
   hitch badly (worst p99 74.28 ms, worst 1% low 13.5 fps), so busy Vulkan is still not a stable 30 fps
-  at all times (see the performance log). A separate instrumented A/B with `TOMO_VK_INVAL_DEFER=1`
+  at all times (see the performance log). The newest 2026-12-18 capture (standard 1280x720 windowed
+  settings, vsync off, resolution scale 1.00, active camera panning) measured 26.1-29.4 fps across
+  5,257-6,088 draws/frame, worst steady p99 57.91 ms and 1% lows 17.3-22.3 fps; its route and settings
+  differ from earlier captures, so compare per-draw preparation rather than raw fps. A separate instrumented
+  A/B with `TOMO_VK_INVAL_DEFER=1`
   cut frames over 34 ms from 72.7% to 3.7% and removed the invalidate-blocked hitch rows, but the
   default stays synchronous pending ordering evidence for guest direct reads and `snap_fill` copies
   (details in the log). The Vulkan gap is CPU
@@ -62,12 +66,18 @@ especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. Th
   and total preparation -4% per draw in a same-run alternating-window A/B. A version-validated
   negative cache for kept-buffer fallthroughs in `buf_ref` (`SSBU_VK_CBNEG=0` rollback) removes
   3.79 redundant kept walks/draw: buffers -23% and total preparation -25% per draw in a same-run
-  alternating-window A/B (including knock-ons from fewer landings). GPU decoding of ASTC blocks on GPUs
-  without ASTC textures (`SSBU_VK_GPU_ASTC=0` rollback) removes the scene-load first-use hitch: the
-  profile that found it measured 1.13-1.97 s of ASTC source reads in single 300-frame load intervals and
-  a 248 ms single-frame at-use upload, while the GPU path's check run (`SSBU_VK_ACD_CHECK=1`) compared
-  3,000 decoded levels against the software decoder with 0 differing texels and reduced those intervals'
-  ASTC reads to tens of ms. Bounded write-watch validation (`SSBU_VK_WWLE=0` rollback) and a push-constants
+  alternating-window A/B (including knock-ons from fewer landings). The kept-fallthrough cache also
+  caches the ring offset it reached when `R.gen` and `R.ring_wraps` are unchanged
+  (`SSBU_VK_CBNEGRING=0` rollback; default on), so repeat fallthroughs skip `ring_put`'s
+  hash/probe/revalidation entirely. In instrumented runs the cached offsets hit ~2.5-3.7 times/draw
+  and lowered `buf_ref` preparation, but those runs were not frame-matched (route divergence and
+  DRAWPROF overhead), so treat the per-draw delta as directional only (details in the log). GPU
+  decoding of ASTC blocks on GPUs without ASTC textures (`SSBU_VK_GPU_ASTC=0` rollback) removes the
+  scene-load first-use hitch: the profile that found it measured 1.13-1.97 s of ASTC source reads in
+  single 300-frame load intervals and a 248 ms single-frame at-use upload, while the GPU path's check
+  run (`SSBU_VK_ACD_CHECK=1`) compared 3,000 decoded levels against the software decoder with 0
+  differing texels and reduced those intervals' ASTC reads to tens of ms. Bounded write-watch
+  validation (`SSBU_VK_WWLE=0` rollback) and a push-constants
   repeat skip (`SSBU_VK_PUSHSKIP=0` rollback) followed on 2026-12-15: the stamp questions the sampler memo
   and the stream ring ask ~2-3 times a draw now stop at the first page past the remembered stamp (with
   identical trust marking), and an unchanged push on the same layout in the same command buffer is not

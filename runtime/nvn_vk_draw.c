@@ -4077,19 +4077,27 @@ static LONG64 g_br_inside, g_br_overlap, g_br_asm, g_br_sync, g_br_kept, g_br_kr
  * what overlapped). Kept-state changes bump g_cb_epoch (cb_land, batch start) or g_cb_landver (a kept buffer lands,
  * starts landing, or is dropped), and the frozen index belongs to one batch (g_cb_batch): the answer stands until a
  * version moves. The live checks above still run every call (their own caches are versioned), so a dispatch creating a
- * live buffer over the range is never hidden; ring_put revalidates the copy itself as always. A fallthrough that synced
- * live buffers is not stored (conservative). */
-typedef struct { uint64_t addr, size, align; uint32_t epoch, landver, batch; } CbNeg;
+ * live buffer over the range is never hidden. A fallthrough that synced live buffers is not stored (conservative).
+ * SSBU_VK_CBNEGRING (default on, =0 off, =2 in-run A/B): a cached fallthrough also keeps the ring offset it got. It is
+ * valid while the same batch's R.gen and ring_wraps stand (a wrap waits for the GPU and bumps both), so those repeats
+ * skip ring_put's hash/probe and revalidation entirely; a mismatch takes the normal path and refreshes the entry. */
+typedef struct { uint64_t addr, size, align, roff, rgen, rwraps; uint32_t epoch, landver, batch; } CbNeg;
 static CbNeg g_cbneg[8192];   /* direct-mapped: entries fully revalidated */
-static LONG64 g_cbneg_hits, g_cbneg_stores;   /* DRAWPROF */
+static LONG64 g_cbneg_hits, g_cbneg_stores, g_cbneg_roff_hits;   /* DRAWPROF */
 static int cbneg_on(void) {   /* 1 on (default), 0 off, 2 in-run A/B (off in the odd 300-frame windows) */
     static int mode = -1;
     if (mode < 0) { const char *e = getenv("SSBU_VK_CBNEG"); mode = e ? atoi(e) : 1; }
     return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
 }
+static int cbnegring_on(void) {   /* 1 on (default), 0 off, 2 in-run A/B (off in the odd 300-frame windows) */
+    static int mode = -1;
+    if (mode < 0) { const char *e = getenv("SSBU_VK_CBNEGRING"); mode = e ? atoi(e) : 1; }
+    return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
+}
 static int buf_ref_inner(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
     LONG64 bt0 = g_dprof > 0 ? tk() : 0;
     int synced = 0;
+    CbNeg *cbneg_stored = NULL;
     b->zero = 0; b->size = size;
     if (g_cb_bound < 0) g_cb_bound = !(getenv("SSBU_VK_CBBOUND") && !atoi(getenv("SSBU_VK_CBBOUND")));      /* round 16, default 1 (=0: cb_inside / cb_overlap are asked for every range as before): a range outside the bounds of the live buffers cannot be inside or overlap one. Proof of the picture: run p16_h_bf5 (old path + this) = p16_d_bfd (this off), all pixels, three frames. NOTE for picture tests on battle_field: the picture has two forms that alternate with the PRESENTED frame number (17-19 % of the pixels, small differences): compare shots whose "saved at presented frame" numbers have the same parity. */
     if (g_cb_live && (!g_cb_bound || (addr < g_live_hi && addr + size > g_live_lo))) {
@@ -4122,6 +4130,14 @@ static int buf_ref_inner(uint64_t addr, uint64_t size, uint64_t align, BufRef *b
         CbNeg *ne = &g_cbneg[(unsigned)(((addr >> 4) ^ (addr >> 13) ^ (size * 0x9E3779B1u)) & 8191)];
         int neghit = cbneg_on() && ne->addr == addr && ne->size == size && ne->align == align && ne->epoch == g_cb_epoch && ne->landver == g_cb_landver && ne->batch == g_cb_batch;
         if (g_dprof > 0 && neghit) g_cbneg_hits++;
+        if (neghit && cbnegring_on()) {
+            if (ne->roff != ~0ull && ne->rgen == R.gen && ne->rwraps == R.ring_wraps) {
+                if (g_dprof > 0) { g_cbneg_roff_hits++; g_bufref_t += tk() - bt0; g_bufref_n++; }
+                b->off = ne->roff; b->buf = R.ring;
+                return 0;
+            }
+            cbneg_stored = ne;   /* refresh the offset after ring_put below (gen/wraps may have moved) */
+        }
         if (!neghit) {
             LONG64 _t1 = g_dprof > 0 ? tk() : 0;
             if (on) {
@@ -4162,6 +4178,8 @@ static int buf_ref_inner(uint64_t addr, uint64_t size, uint64_t align, BufRef *b
             if (g_dprof > 0) { g_br_krange += tk() - _t1; g_br_krange_n++; }
             if (!synced && cbneg_on()) {   /* reached the ring: nothing kept binds or overlaps unlanded any more (versions read now, after the landings above) */
                 ne->addr = addr; ne->size = size; ne->align = align; ne->epoch = g_cb_epoch; ne->landver = g_cb_landver; ne->batch = g_cb_batch;
+                ne->roff = ~0ull; ne->rgen = 0; ne->rwraps = 0;
+                cbneg_stored = ne;
                 if (g_dprof > 0) g_cbneg_stores++;
             }
         }
@@ -4170,6 +4188,7 @@ static int buf_ref_inner(uint64_t addr, uint64_t size, uint64_t align, BufRef *b
     DPP_BEG();
     b->off = ring_put(addr, size); b->buf = R.ring;      /* in this order: a ring wrap submits */
     DPP_ADD(DPP_RING_PUT);
+    if (cbneg_stored) { cbneg_stored->roff = b->off; cbneg_stored->rgen = R.gen; cbneg_stored->rwraps = R.ring_wraps; }
     if (g_dprof > 0) { g_bufref_t += tk() - bt0; g_bufref_n++; }
     return 0;
 }
@@ -4411,9 +4430,9 @@ static void dprof_draw_done(void) {
     printf("nvn_vk_drawprof:   buf_ref pre-ring split us/draw: inside %.2f (%.2f/draw), overlap %.2f (%.2f), assemble %.2f (%.2f), sync %.2f (%.2f), kept-lookup %.2f, kept_range %.2f (%.2f)\n",
            g_br_inside * us, (double)g_br_inside_n / (double)g_dprof_n, g_br_overlap * us, (double)g_br_overlap_n / (double)g_dprof_n, g_br_asm * us, (double)g_br_asm_n / (double)g_dprof_n, g_br_sync * us, (double)g_br_sync_n / (double)g_dprof_n, g_br_kept * us, g_br_krange * us, (double)g_br_krange_n / (double)g_dprof_n);
     g_br_inside = g_br_overlap = g_br_asm = g_br_sync = g_br_kept = g_br_krange = g_br_inside_n = g_br_overlap_n = g_br_asm_n = g_br_sync_n = g_br_krange_n = 0;
-    printf("nvn_vk_drawprof:   buf_ref kept-neg cache: %.2f hits/draw, %.2f stored/draw\n",
-           (double)g_cbneg_hits / (double)g_dprof_n, (double)g_cbneg_stores / (double)g_dprof_n);
-    g_cbneg_hits = g_cbneg_stores = 0;
+    printf("nvn_vk_drawprof:   buf_ref kept-neg cache: %.2f hits/draw, %.2f stored/draw, %.2f ring offsets/draw\n",
+           (double)g_cbneg_hits / (double)g_dprof_n, (double)g_cbneg_stores / (double)g_dprof_n, (double)g_cbneg_roff_hits / (double)g_dprof_n);
+    g_cbneg_hits = g_cbneg_stores = g_cbneg_roff_hits = 0;
     printf("nvn_vk_drawprof:   assemble per draw: loop1 %.2f us, ring_raw %.2f, loop2 %.2f, record %.2f; calls %.2f (early %.2f, l2bail %.2f, empty %.2f, ok %.2f); g_cb_hi %d\n",
            g_asm_l1_t * us, g_asm_raw_t * us, g_asm_l2_t * us, g_asm_rec_t * us, (double)g_asm_calls / (double)g_dprof_n, (double)g_asm_early / (double)g_dprof_n, (double)g_asm_l2bad / (double)g_dprof_n, (double)g_asm_n0 / (double)g_dprof_n, (double)g_asm_ok / (double)g_dprof_n, g_cb_hi);
     g_asm_l1_t = g_asm_raw_t = g_asm_l2_t = g_asm_rec_t = g_asm_calls = g_asm_early = g_asm_l2bad = g_asm_n0 = g_asm_ok = 0;

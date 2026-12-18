@@ -1,9 +1,9 @@
 # Renderer performance log — OpenGL vs Vulkan
 
-Last updated: 2026-12-16  
+Last updated: 2026-12-18
 Sources: `build/logs/game_20261213_234225.log` (OpenGL), `build/logs/game_20261208_162025.log` and
-`build/logs/game_20261214_000543.log` / `build/logs/game_20261214_000819.log` (Vulkan)  
-Code: commit `6c5b861` plus uncommitted `runtime/nvn_vk_draw.c` instrumentation / TEX.B-skip work in the tree at capture time
+`build/logs/game_20261214_000543.log` / `game_20261214_000819.log` (Vulkan); newest clean Vulkan capture `build/logs/game_20261218_210647.log` (entry (14))
+Code: commit `98af418`-era tree plus CBNEGRING work in `runtime/nvn_vk_draw.c` for entry (14)
 
 This is the current, dated snapshot behind the summary in the top-level `README.md`. For the full diagnosis and
 work plan see [VULKAN_PERFORMANCE_PLAN.md](VULKAN_PERFORMANCE_PLAN.md); for how to reproduce a run see
@@ -900,6 +900,74 @@ rarely overlap the texture/compute ranges invalidates cover — so its cost is c
 closes is rare in practice. The default still stays synchronous: lifted guest direct reads (outside any host
 copy) remain unguarded, and menus/Edit Mii ordering evidence is still missing. Reviewer/user visual check of
 the defer-on run: outstanding.
+
+## 2026-12-18 (14) — kept-fallthrough ring-offset cache (`SSBU_VK_CBNEGRING`, default on); busy-island capture
+
+Clean 240 s Vulkan run, standard capture settings: `game_20261218_210647.log`, visible 1280x720 windowed,
+vsync off, resolution scale 1.00, docked, RTX 3070, pristine save copy, `SSBU_RENDERER=vk` only (no
+DRAWPROF), foreground window held and right-stick camera keys (`L`/`J`) pressed every 2.9 s after frame
+entry to keep the camera panning over an actively busy island scene. Exit 0 after 243 s, **6,876 frames
+presented**, **5,807 battle frames**, **0 Vulkan call failures**, 0 validation messages, 0 calls of
+unimplemented operations, clean Vulkan shutdown, no host exceptions; machine idle (no stray game/build
+processes; ~5-6% background CPU load before launch).
+
+Menus / light scenes: frames 300..600 59.8 fps at 10 draws/frame; frames 600..900 60.0 fps at 10 draws/frame.
+The run entered busy island gameplay at frame ~900 and stayed there through exit (battle frames 5,807 of
+6,876).
+
+### Steady-state windows from frame 3000 (12 windows)
+
+| Frames | FPS | Draws/frame | Median frame ms | p99 ms | 1% low fps |
+|---|---|---|---|---|---|
+| 3000..3300 | 26.5 | 6,088 | 36.75 | 57.83 | 17.3 |
+| 3300..3600 | 26.6 | 5,991 | 36.96 | 51.72 | 19.3 |
+| 3600..3900 | 26.1 | 5,932 | 36.91 | 57.91 | 17.3 |
+| 3900..4200 | 27.3 | 5,823 | 35.60 | 50.23 | 19.9 |
+| 4200..4500 | 27.5 | 5,709 | 35.69 | 50.54 | 19.8 |
+| 4500..4800 | 26.8 | 5,717 | 37.04 | 50.89 | 19.7 |
+| 4800..5100 | 27.6 | 5,545 | 35.82 | 51.27 | 19.5 |
+| 5100..5400 | 28.3 | 5,478 | 35.23 | 48.80 | 20.5 |
+| 5400..5700 | 28.7 | 5,331 | 33.94 | 52.32 | 19.1 |
+| 5700..6000 | 29.2 | 5,257 | 34.08 | 47.58 | 21.0 |
+| 6000..6300 | 29.4 | 5,399 | 33.69 | 44.88 | 22.3 |
+| 6300..6600 | 28.7 | 5,375 | 34.57 | 47.90 | 20.9 |
+
+- Range across steady busy windows: **26.1–29.4 fps at 5,257–6,088 draws/frame**. Worst average 26.1 fps
+  at 5,932 draws/frame (frames 3600..3900, p99 57.91 ms, 1% low 17.3 fps); worst steady p99 **57.91 ms**;
+  1% lows 17.3–22.3 fps.
+- Capture context: this run used the standard 1280x720 windowed settings (matching the README hardware
+  table) and an actively panned island view; the previous 2026-12-16 capture `game_20261216_013503.log`
+  used borderless 3440x1440 with the picture fitted live (targets widened 1.344x) and a different route.
+  Draw counts, settings and route are not frame-matched (this run stayed at 5,257–6,088 draws/frame, above
+  the earlier capture's 936–5,163), so the raw fps difference is **not** a clean renderer regression or
+  improvement attribution. Busy Vulkan on this route/settings remains ~26–29 fps and far from 60 fps.
+- Caveat: the log has no usable steady 6600..6900 window (only 276 frames remained at exit).
+
+### Implementation: `SSBU_VK_CBNEGRING` (default on, `=0` rollback, `=2` in-run A/B)
+
+Extends the existing kept-fallthrough negative cache (`CbNeg`) in `runtime/nvn_vk_draw.c` to remember the
+stream-ring offset (`roff`) each cached fallthrough was given. The existing cache key (`addr`, `size`,
+`align`, `g_cb_epoch`, `g_cb_landver`, `g_cb_batch`) is still fully revalidated on every hit; the cached
+offset additionally requires the same `R.gen` and `R.ring_wraps`. `ring_put` changes `R.gen` and bumps
+`R.ring_wraps` on a wrap (waiting for the GPU first), so a stale offset can never be reused across a ring
+mutation. When `R.gen`/`R.ring_wraps` have moved, the entry takes the normal `ring_put` path and is
+refreshed with the new offset afterward. `SSBU_VK_CBNEGRING=0` restores the previous path; `=2` disables
+it in odd 300-frame windows for in-run A/B. All changes are Vulkan-only inside the existing `rb_vk` path.
+
+Instrumented directional evidence (DRAWPROF adds ~1.7–2.0 us/draw, and routes differed between runs — so
+only per-draw preparation is comparable, not frame-matched fps):
+
+| Run | Env | Frames | Battle fps | All prep (med us/draw) | `buf_ref` whole (med us/draw) | Ring-offset cache hits/draw |
+|---|---|---|---:|---:|---:|---:|
+| `game_20261218_203424.log` | `DRAWPROF=1 CBNEGRING=0` | 7,178 | 36.0 | 4.055 | 1.560 | 0.00 |
+| `game_20261218_203826.log` | `DRAWPROF=1 CBNEGRING=1` | 7,710 | 38.6 | 3.790 | 1.250 | 3.65 |
+| `game_20261218_210321.log` | `DRAWPROF=1 CBNEGRING=2` alternating | 1,500 sampled | — | on 4.27 / off 4.43 | on 1.80 / off 1.96 | on 2.53 / off 0.00 |
+
+The refreshed `CBNEGRING=1` run and the `CBNEGRING=0` control both exited 0 with 0 Vulkan failures; the
+alternating run also exited 0. The `CBNEGRING=1` vs `=0` scene composition differed (draws/frame and
+range counts differ), and the alternating run's route drifted over its 1,500 sampled frames, so the
+per-draw reduction (~5–7% total, ~8–20% `buf_ref`) is directional evidence that repeat fallthroughs now
+skip `ring_put` work, not a precise fps claim. The final uninstrumented capture above is the README source.
 
 ## Caveats
 
