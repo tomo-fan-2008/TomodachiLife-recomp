@@ -561,6 +561,15 @@ static int wwle_on(void) {   /* SSBU_VK_WWLE (default on, =0: ask the exact stam
     if (mode < 0) { const char *e = getenv("SSBU_VK_WWLE"); mode = e ? atoi(e) : 1; }
     return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
 }
+static int ringoff_on(void) {   /* SSBU_VK_RINGOFF (default on, =0: off, =2: in-run A/B): skip ring_put's hash/probe for ranges already in R.acache */
+    static int mode = -1;
+    if (mode < 0) { const char *e = getenv("SSBU_VK_RINGOFF"); mode = e ? atoi(e) : 1; }
+    return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
+}
+static uint32_t g_rslot[8192];   /* hash -> slot in R.acache (SSBU_VK_RINGOFF) */
+#define RSLOT_NONE 0xFFFFFFFFu
+static int g_rslot_init = 0;
+static void ringoff_slot_init(void) { if (!g_rslot_init) { for (int i = 0; i < 8192; i++) g_rslot[i] = RSLOT_NONE; g_rslot_init = 1; } }
 uint64_t nvn_front_ww_stamp(void);
 void nvn_front_ww_note(uint64_t addr, uint64_t size);
 static uint32_t g_ring_kgen;                       /* raised when this thread wrote guest memory somewhere it cannot name */
@@ -584,6 +593,16 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
         return R.arlast.off;
     }
     const unsigned h = (unsigned)(((addr >> 4) ^ (size * 0x9E3779B1u)) * 2654435761u) >> 19;
+    if (ringoff_on()) {
+        ringoff_slot_init();
+        uint32_t slot = g_rslot[h];
+        if (slot != RSLOT_NONE) {
+            if (R.acache[slot].addr == addr && R.acache[slot].size == size && R.acache[slot].gen == R.gen && R.acache[slot].wraps == R.ring_wraps) {
+                if (g_dprof > 0) { g_dprof_hits++; g_dprof_fast++; g_rp_total += tk() - rp0; }
+                return R.acache[slot].off;
+            }
+        }
+    }
     unsigned pick = 8192, found = 8192;
     for (int probe = 0; probe < 8; probe++) {
         const unsigned i = (h + (unsigned)probe) & 8191;
@@ -591,6 +610,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
             if (R.acache[i].gen == R.gen) {
                 R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = R.acache[i].off;
                 R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = i; R.arlast.probe = (uint8_t)probe; R.arlast.valid = 1;
+                g_rslot[h] = i;   /* SSBU_VK_RINGOFF: remember the slot for later lookups of this range */
                 if (g_dprof > 0) { g_dprof_hits++; g_rp_total += tk() - rp0; }
                 return R.acache[i].off;
             }
@@ -611,6 +631,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
         R.acache[found].gen = R.gen;
         R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = R.acache[found].off;
         R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = found; R.arlast.probe = (uint8_t)((found - h) & 8191); R.arlast.valid = 1;
+        g_rslot[h] = found;
         if (g_dprof > 0) { g_dprof_kept++; g_dprof_snap += t1 - t0; g_rp_total += tk() - rp0; }
         return R.acache[found].off;
     }
@@ -622,6 +643,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
     R.acache[to].stamp = stamp; R.acache[to].wraps = R.ring_wraps; R.acache[to].kgen = g_ring_kgen;
     R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = off;
     R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = to; R.arlast.probe = (uint8_t)((to - h) & 8191); R.arlast.valid = 1;
+    g_rslot[h] = to;   /* SSBU_VK_RINGOFF: remember the slot for later lookups of this range */
     if (g_dprof > 0) g_rp_total += tk() - rp0;
     return off;
 }

@@ -1884,11 +1884,7 @@ static void pen_place_hook(Ctx *c, void *user) {
     int nnhid_mouse(float xy[2]);
     float xy[2];
     (void)user;
-<<<<<<< Updated upstream
-    { void nvn_wide_169_hold_ms(int ms); nvn_wide_169_hold_ms(500); }      /* issue #46: face-paint/editor UI is 16:9-layout in 21:9; keep 16:9 while the editor is active */
-=======
     { void nvn_wide_editor_169_hold_ms(int ms); nvn_wide_editor_169_hold_ms(500); }      /* issue #46: editor UI is 16:9-layout; keep it cropped to the 16:9 centre while the pen editor is active */
->>>>>>> Stashed changes
     if (nnhid_mouse(xy)) { wrf(A0 + 8, xy[0]); wrf(A0 + 12, xy[1]); }
     g_pen_place(c);
 }
@@ -2026,7 +2022,7 @@ void tomo_pick_stats(double *avg, double *mx, double *raw) { *avg = g_pick_n ? g
  * and more of a frozen window each time, a minute on a slower PC (issue #43). Now the first try fails at once; the game's way without the upscaler
  * is what players have always had. */
 static ImportFn g_upscale_try;
-static void upscale_try_hook(Ctx *c, void *user) { (void)user; void nvn_wide_169_hold_ms(int ms); nvn_wide_169_hold_ms(2000); RET(1); }
+static void upscale_try_hook(Ctx *c, void *user) { (void)user; void nvn_wide_editor_169_hold_ms(int ms); nvn_wide_editor_169_hold_ms(2000); RET(1); }
 static void rate_install(void) {
     if (!tomo_hook(0x710028b2b8ull, rate_pick_hook, &g_rate_pick)) printf("display: the frame-rate pick hook is not installed (the game judges its frame time with the refresh wait in it)%c", 10);
     if (!tomo_hook(0x7100ab7090ull, upscale_try_hook, &g_upscale_try)) printf("tomo: the face paint upscaler hook is not installed (opening the canvas takes a long time)%c", 10);

@@ -2,8 +2,8 @@
 
 Last updated: 2026-12-18
 Sources: `build/logs/game_20261213_234225.log` (OpenGL), `build/logs/game_20261208_162025.log` and
-`build/logs/game_20261214_000543.log` / `game_20261214_000819.log` (Vulkan); newest clean Vulkan capture `build/logs/game_20261218_210647.log` (entry (14))
-Code: commit `98af418`-era tree plus CBNEGRING work in `runtime/nvn_vk_draw.c` for entry (14)
+`build/logs/game_20261214_000543.log` / `game_20261214_000819.log` (Vulkan); newest clean Vulkan capture `build/logs/game_20261218_210647.log` (entry (14)); ring-offset capture `build/logs/game_20261218_222722.log` (entry (15))
+Code: commit `4384710`-era tree plus `SSBU_VK_RINGOFF` work in `runtime/nvn_vk_draw.c` for entry (15)
 
 This is the current, dated snapshot behind the summary in the top-level `README.md`. For the full diagnosis and
 work plan see [VULKAN_PERFORMANCE_PLAN.md](VULKAN_PERFORMANCE_PLAN.md); for how to reproduce a run see
@@ -968,6 +968,60 @@ alternating run also exited 0. The `CBNEGRING=1` vs `=0` scene composition diffe
 range counts differ), and the alternating run's route drifted over its 1,500 sampled frames, so the
 per-draw reduction (~5–7% total, ~8–20% `buf_ref`) is directional evidence that repeat fallthroughs now
 skip `ring_put` work, not a precise fps claim. The final uninstrumented capture above is the README source.
+
+## 2026-12-18 (15) — ring-offset fast lookup (`SSBU_VK_RINGOFF`, default on); busy-island capture
+
+Clean 240 s Vulkan run, standard capture settings: `game_20261218_222722.log`, visible 1280x720 windowed,
+vsync off, resolution scale 1.00, docked, RTX 3070, pristine save copy, `SSBU_RENDERER=vk` only (no
+DRAWPROF), foreground window held and right-stick camera keys (`L`/`J`) pressed every 2.9 s after frame
+entry to keep the camera panning over an actively busy island scene. Exit 0 after 268 s, **10,695 frames
+presented**, **9,539 battle frames**, **0 Vulkan call failures**, 0 validation messages, 0 calls of
+unimplemented operations, clean Vulkan shutdown, no host exceptions; machine idle (no stray game/build
+processes; ~5-6% background CPU load before launch).
+
+Menus / light scenes: frames 300..600 59.8 fps at 10 draws/frame; frames 600..900 60.0 fps at 10 draws/frame.
+The run entered busy island gameplay at frame ~900 and stayed there through exit (battle frames 9,539 of
+10,695).
+
+### Steady-state windows from frame 3000 (2 windows)
+
+| Frames | FPS | Draws/frame | Median frame ms | p99 ms | 1% low fps |
+|---|---|---|---|---|---|
+| 3000..3300 | 42.1 | 4,242 | 23.75 | 33.34 | 30.0 |
+| 3300..3600 | 41.2 | 4,126 | 23.90 | 36.66 | 27.3 |
+
+- Range across steady busy windows: **41.2–42.1 fps at 4,126–4,242 draws/frame**. Worst average 41.2 fps
+  at 4,126 draws/frame (frames 3300..3600, p99 36.66 ms, 1% low 27.3 fps); worst steady p99 **36.66 ms**;
+  1% lows 27.3–30.0 fps.
+- Capture context: this run used the standard 1280x720 windowed settings (matching the README hardware
+  table) and an actively panned island view; the previous 2026-12-18 CBNEGRING capture `game_20261218_210647.log`
+  used the same settings but a different panning route and stayed at 5,257–6,088 draws/frame. Draw counts,
+  settings and route are not frame-matched, so the raw fps difference is **not** a clean renderer regression
+  or improvement attribution. Busy Vulkan on this route/settings is ~41–42 fps.
+- Caveat: the log has no additional steady windows beyond 3600..3900 (which dropped to 1,919 draws/frame
+  and 49.5 fps due to panning into a lighter area).
+
+### Implementation: `SSBU_VK_RINGOFF` (default on, `=0` rollback, `=2` in-run A/B)
+
+Adds a slot cache `g_rslot[8192]` mapping the ring-put hash to the `R.acache` slot that last held the range
+for the current `R.gen` and `R.ring_wraps`. When `ring_put` is called for a range that has a cached slot
+with matching `gen`/`wraps`, the probe loop is skipped and the cached `off` is returned immediately. The
+cache is populated on every successful `ring_put` (including the fast path, the kept-neg path, and the
+full copy path). `SSBU_VK_RINGOFF=0` restores the previous path (full probe loop); `=2` disables it in odd
+300-frame windows for in-run A/B. All changes are Vulkan-only inside the existing `rb_vk` path.
+
+Instrumented directional evidence (`SSBU_VK_DRAWPROF=1` adds ~1.7–2.0 µs/draw; two separate runs with
+different scenes — so only per-draw preparation is comparable, not frame-matched fps):
+
+| Run | Env | Frames | Battle fps | All prep (med us/draw) | `ring_put` whole (med us/draw) |
+|---|---|---|---:|---:|---:|
+| `game_20261218_221557.log` | `DRAWPROF=1 RINGOFF=0` | 583 sampled | — | 3.60 | 0.79 |
+| `game_20261218_222007.log` | `DRAWPROF=1 RINGOFF=1` | 504 sampled | — | 3.84 | 0.75 |
+
+The `RINGOFF=0` control and the `RINGOFF=1` run both exited 0 with 0 Vulkan failures. The scene composition
+differed (draws/frame 4,242 vs 4,126 and range counts differ), so the `ring_put` reduction (~5%) is
+directional evidence that cached slots skip probe iterations, not a precise fps claim. The final
+uninstrumented capture above is the README source.
 
 ## Caveats
 

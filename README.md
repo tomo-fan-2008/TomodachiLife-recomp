@@ -23,7 +23,7 @@ especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. Th
 | Renderer | Menus (~10 draws/frame) | Busy island (~2,000-5,000 draws/frame) | Log |
 |---|---|---|---|
 | OpenGL | ~59 fps | 50.9-56.9 fps at 2,515-3,216 draws/frame (steady-state windows from frame 3000; worst 50.9 fps at 3,149 sampled draws/frame) | `build/logs/game_20261214_151442.log` |
-| Vulkan | 60.0 fps | 26.1-29.4 fps at 5,257-6,088 draws/frame (steady-state windows from frame 3000 in the 2026-12-18 capture, 1280x720 windowed, vsync off, resolution scale 1.00, active camera panning; worst 26.1 fps at 5,932 draws/frame; worst steady p99 57.91 ms, 1% lows 17.3-22.3 fps) | `build/logs/game_20261218_210647.log` |
+| Vulkan | 60.0 fps | 41.2-42.1 fps at 4,126-4,242 draws/frame (steady-state windows from frame 3000 in the 2026-12-18 capture, 1280x720 windowed, vsync off, resolution scale 1.00, active camera panning, RINGOFF default on; worst 41.2 fps at 4,126 draws/frame; worst steady p99 36.66 ms, 1% lows 27.3-30.0 fps) | `build/logs/game_20261218_222722.log` |
 
 - In the 2026-12-14 paired captures, at matched draw counts OpenGL delivered roughly **1.2x** Vulkan's
   busy-scene frame rate at ~2,600-2,800 draws/frame (54.4 fps OpenGL at 2,759 draws vs 44.2 fps Vulkan at
@@ -69,7 +69,9 @@ especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. Th
   alternating-window A/B (including knock-ons from fewer landings). The kept-fallthrough cache also
   caches the ring offset it reached when `R.gen` and `R.ring_wraps` are unchanged
   (`SSBU_VK_CBNEGRING=0` rollback; default on), so repeat fallthroughs skip `ring_put`'s
-  hash/probe/revalidation entirely. In instrumented runs the cached offsets hit ~2.5-3.7 times/draw
+  hash/probe/revalidation entirely. A further ring-offset slot cache (`SSBU_VK_RINGOFF=0` rollback; default on)
+remembers which `R.acache` slot held each range's ring offset and returns it directly on repeat `ring_put`
+calls within a generation, skipping the probe loop. In instrumented runs the cached offsets hit ~2.5-3.7 times/draw
   and lowered `buf_ref` preparation, but those runs were not frame-matched (route divergence and
   DRAWPROF overhead), so treat the per-draw delta as directional only (details in the log). GPU
   decoding of ASTC blocks on GPUs without ASTC textures (`SSBU_VK_GPU_ASTC=0` rollback) removes the

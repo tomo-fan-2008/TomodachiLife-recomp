@@ -32,6 +32,10 @@ anything here as open work.
   offset only while the same `R.gen` and `R.ring_wraps` stand; a mismatch takes the normal
   `ring_put` path and refreshes the entry. Repeat fallthroughs therefore skip `ring_put` hash,
   probe and revalidation. Vulkan-only, inside `runtime/nvn_vk_draw.c`.
+- **New in this unit:** `SSBU_VK_RINGOFF` (default on, `=0` rollback, `=2` in-run A/B) caches the
+  ring-offset slot for each `(addr, size)` in `R.acache`, so repeated `ring_put` calls skip the
+  hash/probe loop and go straight to the cached offset while the entry's `gen`/`wraps` still match.
+  Vulkan-only, inside `runtime/nvn_vk_draw.c`.
 - **Newest clean capture:** `build/logs/game_20261218_210647.log`, 240 s, standard 1280x720
   windowed, vsync off, scale 1.00, active camera panning, pristine save, exit 0, 6,876 frames,
   5,807 battle frames, 0 Vulkan failures. Steady windows from frame 3000: **26.1-29.4 fps at
