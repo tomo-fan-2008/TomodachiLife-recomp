@@ -3,7 +3,7 @@
 Research notes from comparing [mkw-recomp] (NX2 / Switch 2) ideas with the Tomodachi Life
 recompilation (NX1 / Switch 1). These are background notes, not a task list.
 
-## Freshness note (2026-12-18)
+## Freshness note (2026-12-19)
 
 An audit of the source tree at `98af418` (`runtime/nvn_vk_draw.c`, `runtime/nvn_gl.c`) found that
 most optimizations earlier notes in this directory proposed as "to do" are **already implemented and
@@ -36,11 +36,16 @@ anything here as open work.
   ring-offset slot for each `(addr, size)` in `R.acache`, so repeated `ring_put` calls skip the
   hash/probe loop and go straight to the cached offset while the entry's `gen`/`wraps` still match.
   Vulkan-only, inside `runtime/nvn_vk_draw.c`.
-- **Newest clean capture:** `build/logs/game_20261218_210647.log`, 240 s, standard 1280x720
-  windowed, vsync off, scale 1.00, active camera panning, pristine save, exit 0, 6,876 frames,
-  5,807 battle frames, 0 Vulkan failures. Steady windows from frame 3000: **26.1-29.4 fps at
-  5,257-6,088 draws/frame**, worst steady p99 57.91 ms, 1% lows 17.3-22.3 fps. The route/settings
-  are not frame-matched to earlier captures; see `docs/RENDERER_PERFORMANCE_LOG.md` entry (14).
+- **Opt-in correctness checks:** `SSBU_VK_RINGOFF=3` (or `=check`) re-probes the hash table on every
+  cached hit; `SSBU_VK_CBNEGRING=3` (or `=check`) byte-verifies the cached offset against what
+  `ring_put` would copy. Both keep the fast paths, fail loudly through `vkd_fail` on divergence,
+  print verified-hit totals at shutdown, and leave the default values unchanged.
+- **Newest clean capture:** `build/logs/game_20261219_191817.log`, 240 s, standard 1280x720
+  windowed, vsync off, scale 1.00, scripted alternating camera pan, pristine save, defaults unchanged,
+  exit 0, 10,871 frames presented, 10,003 battle frames, 0 Vulkan failures. Steady windows from frame
+  3000 with >=2,400 draws and no >60 ms frame: **42.2-51.9 fps at 2,407-4,288 draws/frame**, worst
+  steady p99 47.59 ms, 1% lows 21.0-37.1 fps. The route is not frame-matched to earlier captures;
+  see `docs/RENDERER_PERFORMANCE_LOG.md` entry (17).
 - **Still open:** stream-ring `ring_put` cost beyond the new cached-offset repeat path, texture
   resolution (`vt_get` misses / resolve work), descriptor-set layout split and push descriptors,
   and the ordering evidence needed to make `TOMO_VK_INVAL_DEFER` default-on.

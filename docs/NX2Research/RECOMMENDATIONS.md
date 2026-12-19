@@ -1,8 +1,10 @@
 # Recommendations for Applying mkw-recomp Insights to Tomodachi Life
 
-**Updated 2026-12-18 after source audit at `98af418`.** Most recommendations from the original
-research pass were already implemented in the tree when checked; they are listed below as shipped
-defaults, not open work. The only code change from this pass is `SSBU_VK_CBNEGRING`.
+**Updated 2026-12-19 after source audit at `98af418` and the mkw-recomp self-check comparison.**
+Most recommendations from the original research pass were already implemented in the tree when
+checked; they are listed below as shipped defaults, not open work. No default-on behavior changed in
+this pass; it only adds opt-in `=3` / `=check` self-check modes for `SSBU_VK_RINGOFF` and
+`SSBU_VK_CBNEGRING`.
 
 ## Shipped already (verified in source)
 
@@ -45,6 +47,23 @@ Use `=0` for the corresponding flag as the rollback for any default-on optimizat
   standard 1280x720 windowed, vsync off, active camera panning, pristine save, exit 0, 6,876
   frames, 0 Vulkan failures); README Vulkan row and performance-log entry (14) updated.
 - **Scope:** Vulkan-only inside `runtime/nvn_vk_draw.c`; OpenGL path untouched.
+
+## Opt-in self-check modes (this pass)
+
+Following mkw-recomp's `=check` practice, both cached-offset fast paths can now recompute the answer
+they bypassed and fail loudly through `vkd_fail` on divergence:
+
+- `SSBU_VK_RINGOFF=3` (or `=check`): `ringoff_check_hit()` re-probes `R.acache` from `ring_hash()` and
+  verifies that the direct `g_rslot` hit still names the current-generation entry with the same offset.
+- `SSBU_VK_CBNEGRING=3` (or `=check`): `cbnegring_check_hit()` verifies the cached offset lies in the live ring and
+  that its bytes equal the source `ring_put` would copy (the submission snapshot when present, else
+  guest memory). It checks bytes rather than acache membership because a table entry can be evicted
+  while its ring bytes remain valid until the wrap.
+- Both modes keep the fast path active, leave defaults at `1`, print verified-hit totals at shutdown,
+  and are Vulkan-only. They are diagnostics, not a performance optimization.
+- **Validated:** `game_20261219_190826.log` re-probed 11.7M RINGOFF hits and byte-verified 6.6M
+  CBNEGRING hits with no divergence; the `=check` alias smoke re-probed 666k / 161k hits with no
+  divergence. The clean default-on playtest is `game_20261219_191817.log` (entry 17).
 
 ## Verified remaining work
 

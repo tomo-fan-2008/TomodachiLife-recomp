@@ -561,15 +561,61 @@ static int wwle_on(void) {   /* SSBU_VK_WWLE (default on, =0: ask the exact stam
     if (mode < 0) { const char *e = getenv("SSBU_VK_WWLE"); mode = e ? atoi(e) : 1; }
     return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
 }
-static int ringoff_on(void) {   /* SSBU_VK_RINGOFF (default on, =0: off, =2: in-run A/B): skip ring_put's hash/probe for ranges already in R.acache */
+/* SSBU_VK_RINGOFF: 1 on (default), 0 off, 2 in-run A/B (off in the odd 300-frame windows), 3 (=check) on
+ * with self-check. The check mode is the mkw-recomp practice: keep the fast path, recompute the answer
+ * from the table it bypasses, and fail loudly on divergence. It changes no default behavior. */
+static int ringoff_mode(void) {
     static int mode = -1;
-    if (mode < 0) { const char *e = getenv("SSBU_VK_RINGOFF"); mode = e ? atoi(e) : 1; }
-    return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
+    if (mode < 0) { const char *e = getenv("SSBU_VK_RINGOFF"); mode = e && !strcmp(e, "check") ? 3 : e ? atoi(e) : 1; }
+    return mode;
 }
+static int ringoff_on(void) { int m = ringoff_mode(); return m == 1 || m == 3 || (m == 2 && !((nvn_front_frame_next() / 300) & 1)); }
+static int ringoff_check(void) { return ringoff_mode() == 3; }
 static uint32_t g_rslot[8192];   /* hash -> slot in R.acache (SSBU_VK_RINGOFF) */
 #define RSLOT_NONE 0xFFFFFFFFu
 static int g_rslot_init = 0;
 static void ringoff_slot_init(void) { if (!g_rslot_init) { for (int i = 0; i < 8192; i++) g_rslot[i] = RSLOT_NONE; g_rslot_init = 1; } }
+static unsigned ring_hash(uint64_t addr, uint64_t size) { return (unsigned)(((addr >> 4) ^ (size * 0x9E3779B1u)) * 2654435761u) >> 19; }
+/* Read-only check of the promise a fast offset makes: a current-generation acache entry for this range
+ * exists in the hash's probe chain and still holds that offset. */
+static unsigned ring_probe(uint64_t addr, uint64_t size, uint64_t *off) {
+    const unsigned h = ring_hash(addr, size);
+    for (int probe = 0; probe < 8; probe++) {
+        unsigned i = (h + (unsigned)probe) & 8191;
+        if (R.acache[i].addr == addr && R.acache[i].size == size && R.acache[i].gen == R.gen && R.acache[i].wraps == R.ring_wraps) { *off = R.acache[i].off; return i; }
+    }
+    *off = ~0ull; return 8192;
+}
+static LONG64 g_ringoff_checked, g_cbnegring_checked;
+static void ringoff_check_hit(uint64_t addr, uint64_t size, uint32_t slot, uint64_t off, const char *where) {
+    if (!ringoff_check()) return;
+    g_ringoff_checked++;
+    uint64_t expected = ~0ull;
+    unsigned found = ring_probe(addr, size, &expected);
+    if (found == 8192 || expected != off || slot >= 8192 || R.acache[slot].addr != addr || R.acache[slot].size != size ||
+        R.acache[slot].off != off || R.acache[slot].gen != R.gen || R.acache[slot].wraps != R.ring_wraps)
+        vkd_fail("SSBU_VK_RINGOFF=check: %s at frame %lld range %llx+%llu returned slot %u offset %llx; the probe finds slot %u offset %llx\n",
+                 where, (long long)nvn_front_frame_next(), (unsigned long long)addr, (unsigned long long)size, slot,
+                 (unsigned long long)off, found, (unsigned long long)expected);
+}
+/* SSBU_VK_CBNEGRING=check verifies the bytes, not just the version words: the cached offset must still hold what
+ * ring_put would copy for this range. An acache entry can be evicted while its ring bytes remain valid until the wrap,
+ * so a table lookup is not the right oracle here. The snapshot choice is the same one ring_put makes. */
+static int cbnegring_check(void);
+const uint8_t *nvn_front_snap_copy(uint64_t addr, uint64_t size);
+static void cbnegring_check_hit(uint64_t addr, uint64_t size, uint64_t off) {
+    if (!cbnegring_check()) return;
+    g_cbnegring_checked++;
+    if (off > R.ring_size || size > R.ring_size - off || off + size > R.ring_pos)
+        vkd_fail("SSBU_VK_CBNEGRING=check: frame %lld range %llx+%llu cached offset %llx is outside the live ring (size %llx, position %llx)\n",
+                 (long long)nvn_front_frame_next(), (unsigned long long)addr, (unsigned long long)size,
+                 (unsigned long long)off, (unsigned long long)R.ring_size, (unsigned long long)R.ring_pos);
+    const uint8_t *src = nvn_front_snap_copy(addr, size);
+    if (!src) src = (const uint8_t *)P(addr);
+    if (size && src && memcmp((const uint8_t *)R.ring_mem.map + off, src, (size_t)size))
+        vkd_fail("SSBU_VK_CBNEGRING=check: frame %lld range %llx+%llu cached offset %llx holds different bytes from the source ring_put would copy\n",
+                 (long long)nvn_front_frame_next(), (unsigned long long)addr, (unsigned long long)size, (unsigned long long)off);
+}
 uint64_t nvn_front_ww_stamp(void);
 void nvn_front_ww_note(uint64_t addr, uint64_t size);
 static uint32_t g_ring_kgen;                       /* raised when this thread wrote guest memory somewhere it cannot name */
@@ -598,8 +644,10 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
         uint32_t slot = g_rslot[h];
         if (slot != RSLOT_NONE) {
             if (R.acache[slot].addr == addr && R.acache[slot].size == size && R.acache[slot].gen == R.gen && R.acache[slot].wraps == R.ring_wraps) {
+                const uint64_t off = R.acache[slot].off;
+                ringoff_check_hit(addr, size, slot, off, "ring_put g_rslot");
                 if (g_dprof > 0) { g_dprof_hits++; g_dprof_fast++; g_rp_total += tk() - rp0; }
-                return R.acache[slot].off;
+                return off;
             }
         }
     }
@@ -4100,9 +4148,10 @@ static LONG64 g_br_inside, g_br_overlap, g_br_asm, g_br_sync, g_br_kept, g_br_kr
  * starts landing, or is dropped), and the frozen index belongs to one batch (g_cb_batch): the answer stands until a
  * version moves. The live checks above still run every call (their own caches are versioned), so a dispatch creating a
  * live buffer over the range is never hidden. A fallthrough that synced live buffers is not stored (conservative).
- * SSBU_VK_CBNEGRING (default on, =0 off, =2 in-run A/B): a cached fallthrough also keeps the ring offset it got. It is
- * valid while the same batch's R.gen and ring_wraps stand (a wrap waits for the GPU and bumps both), so those repeats
- * skip ring_put's hash/probe and revalidation entirely; a mismatch takes the normal path and refreshes the entry. */
+ * SSBU_VK_CBNEGRING (default on, =0 off, =2 in-run A/B, =3 on with self-check): a cached fallthrough also keeps the
+ * ring offset it got. It is valid while the same batch's R.gen and ring_wraps stand (a wrap waits for the GPU and bumps
+ * both), so those repeats skip ring_put's hash/probe and revalidation entirely; a mismatch takes the normal path and
+ * refreshes the entry. =3 verifies the cached bytes and fails loudly on divergence. */
 typedef struct { uint64_t addr, size, align, roff, rgen, rwraps; uint32_t epoch, landver, batch; } CbNeg;
 static CbNeg g_cbneg[8192];   /* direct-mapped: entries fully revalidated */
 static LONG64 g_cbneg_hits, g_cbneg_stores, g_cbneg_roff_hits;   /* DRAWPROF */
@@ -4111,11 +4160,16 @@ static int cbneg_on(void) {   /* 1 on (default), 0 off, 2 in-run A/B (off in the
     if (mode < 0) { const char *e = getenv("SSBU_VK_CBNEG"); mode = e ? atoi(e) : 1; }
     return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
 }
-static int cbnegring_on(void) {   /* 1 on (default), 0 off, 2 in-run A/B (off in the odd 300-frame windows) */
+/* SSBU_VK_CBNEGRING: 1 on (default), 0 off, 2 in-run A/B (off in the odd 300-frame windows), 3 (=check)
+ * on with self-check. It keeps the cached offset but verifies its bytes against what ring_put would copy,
+ * and fails loudly on divergence. It changes no default behavior. */
+static int cbnegring_mode(void) {
     static int mode = -1;
-    if (mode < 0) { const char *e = getenv("SSBU_VK_CBNEGRING"); mode = e ? atoi(e) : 1; }
-    return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
+    if (mode < 0) { const char *e = getenv("SSBU_VK_CBNEGRING"); mode = e && !strcmp(e, "check") ? 3 : e ? atoi(e) : 1; }
+    return mode;
 }
+static int cbnegring_on(void) { int m = cbnegring_mode(); return m == 1 || m == 3 || (m == 2 && !((nvn_front_frame_next() / 300) & 1)); }
+static int cbnegring_check(void) { return cbnegring_mode() == 3; }
 static int buf_ref_inner(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
     LONG64 bt0 = g_dprof > 0 ? tk() : 0;
     int synced = 0;
@@ -4154,8 +4208,10 @@ static int buf_ref_inner(uint64_t addr, uint64_t size, uint64_t align, BufRef *b
         if (g_dprof > 0 && neghit) g_cbneg_hits++;
         if (neghit && cbnegring_on()) {
             if (ne->roff != ~0ull && ne->rgen == R.gen && ne->rwraps == R.ring_wraps) {
+                const uint64_t off = ne->roff;
+                cbnegring_check_hit(addr, size, off);
                 if (g_dprof > 0) { g_cbneg_roff_hits++; g_bufref_t += tk() - bt0; g_bufref_n++; }
-                b->off = ne->roff; b->buf = R.ring;
+                b->off = off; b->buf = R.ring;
                 return 0;
             }
             cbneg_stored = ne;   /* refresh the offset after ring_put below (gen/wraps may have moved) */
@@ -6896,6 +6952,9 @@ static void frstat_report(void) {
 static void vkd_shutdown(void) {
     wd_stop();
     if (!R.ring) return;
+    if (ringoff_check() || cbnegring_check())
+        printf("nvn_vk_check: self-check modes RINGOFF=%d CBNEGRING=%d: %lld ring-offset hits re-probed, %lld cached-offset hits byte-verified; no divergence\n",
+               ringoff_mode(), cbnegring_mode(), (long long)g_ringoff_checked, (long long)g_cbnegring_checked);
     texdiag_report("shutdown totals");
     {   LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
         double k = 1000.0 / (double)fq.QuadPart;

@@ -17,13 +17,13 @@ dump, with your own console keys. Not affiliated with or endorsed by Nintendo.
 
 The port boots, runs its intro, reaches the island, and runs gameplay. Performance is the main open work item,
 especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. The newest captures (OpenGL
-2026-12-14; Vulkan 2026-12-18, RTX 3070, 1280x720 windowed, vsync off) are summarized in
+2026-12-14; Vulkan 2026-12-19, RTX 3070, 1280x720 windowed, vsync off) are summarized in
 [docs/RENDERER_PERFORMANCE_LOG.md](docs/RENDERER_PERFORMANCE_LOG.md):
 
 | Renderer | Menus (~10 draws/frame) | Busy island (~2,000-5,000 draws/frame) | Log |
 |---|---|---|---|
 | OpenGL | ~59 fps | 50.9-56.9 fps at 2,515-3,216 draws/frame (steady-state windows from frame 3000; worst 50.9 fps at 3,149 sampled draws/frame) | `build/logs/game_20261214_151442.log` |
-| Vulkan | 60.0 fps | 41.2-42.1 fps at 4,126-4,242 draws/frame (steady-state windows from frame 3000 in the 2026-12-18 capture, 1280x720 windowed, vsync off, resolution scale 1.00, active camera panning, RINGOFF default on; worst 41.2 fps at 4,126 draws/frame; worst steady p99 36.66 ms, 1% lows 27.3-30.0 fps) | `build/logs/game_20261218_222722.log` |
+| Vulkan | 60.0 fps | 42.2-51.9 fps at 2,407-4,288 draws/frame (steady-state windows from frame 3000 in the 2026-12-19 idle capture with >=2,400 draws/frame and no >60 ms stutter; 1280x720 windowed, vsync off, resolution scale 1.00, scripted alternating camera pan, check modes off and defaults unchanged; worst 42.2 fps at 2,543 draws/frame; worst steady p99 47.59 ms, 1% lows 21.0-37.1 fps) | `build/logs/game_20261219_191817.log` |
 
 - In the 2026-12-14 paired captures, at matched draw counts OpenGL delivered roughly **1.2x** Vulkan's
   busy-scene frame rate at ~2,600-2,800 draws/frame (54.4 fps OpenGL at 2,759 draws vs 44.2 fps Vulkan at
@@ -73,7 +73,9 @@ especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. Th
 remembers which `R.acache` slot held each range's ring offset and returns it directly on repeat `ring_put`
 calls within a generation, skipping the probe loop. In instrumented runs the cached offsets hit ~2.5-3.7 times/draw
   and lowered `buf_ref` preparation, but those runs were not frame-matched (route divergence and
-  DRAWPROF overhead), so treat the per-draw delta as directional only (details in the log). GPU
+  DRAWPROF overhead), so treat the per-draw delta as directional only (details in the log). Opt-in
+  `SSBU_VK_RINGOFF=check` / `SSBU_VK_CBNEGRING=check` verifiers recompute the bypassed result and found
+  no divergence across 11.7M / 6.6M hits in a diagnostic run; the defaults remain unchanged. GPU
   decoding of ASTC blocks on GPUs without ASTC textures (`SSBU_VK_GPU_ASTC=0` rollback) removes the
   scene-load first-use hitch: the profile that found it measured 1.13-1.97 s of ASTC source reads in
   single 300-frame load intervals and a 248 ms single-frame at-use upload, while the GPU path's check

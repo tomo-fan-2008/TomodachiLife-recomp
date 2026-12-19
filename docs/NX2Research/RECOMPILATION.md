@@ -41,7 +41,9 @@ Both projects statically recompile AArch64 console code into C and run it on the
   - `SSBU_VK_VIDCACHE`, `SSBU_VK_VIDSPLIT` (vertex input)
   - `SSBU_VK_CBASM`, `SSBU_VK_CBASM2`, `SSBU_VK_CBASMBOUND` (cb_assemble)
   - `SSBU_VK_CBKEPTIDX`, `SSBU_VK_CBKEPTRANGE`, `SSBU_VK_CBNEG` (kept buffers)
-  - `SSBU_VK_CBNEGRING` (new: cached kept-fallthrough ring offsets; `=0` rollback; `=2` A/B)
+  - `SSBU_VK_CBNEGRING` (new: cached kept-fallthrough ring offsets; `=0` rollback; `=2` A/B;
+    `=3` / `=check` self-check)
+  - `SSBU_VK_RINGOFF` (`=0` rollback; `=2` A/B; `=3` / `=check` self-check)
   - `SSBU_VK_PUSHSKIP` (push-constant repeat skip)
   - `SSBU_VK_WWLE` (bounded write-watch validation)
   - `SSBU_VK_BLID` (bindless id-bounds prefilter)

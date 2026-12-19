@@ -1023,6 +1023,67 @@ differed (draws/frame 4,242 vs 4,126 and range counts differ), so the `ring_put`
 directional evidence that cached slots skip probe iterations, not a precise fps claim. The final
 uninstrumented capture above is the README source.
 
+## 2026-12-19 (16) — opt-in `=check` verifiers for the cached ring offsets
+
+`SSBU_VK_RINGOFF=3` and `SSBU_VK_CBNEGRING=3` (both also accept `=check`) were added to
+`runtime/nvn_vk_draw.c` after the mkw-recomp comparison. Defaults are unchanged (`1`); the check modes
+keep the fast paths and recompute what they bypass:
+
+- RINGOFF re-probes `R.acache` from `ring_hash()` for every direct `g_rslot` hit and fails through
+  `vkd_fail` if the slot/range/generation/offset disagree.
+- CBNEGRING verifies that the cached offset lies in the live ring and that its bytes equal the submission
+  snapshot (or guest memory when no snapshot exists) that `ring_put` would copy. It checks bytes instead
+  of acache membership because an acache entry can be evicted while its ring bytes remain valid until the
+  wrap.
+
+Diagnostic run `build/logs/game_20261219_190826.log`: 150 s requested, Vulkan, pristine save copy, no
+DRAWPROF, both check modes `=3`. Exit 0 after 153 s, **1,853 frames presented**, **735 battle frames**,
+**0 Vulkan call failures**, 0 validation messages, 0 unimplemented calls, clean Vulkan shutdown. The log
+reports **11,683,719 ring-offset hits re-probed** and **6,640,618 cached-offset hits byte-verified**, with
+no divergence. The check's per-hit probe and memcmp are intentionally expensive (6.3 fps in this
+diagnostic run), so these numbers are **not** an fps measurement or a regression; they validate that the
+shipped fast paths return the expected data. A 30 s alias smoke with `=check` spelled out
+(`build/logs/game_20261219_191636.log`) also exited 0: 666,176 ring-offset hits re-probed, 161,390
+cached-offset hits byte-verified, no divergence, clean shutdown. The uninstrumented playtest for this
+code change is recorded in entry (17) below.
+
+## 2026-12-19 (17) — clean uninstrumented busy-island playtest of the `=check` build
+
+`build/logs/game_20261219_191817.log`: 240 s requested, Vulkan, pristine save copy
+(`tomo_clean_idle_userdata`), 1280x720 windowed, vsync off, docked, resolution scale 1.00, RTX 3070.
+No DRAWPROF and no check flags (`SSBU_RENDERER=vk` only, defaults unchanged). The container cache was
+already prepared for this GPU/driver before the first frame. No stray game/build/python processes were
+running before launch. `SSBU_SCRIPT` held alternating `J`/`L` camera keys every 1.5 s from t=20 s to the
+end (160 steps) while the busy island ran; `picklog` recorded Miis gathering throughout.
+
+Exit 0 after 243 s, **10,871 frames presented**, **10,003 battle frames**, **0 Vulkan call failures**,
+0 validation messages, 0 calls of unimplemented operations, clean Vulkan shutdown (11 s for the pipeline
+cache write). `nvn_vk_gpu_fight`: 46.7 fps over the battle, median time between presents 20.26 ms, p99
+42.89 ms, 429 frames over 33.4 ms. No `nvn_vk_check:` line, confirming both verifiers were off.
+
+The scripted camera made draw counts swing more than in the earlier fixed-route capture. The table below
+uses every 300-frame window from frame 3000 with >=2,400 draws/frame and no frame over 60 ms; it is the
+source of the README Vulkan row. Lighter windows (601-1,969 draws) and the stutter windows at frames
+5100 (195 ms), 7800 (224 ms), and 10500 (310 ms) are excluded.
+
+| Frames | FPS | Draws/frame | Median ms | p99 ms | Max ms | 1% low fps |
+|---:|---:|---:|---:|---:|---:|---:|
+| 5400..5700 | 47.2 | 2,945 | 20.62 | 37.36 | 40.15 | 26.8 |
+| 5700..6000 | 51.9 | 2,634 | 19.43 | 28.47 | 39.28 | 35.1 |
+| 6900..7200 | 50.7 | 2,634 | 19.63 | 29.26 | 42.53 | 34.2 |
+| 7200..7500 | 48.2 | 4,287 | 21.05 | 26.95 | 34.64 | 37.1 |
+| 7500..7800 | 48.5 | 4,288 | 20.85 | 33.72 | 44.92 | 29.7 |
+| 8100..8400 | 45.9 | 2,418 | 20.93 | 35.15 | 50.44 | 28.4 |
+| 8400..8700 | 45.2 | 2,407 | 22.22 | 32.68 | 42.98 | 30.6 |
+| 8700..9000 | 43.0 | 2,467 | 23.65 | 30.22 | 53.23 | 33.1 |
+| 9000..9300 | 45.5 | 2,513 | 22.09 | 28.92 | 33.62 | 34.6 |
+| 9300..9600 | 42.2 | 2,543 | 22.84 | 47.59 | 54.23 | 21.0 |
+
+This is a stability/throughput capture of the shipped defaults after adding opt-in diagnostics, not an
+A/B against the `=check` modes: defaults do not take the verifier path. The route is not frame-matched
+with the 2026-12-18 or the earlier 2026-12-19 captures, so the different fps range reflects scene mix
+and stutter filtering, not a regression claim. No default-on behavior changed in this unit.
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS
