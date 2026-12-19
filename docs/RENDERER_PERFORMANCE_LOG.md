@@ -1084,6 +1084,26 @@ A/B against the `=check` modes: defaults do not take the verifier path. The rout
 with the 2026-12-18 or the earlier 2026-12-19 captures, so the different fps range reflects scene mix
 and stutter filtering, not a regression claim. No default-on behavior changed in this unit.
 
+## 2026-12-19 (18) — last-N repeat cache for consecutive `ring_put` lookups (`SSBU_VK_RPLAST`)
+
+Implementation: in `runtime/nvn_vk_draw.c`, `ring_put` keeps the last 8 `(addr,size)->off` answers
+(`g_rp_last_*`). A consecutive repeat lookup of a remembered range is accepted only when the recorded
+acache slot still holds the same addr/size/off with the current `R.gen` and `R.ring_wraps`
+(validation mirrors the `R.arlast` fast path; offsets cannot survive a ring wrap or a slot rewrite).
+New answers are recorded on every `ring_put` exit (probe hit, kept fallthrough, full copy). The flag
+`SSBU_VK_RPLAST` (default on, `=0` rollback) gates the lookup and the recording; no other behavior
+changed. Vulkan-only, inside the existing `rb_vk` path.
+
+Validation: build (staged + host link) ok; check-mode run
+(`SSBU_VK_RINGOFF=check SSBU_VK_CBNEGRING=check`, 70 s) reported
+`2143974 ring-offset hits re-probed, 1280644 cached-offset hits byte-verified, no divergence`
+(`build/logs/game_20261219_234950.log`); rollback smoke (`SSBU_VK_RPLAST=0`, 60 s) exited 0 with
+2352 frames presented, 0 Vulkan call failures, clean shutdown
+(`build/logs/game_20261220_052053.log`). A clean uninstrumented busy-island playtest could not be
+completed in this environment: the rebuild invalidated the prepared shader cache for
+`tomodachi_play.exe`, the scene stayed in loading/menu (no Miis, no battle frames) through the
+260 s window, so per PLAYTEST.md no fps numbers were taken and the README row stays from entry (17).
+
 ## Caveats
 
 - **Read FPS together with draws/frame.** The island route is not frame-identical between runs; a raw FPS

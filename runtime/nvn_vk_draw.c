@@ -624,6 +624,32 @@ static LONG64 g_dprof_kept;
  * writes overlapping it — cost about half a query and only ~35% of queries repeated, so look-ups did not move
  * (0.60-0.77 us/draw with it, 0.63-0.76 without). The fused ww_chunk_mark_trusted probe in nvn_gl.c stays.) */
 static LONG64 g_rp_total;   /* DRAWPROF: ring_put whole (probe + look-ups + copies) */
+/* last-N repeat of a (addr,size)->off (SSBU_VK_RPLAST, default on, =0 rollback): consecutive
+ * lookups of the same few ranges skip the hash+probe (10 lookups/draw, ~8 of them repeats).
+ * Validation mirrors the arlast fast path: the slot must still hold the same addr/size/off
+ * with the current gen and wrap count. */
+static uint64_t g_rp_last_addr[8], g_rp_last_size[8], g_rp_last_off[8];
+static uint32_t g_rp_last_slot[8];
+static int g_rp_last_n;
+static int rp_last_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_RPLAST"); on = e ? !atoi(e) : 1; } return on; }
+static void rp_last_add(uint64_t addr, uint64_t size, uint64_t off, uint32_t slot) {
+    if (!rp_last_on()) return;
+    int i = g_rp_last_n++ & 7;
+    g_rp_last_addr[i] = addr; g_rp_last_size[i] = size; g_rp_last_off[i] = off; g_rp_last_slot[i] = slot;
+}
+static int rp_last_lookup(uint64_t addr, uint64_t size, uint64_t *off) {
+    int lim = g_rp_last_n < 8 ? g_rp_last_n : 8;   /* a ring of 8: only the last 8 entries are live */
+    for (int i = 0; i < lim; i++) if (g_rp_last_addr[i] == addr && g_rp_last_size[i] == size) {
+        uint32_t slot = g_rp_last_slot[i];
+        if (slot < 8192 && R.acache[slot].addr == addr && R.acache[slot].size == size &&
+            R.acache[slot].off == g_rp_last_off[i] && R.acache[slot].gen == R.gen && R.acache[slot].wraps == R.ring_wraps) {
+            *off = g_rp_last_off[i];
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
 static uint64_t ring_put(uint64_t addr, uint64_t size) {
     LONG64 rp0 = g_dprof > 0 ? tk() : 0;
     static int mode = -1;
@@ -638,6 +664,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
         if (g_dprof > 0) { g_dprof_hits++; g_dprof_fast++; g_rp_total += tk() - rp0; }
         return R.arlast.off;
     }
+    {   uint64_t loff; if (rp_last_on() && rp_last_lookup(addr, size, &loff)) return loff; }
     const unsigned h = (unsigned)(((addr >> 4) ^ (size * 0x9E3779B1u)) * 2654435761u) >> 19;
     if (ringoff_on()) {
         ringoff_slot_init();
@@ -658,6 +685,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
             if (R.acache[i].gen == R.gen) {
                 R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = R.acache[i].off;
                 R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = i; R.arlast.probe = (uint8_t)probe; R.arlast.valid = 1;
+                rp_last_add(addr, size, R.acache[i].off, i);
                 g_rslot[h] = i;   /* SSBU_VK_RINGOFF: remember the slot for later lookups of this range */
                 if (g_dprof > 0) { g_dprof_hits++; g_rp_total += tk() - rp0; }
                 return R.acache[i].off;
@@ -679,6 +707,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
         R.acache[found].gen = R.gen;
         R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = R.acache[found].off;
         R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = found; R.arlast.probe = (uint8_t)((found - h) & 8191); R.arlast.valid = 1;
+        rp_last_add(addr, size, R.acache[found].off, found);
         g_rslot[h] = found;
         if (g_dprof > 0) { g_dprof_kept++; g_dprof_snap += t1 - t0; g_rp_total += tk() - rp0; }
         return R.acache[found].off;
@@ -691,6 +720,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
     R.acache[to].stamp = stamp; R.acache[to].wraps = R.ring_wraps; R.acache[to].kgen = g_ring_kgen;
     R.arlast.addr = addr; R.arlast.size = size; R.arlast.off = off;
     R.arlast.gen = R.gen; R.arlast.wraps = R.ring_wraps; R.arlast.slot = to; R.arlast.probe = (uint8_t)((to - h) & 8191); R.arlast.valid = 1;
+    rp_last_add(addr, size, off, to);
     g_rslot[h] = to;   /* SSBU_VK_RINGOFF: remember the slot for later lookups of this range */
     if (g_dprof > 0) g_rp_total += tk() - rp0;
     return off;

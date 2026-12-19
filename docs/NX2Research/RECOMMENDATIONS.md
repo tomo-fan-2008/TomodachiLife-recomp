@@ -24,7 +24,8 @@ this pass; it only adds opt-in `=3` / `=check` self-check modes for `SSBU_VK_RIN
 - **Vertex input:** `SSBU_VK_VIDCACHE`, `SSBU_VK_VIDSPLIT` default on; repeat bind skips
   `SSBU_VK_FASTDRAW` default on.
 - **Other default-on cuts:** `SSBU_VK_WWLE` (bounded write-watch validation), `SSBU_VK_PUSHSKIP`
-  (push-constant repeat skip), `SSBU_VK_BLID` (bindless scan bounds filter), `SSBU_VK_LAYERED`.
+  (push-constant repeat skip), `SSBU_VK_BLID` (bindless scan bounds filter), `SSBU_VK_LAYERED`,
+  `SSBU_VK_RPLAST` (last-N repeat of consecutive `ring_put` lookups; `=0` rollback).
 - **Submission splitting:** default split 250 (`SSBU_VK_SPLIT=0` rollback).
 
 Use `=0` for the corresponding flag as the rollback for any default-on optimization above.
@@ -69,6 +70,8 @@ they bypassed and fail loudly through `vkd_fail` on divergence:
 
 1. **Stream-ring cost** outside cached repeat fallthroughs: `ring_put` probe/copy/validation on
    uncached ranges. Pure data copy is real work; look for skipped bookkeeping, not skipped copies.
+   (Shipped this unit: last-N repeat of consecutive `ring_put` lookups, `SSBU_VK_RPLAST`, default
+   on, `=0` rollback; validated by the `=check` self-check modes with no divergence.)
 2. **Texture resolution**: genuine `vt_get` misses and resolve work (`textures` bucket still
    ~1.1-1.5 us/draw instrumented).
 3. **Descriptor layout split / push descriptors**: the 66-binding universal layout blocks
