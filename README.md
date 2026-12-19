@@ -71,7 +71,10 @@ especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. Th
   (`SSBU_VK_CBNEGRING=0` rollback; default on), so repeat fallthroughs skip `ring_put`'s
   hash/probe/revalidation entirely. A further ring-offset slot cache (`SSBU_VK_RINGOFF=0` rollback; default on)
 remembers which `R.acache` slot held each range's ring offset and returns it directly on repeat `ring_put`
-calls within a generation, skipping the probe loop. In instrumented runs the cached offsets hit ~2.5-3.7 times/draw
+calls within a generation, skipping the probe loop. A last-N repeat of consecutive `ring_put`
+lookups (`SSBU_VK_RPLAST=0` rollback; default on) skips the hash+probe for the ~8 of 10
+range lookups/draw that repeat the same few ranges; each answer is validated against the acache
+slot (addr/size/off with matching gen and wrap count) like the arlast fast path. In instrumented runs the cached offsets hit ~2.5-3.7 times/draw
   and lowered `buf_ref` preparation, but those runs were not frame-matched (route divergence and
   DRAWPROF overhead), so treat the per-draw delta as directional only (details in the log). Opt-in
   `SSBU_VK_RINGOFF=check` / `SSBU_VK_CBNEGRING=check` verifiers recompute the bypassed result and found
