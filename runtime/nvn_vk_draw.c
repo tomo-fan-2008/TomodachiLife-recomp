@@ -2692,7 +2692,7 @@ static VkDescriptorSet ub_set_alloc(UBin *u, int which, VkDescriptorSetLayout la
     if (r != VK_SUCCESS) {
         if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) vk_fatal("vkAllocateDescriptorSets (recycled)", r);
         printf("nvn_vk: recycled set batch failed (which %d, pool %d, %d sets, %u descriptors, result %d); making another pool\n", which, u->ipool, UB_BATCH, which ? 132u * UB_BATCH : 66u * UB_BATCH, (int)r); fflush(stdout);
-        ub_pool_make(u, which); ai.descriptorPool = u->pool[u->ipool];
+        ub_pool_make(u, which); u->ipool = u->npool - 1; ai.descriptorPool = u->pool[u->ipool];
         VKC(vkAllocateDescriptorSets(V.device, &ai, batch));
     }
     if (u->n + UB_BATCH > u->cap) {
