@@ -11052,12 +11052,22 @@ long long nvn_front_frame_end(long long draws, long long skipped, long long clea
 void nvn_front_take_dead(void (*drop)(int kind, void *host)) {
     if (!g_dead_n) return;
     EnterCriticalSection(&g_dead_lock);
+    int kept = 0;
     for (int i = 0; i < g_dead_n; i++) {
+        /* a finalized texture that a texture pool entry still names and that draws still use keeps its
+         * backend object for a while (as in gl_housekeeping): the game goes on drawing through that
+         * entry for up to a second (the GPU reads the descriptor and the texels still in memory)
+         * before it registers the moved texture there; freeing it at once left those draws sampling
+         * the black dummy (objects going dark / blank for a frame). */
+        if (g_dead[i].kind == K_TEX) {
+            Tex *dt = g_dead[i].p;
+            if (dt->pool_refs > 0 && dt->last_bind >= g_st.frames - 2 && g_st.frames - dt->dead_frame < 300) { g_dead[kept++] = g_dead[i]; continue; }
+        }
         drop(g_dead[i].kind, g_dead[i].p);
         if (g_dead[i].kind == K_TEX) tex_release_packaged(g_dead[i].p);
         if (g_dead[i].kind == K_PROG) { Prog *p = g_dead[i].p; for (int s = 0; s < 6; s++) { free(p->st[s].text); memset(&p->st[s], 0, sizeof p->st[s]); } }
     }
-    g_dead_n = 0;
+    g_dead_n = kept;
     LeaveCriticalSection(&g_dead_lock);
 }
 void nvn_front_count(int what, long long n) {
