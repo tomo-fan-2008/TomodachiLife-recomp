@@ -2585,6 +2585,11 @@ static int pass_begin(void) {
                     if (!w) { w = bound[dup].w; h = bound[dup].h; }
                     { static int dlog; if (dlog++ < 20) printf("nvn_vk: colour target %d repeats %d (%dx%d format 0x%x level %d layer %d): its output is discarded\n", i, dup, t->b.width, t->b.height, (int)t->b.format, level, lay); }
                     PB_ADD(DPP_PB_VIEW);
+                    {   /* GL records the slot in seen even though its output is discarded: a later slot of the
+                         * same subresource is a duplicate too, and the depth target check sees it */
+                        bound[nbound].t = t; bound[nbound].level = level; bound[nbound].lay = lay;
+                        bound[nbound].w = bound[dup].w; bound[nbound].h = bound[dup].h;
+                        bound[nbound].layers = bound[dup].layers; bound[nbound].samples = bound[dup].samples; bound[nbound].fmt = bound[dup].fmt; nbound++; }
                     continue;
                 }   /* no scratch available: bind the repeat as before (logged in discard_image; issues #29/#34) */
             }
