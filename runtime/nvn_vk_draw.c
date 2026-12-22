@@ -2522,7 +2522,6 @@ static int pass_begin(void) {
     int w = 0, h = 0;
     struct { Tex *t; int level, lay, w, h, layers, samples; VkFormat fmt; } bound[8];   /* subresources attached so far (duplicate test in the loop) */
     int nbound = 0;
-    int depth_dup = 0;   /* the depth target repeats a colour subresource: the depth attaches nothing */
     if (R.in_pass) return 1;
     g_discard_gen++;
     LONG64 pb0 = g_dprof > 0 ? tk() : 0;   /* DRAWPROF sub-split of this pass begin (see PB_ADD) */
@@ -2626,7 +2625,7 @@ static int pass_begin(void) {
             int dlevel = target_level(&R.depth);
             int dlay = (R.depth.view.set & 0x82) == 0x82 ? R.depth.view.lay0 : -1;
             for (int j = 0; j < nbound; j++) if (bound[j].t == dt && bound[j].level == dlevel && (bound[j].lay == dlay || bound[j].lay < 0 || dlay < 0)) { dupj = j; break; }
-            if (dupj >= 0) { depth_dup = 1; static int dglog; if (dglog++ < 20) printf("nvn_vk: depth target repeats colour %d (%dx%d format 0x%x level %d layer %d): the depth attaches nothing\n", dupj, dt->b.width, dt->b.height, (int)dt->b.format, dlevel, dlay); }
+            if (dupj >= 0) { static int dglog; if (dglog++ < 20) printf("nvn_vk: depth target repeats colour %d (%dx%d format 0x%x level %d layer %d): the depth attaches nothing\n", dupj, dt->b.width, dt->b.height, (int)dt->b.format, dlevel, dlay); }
         }
         if (vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT) nvn_vk_missing("a colour format bound as depth target");
         else if (RS_ON && rs_ui_native() && vt->rs && !R.pass_rs && w && (lvl_(vt->w, target_level(&R.depth)) != w || lvl_(vt->h, target_level(&R.depth)) != h)) g_rs_mixed++;      /* session 9 (SSBU_VK_UI_NATIVE): an unscaled colour target with a scaled depth target: the pass runs WITHOUT depth (counted, reported at exit); PR #8 review: != (not <), above 1.0 the scaled depth is LARGER than the colour */
@@ -2674,7 +2673,7 @@ static int pass_begin(void) {
     vkCmdBeginRendering(R.cmd, &ri);
     R.in_pass = 1; R.pass_w = w; R.pass_h = h;
     {   /* pkey_targets would otherwise recompute the target formats (tex_vkfmt included) at every draw of the pass */
-        PKey pk; memset(&pk, 0, sizeof pk); { TargetRef dref = R.depth; if (depth_dup) dref.tex = NULL; pkey_targets_of(&pk, R.ncol, R.col, &dref); }
+        PKey pk; memset(&pk, 0, sizeof pk); pkey_targets_of(&pk, R.ncol, R.col, &R.depth);
         memcpy(R.pk_cfmt, pk.cfmt, sizeof R.pk_cfmt); R.pk_dfmt = pk.dfmt; R.pk_ncolor = pk.ncolor; R.pk_samples = pk.samples; R.pk_valid = 1;
     }
     PB_ADD(DPP_PB_BEGIN);
