@@ -2617,8 +2617,19 @@ static int pass_begin(void) {
         alias_pull_vk(R.depth.tex); nvn_front_rt_note(R.depth.tex);
         PB_ADD(DPP_PB_ALIAS);
         R.depth.tex->gpu_written = 1;
+        int dupj = -1;   /* the index in bound[] of the colour slot repeating the depth subresource, if any */
+        {   /* the depth target repeating a colour subresource (the same test as the colour duplicate test above, and
+             * likewise before target_view): one storage at two attachment points is an incomplete framebuffer;
+             * the colour slot keeps the storage, the depth attaches nothing */
+            Tex *dt = R.depth.tex;
+            int dlevel = target_level(&R.depth);
+            int dlay = (R.depth.view.set & 0x82) == 0x82 ? R.depth.view.lay0 : -1;
+            for (int j = 0; j < nbound; j++) if (bound[j].t == dt && bound[j].level == dlevel && (bound[j].lay == dlay || bound[j].lay < 0 || dlay < 0)) { dupj = j; break; }
+            if (dupj >= 0) { static int dglog; if (dglog++ < 20) printf("nvn_vk: depth target repeats colour %d (%dx%d format 0x%x level %d layer %d): the depth attaches nothing\n", dupj, dt->b.width, dt->b.height, (int)dt->b.format, dlevel, dlay); }
+        }
         if (vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT) nvn_vk_missing("a colour format bound as depth target");
         else if (RS_ON && rs_ui_native() && vt->rs && !R.pass_rs && w && (lvl_(vt->w, target_level(&R.depth)) != w || lvl_(vt->h, target_level(&R.depth)) != h)) g_rs_mixed++;      /* session 9 (SSBU_VK_UI_NATIVE): an unscaled colour target with a scaled depth target: the pass runs WITHOUT depth (counted, reported at exit); PR #8 review: != (not <), above 1.0 the scaled depth is LARGER than the colour */
+        else if (dupj >= 0) { if (!w) { w = lvl_(vt->w, target_level(&R.depth)); h = lvl_(vt->h, target_level(&R.depth)); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } } }
         else {
             vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO; da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -5199,6 +5210,22 @@ void nvn_vk_wide_drop(void) {
     printf("nvn_vk: widescreen resize: %d screen-sized targets remade at the new width, the picture carried over (Vulkan)\n", n);
 }
 
+/* the depth target repeats a colour subresource (the same (texture, level, layer) key the duplicate target test uses):
+ * one storage cannot be a colour attachment and the depth attachment of the same render pass (an incomplete
+ * framebuffer); the pass then has no depth attachment (the caller skips attaching it). */
+static int depth_repeats_colour(const TargetRef *col, int ncol, const TargetRef *depth) {
+    int dl, dlay;
+    if (!depth || !depth->tex) return 0;
+    dl = target_level(depth);
+    dlay = (depth->view.set & 0x82) == 0x82 ? depth->view.lay0 : -1;
+    for (int i = 0; i < ncol; i++) {
+        if (!col[i].tex || col[i].tex != depth->tex) continue;
+        if (target_level(&col[i]) != dl) continue;
+        {   int lay = (col[i].view.set & 0x82) == 0x82 ? col[i].view.lay0 : -1;
+            if (lay == dlay || lay < 0 || dlay < 0) return 1; }
+    }
+    return 0;
+}
 /* The pass formats of a target set as the pipeline key holds them (also used by the look-ahead of nvn_vk_m4.c on targets
  * that are not bound yet). Returns 0 when one of the images does not exist yet. */
 static int pkey_targets_of(PKey *k, int ncol, const TargetRef *col, const TargetRef *depth) {
@@ -5213,7 +5240,7 @@ static int pkey_targets_of(PKey *k, int ncol, const TargetRef *col, const Target
         if ((col[i].view.set & 0x84) == 0x84 && col[i].view.format) { VkFormat f2 = tex_vkfmt(col[i].view.format, &ex, &dec); if (f2 && !ex && !dec) f = f2; }
         k->cfmt[i] = (int32_t)f; k->samples = (uint8_t)vt->samples;
     }
-    if (depth->tex) { VTex *vt = depth->tex->vk; if (!vt) all = 0; else { k->dfmt = (int32_t)vt->fmt; k->samples = (uint8_t)vt->samples; } }
+    if (depth->tex && !depth_repeats_colour(col, ncol, depth)) { VTex *vt = depth->tex->vk; if (!vt) all = 0; else { k->dfmt = (int32_t)vt->fmt; k->samples = (uint8_t)vt->samples; } }
     return all;
 }
 static void pkey_targets(PKey *k) {
