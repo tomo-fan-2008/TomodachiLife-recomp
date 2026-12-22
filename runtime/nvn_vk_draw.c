@@ -2576,7 +2576,7 @@ static int pass_begin(void) {
             int level = target_level(&R.col[i]);
             int lay = (R.col[i].view.set & 0x82) == 0x82 ? R.col[i].view.lay0 : -1;
             int dup = -1;
-            for (int j = 0; j < nbound; j++) if (bound[j].t == t && bound[j].level == level && (R.pass_layers > 1 || bound[j].lay == lay || bound[j].lay < 0 || lay < 0)) { dup = j; break; }
+            for (int j = 0; j < nbound; j++) if (bound[j].t == t && bound[j].level == level && (bound[j].lay == lay || bound[j].lay < 0 || lay < 0)) { dup = j; break; }
             if (dup >= 0) {
                 VTex *dvt = discard_image(bound[dup].fmt, bound[dup].w, bound[dup].h, bound[dup].layers, bound[dup].samples);
                 if (dvt) {
