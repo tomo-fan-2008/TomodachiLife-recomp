@@ -3288,11 +3288,14 @@ static void set_dynamic_state(void) {
     DYN_SET(db, vkCmdSetDepthBias(R.cmd, v.db[0], v.db[1], v.db[2]));
     memcpy(v.bc, R.blendc, sizeof v.bc); DYN_SET(bc, vkCmdSetBlendConstants(R.cmd, v.bc));
     v.cm[0] = (uint32_t)R.svmask[0]; v.cm[1] = (uint32_t)R.svmask[1];
-    DYN_SET(cm, (vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, v.cm[0]), vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, v.cm[1])));
+    DYN_SET(cm, v.cm[0] == v.cm[1] ? vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, v.cm[0]) :
+                  (vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, v.cm[0]), vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, v.cm[1])));
     v.wm[0] = (uint32_t)R.swmask[0]; v.wm[1] = (uint32_t)R.swmask[1];
-    DYN_SET(wm, (vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, v.wm[0]), vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, v.wm[1])));
+    DYN_SET(wm, v.wm[0] == v.wm[1] ? vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, v.wm[0]) :
+                  (vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, v.wm[0]), vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, v.wm[1])));
     v.ref[0] = (uint32_t)R.sref[0]; v.ref[1] = (uint32_t)R.sref[1];
-    DYN_SET(ref, (vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_FRONT_BIT, v.ref[0]), vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_BACK_BIT, v.ref[1])));
+    DYN_SET(ref, v.ref[0] == v.ref[1] ? vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, v.ref[0]) :
+                   (vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_FRONT_BIT, v.ref[0]), vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_BACK_BIT, v.ref[1])));
     v.cull = R.poly[0] & 3; DYN_SET(cull, vkCmdSetCullMode(R.cmd, v.cull));
     v.ff = R.poly[1] ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE; DYN_SET(ff, vkCmdSetFrontFace(R.cmd, (VkFrontFace)v.ff));
     {   /* session 13, TEST ONLY (the missing stage pieces on zelda_temple): SSBU_VK_TEST bits: 1 no culling, 2 depth clamp always on, 4 no depth bias */
@@ -3317,8 +3320,10 @@ static void set_dynamic_state(void) {
 #define SFN(sh) ((VkCompareOp)((((d >> (sh)) & 15) >= 1 && ((d >> (sh)) & 15) <= 8) ? ((d >> (sh)) & 15) - 1 : 7))
         v.sop[0][0] = SOP(16); v.sop[0][1] = SOP(24); v.sop[0][2] = SOP(20); v.sop[0][3] = SFN(8);      /* (fail, pass, depth fail, compare); NVN order: stencil fail, depth fail, depth pass */
         v.sop[1][0] = SOP(28); v.sop[1][1] = SOP(36); v.sop[1][2] = SOP(32); v.sop[1][3] = SFN(12);
-        DYN_SET(sop, (vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (VkStencilOp)v.sop[0][0], (VkStencilOp)v.sop[0][1], (VkStencilOp)v.sop[0][2], (VkCompareOp)v.sop[0][3]),
-                      vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_BACK_BIT, (VkStencilOp)v.sop[1][0], (VkStencilOp)v.sop[1][1], (VkStencilOp)v.sop[1][2], (VkCompareOp)v.sop[1][3])));
+        DYN_SET(sop, !memcmp(v.sop[0], v.sop[1], sizeof v.sop[0])
+            ? vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, (VkStencilOp)v.sop[0][0], (VkStencilOp)v.sop[0][1], (VkStencilOp)v.sop[0][2], (VkCompareOp)v.sop[0][3])
+            : (vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (VkStencilOp)v.sop[0][0], (VkStencilOp)v.sop[0][1], (VkStencilOp)v.sop[0][2], (VkCompareOp)v.sop[0][3]),
+               vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_BACK_BIT, (VkStencilOp)v.sop[1][0], (VkStencilOp)v.sop[1][1], (VkStencilOp)v.sop[1][2], (VkCompareOp)v.sop[1][3])));
 #undef SOP
 #undef SFN
     }
