@@ -312,7 +312,7 @@ static struct {
     Range ubo[6][16], ssbo[6][32], vbuf[32];
     uint64_t nvn_tex[6][32], c2[6][176];      /* c2: words 224.. = the draw's TEX.B candidates (bx_scan) */
     uint32_t tex_int[6], tex_sint[6];
-    uint32_t vattr[32]; int nattr;
+    uint32_t vattr[32]; int nattr; uint32_t va_serial, vs_serial;
     struct { uint32_t stride, divisor; } vstream[32];
     uint64_t ds; uint32_t chanmask, sample_mask;
     int sref[2], svmask[2], swmask[2];
@@ -3268,68 +3268,75 @@ static void set_dynamic_state(void) {
     VkRect2D sc;
     DynVals v;
     uint64_t d = R.ds;
+    static int tst = -1;
+    if (tst < 0) tst = getenv("SSBU_VK_TEST") ? atoi(getenv("SSBU_VK_TEST")) : 0;
+    g_vk_test = tst;
     memset(&v, 0, sizeof v);
     float x = R.have_viewport ? R.viewport[0] : 0, y = R.have_viewport ? R.viewport[1] : 0, w = R.have_viewport ? R.viewport[2] : (float)R.pass_w, h = R.have_viewport ? R.viewport[3] : (float)R.pass_h;
     if (R.pass_rs && R.have_viewport) { x *= R.pass_sx; w *= R.pass_sx; y *= R.pass_sy; h *= R.pass_sy; }      /* track O: the game's rectangle on the scaled image */
     vp.x = x; vp.y = y + h; vp.width = w; vp.height = -h; vp.minDepth = R.drange[0]; vp.maxDepth = R.drange[1];      /* NVN upper-left origin: clip y = +1 is row y (design, section 3) */
     if (vp.minDepth < 0) vp.minDepth = 0; if (vp.maxDepth > 1) vp.maxDepth = 1;
-    v.vp = vp; DYN_SET(vp, vkCmdSetViewport(R.cmd, 0, 1, &vp));
+    v.vp = vp;
     int sx = R.have_scissor ? R.scissor[0] : 0, sy = R.have_scissor ? R.scissor[1] : 0, sw = R.have_scissor ? R.scissor[2] : R.pass_w, sh = R.have_scissor ? R.scissor[3] : R.pass_h;
     if (R.pass_rs && R.have_scissor) rs_rect(&sx, &sy, &sw, &sh);
     if (sx < 0) { sw += sx; sx = 0; } if (sy < 0) { sh += sy; sy = 0; }
     if (sx > R.pass_w) sx = R.pass_w; if (sy > R.pass_h) sy = R.pass_h;
     if (sw > R.pass_w - sx) sw = R.pass_w - sx; if (sh > R.pass_h - sy) sh = R.pass_h - sy;
     sc.offset.x = sx; sc.offset.y = sy; sc.extent.width = (uint32_t)(sw > 0 ? sw : 0); sc.extent.height = (uint32_t)(sh > 0 ? sh : 0);
-    v.sc = sc; DYN_SET(sc, vkCmdSetScissor(R.cmd, 0, 1, &sc));
+    v.sc = sc;
     if (R.pass_rs && D.f2.features.wideLines) { float lw = R.line_width * R.pass_sx; v.lw = lw < V.props.limits.lineWidthRange[0] ? V.props.limits.lineWidthRange[0] : lw; } else
     v.lw = D.f2.features.wideLines ? R.line_width : 1.0f;
-    DYN_SET(lw, vkCmdSetLineWidth(R.cmd, v.lw));
     v.db[0] = R.polyoff[1]; v.db[1] = D.f2.features.depthBiasClamp ? R.polyoff[2] : 0.0f; v.db[2] = R.polyoff[0];
-    DYN_SET(db, vkCmdSetDepthBias(R.cmd, v.db[0], v.db[1], v.db[2]));
-    memcpy(v.bc, R.blendc, sizeof v.bc); DYN_SET(bc, vkCmdSetBlendConstants(R.cmd, v.bc));
+    memcpy(v.bc, R.blendc, sizeof v.bc);
     v.cm[0] = (uint32_t)R.svmask[0]; v.cm[1] = (uint32_t)R.svmask[1];
-    DYN_SET(cm, v.cm[0] == v.cm[1] ? vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, v.cm[0]) :
-                  (vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, v.cm[0]), vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, v.cm[1])));
     v.wm[0] = (uint32_t)R.swmask[0]; v.wm[1] = (uint32_t)R.swmask[1];
-    DYN_SET(wm, v.wm[0] == v.wm[1] ? vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, v.wm[0]) :
-                  (vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, v.wm[0]), vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, v.wm[1])));
     v.ref[0] = (uint32_t)R.sref[0]; v.ref[1] = (uint32_t)R.sref[1];
-    DYN_SET(ref, v.ref[0] == v.ref[1] ? vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, v.ref[0]) :
-                   (vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_FRONT_BIT, v.ref[0]), vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_BACK_BIT, v.ref[1])));
-    v.cull = R.poly[0] & 3; DYN_SET(cull, vkCmdSetCullMode(R.cmd, v.cull));
-    v.ff = R.poly[1] ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE; DYN_SET(ff, vkCmdSetFrontFace(R.cmd, (VkFrontFace)v.ff));
-    {   /* session 13, TEST ONLY (the missing stage pieces on zelda_temple): SSBU_VK_TEST bits: 1 no culling, 2 depth clamp always on, 4 no depth bias */
-        static int tst = -1;
-        if (tst < 0) tst = getenv("SSBU_VK_TEST") ? atoi(getenv("SSBU_VK_TEST")) : 0;
-        if (tst & 1) vkCmdSetCullMode(R.cmd, VK_CULL_MODE_NONE);
-        if (tst & 4) vkCmdSetDepthBias(R.cmd, 0, 0, 0);
-        g_vk_test = tst;
-    }
+    v.cull = R.poly[0] & 3;
+    v.ff = R.poly[1] ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     v.dte = (uint32_t)(d & 1); v.dwe = (uint32_t)((d >> 1) & 1);
-    DYN_SET(dte, vkCmdSetDepthTestEnable(R.cmd, v.dte)); DYN_SET(dwe, vkCmdSetDepthWriteEnable(R.cmd, v.dwe));
     { unsigned f = (unsigned)(d >> 4) & 15; VkCompareOp op = (VkCompareOp)(f >= 1 && f <= 8 ? f - 1 : 7);
       if ((g_vk_test & 32) && op == VK_COMPARE_OP_EQUAL) op = VK_COMPARE_OP_ALWAYS;      /* session 14, TEST: SSBU_VK_TEST bit 32: a depth test "equal" passes always (is the missing wall an equal-depth pass after a depth pre-pass?) */
       if ((g_vk_test & 128) && op == VK_COMPARE_OP_EQUAL) op = VK_COMPARE_OP_LESS_OR_EQUAL;      /* round 17, TEST: bit 128 / 256: "equal" becomes less-or-equal / greater-or-equal */
       if ((g_vk_test & 256) && op == VK_COMPARE_OP_EQUAL) op = VK_COMPARE_OP_GREATER_OR_EQUAL;
       if ((g_vk_test & 64) && (d & 1)) { static LONG64 n[8]; if (n[op & 7]++ == 0) printf("nvn_vk: TEST: depth compare op %d in use (0 never, 1 less, 2 equal, 3 less-or-equal, 4 greater, 5 not equal, 6 greater-or-equal, 7 always), depth write %d\n", (int)op, (int)((d >> 1) & 1)); }
-      v.dco = (uint32_t)op; DYN_SET(dco, vkCmdSetDepthCompareOp(R.cmd, op)); }
-    v.ste = (uint32_t)((d >> 2) & 1); DYN_SET(ste, vkCmdSetStencilTestEnable(R.cmd, v.ste));
+      v.dco = (uint32_t)op; }
+    v.ste = (uint32_t)((d >> 2) & 1);
     {   static const uint8_t op[9] = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_ZERO, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_INCREMENT_AND_CLAMP, VK_STENCIL_OP_DECREMENT_AND_CLAMP, VK_STENCIL_OP_INVERT,
                                       VK_STENCIL_OP_INCREMENT_AND_WRAP, VK_STENCIL_OP_DECREMENT_AND_WRAP};
 #define SOP(sh) ((VkStencilOp)op[((d >> (sh)) & 15) < 9 ? ((d >> (sh)) & 15) : 1])
 #define SFN(sh) ((VkCompareOp)((((d >> (sh)) & 15) >= 1 && ((d >> (sh)) & 15) <= 8) ? ((d >> (sh)) & 15) - 1 : 7))
         v.sop[0][0] = SOP(16); v.sop[0][1] = SOP(24); v.sop[0][2] = SOP(20); v.sop[0][3] = SFN(8);      /* (fail, pass, depth fail, compare); NVN order: stencil fail, depth fail, depth pass */
         v.sop[1][0] = SOP(28); v.sop[1][1] = SOP(36); v.sop[1][2] = SOP(32); v.sop[1][3] = SFN(12);
-        DYN_SET(sop, !memcmp(v.sop[0], v.sop[1], sizeof v.sop[0])
-            ? vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, (VkStencilOp)v.sop[0][0], (VkStencilOp)v.sop[0][1], (VkStencilOp)v.sop[0][2], (VkCompareOp)v.sop[0][3])
-            : (vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (VkStencilOp)v.sop[0][0], (VkStencilOp)v.sop[0][1], (VkStencilOp)v.sop[0][2], (VkCompareOp)v.sop[0][3]),
-               vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_BACK_BIT, (VkStencilOp)v.sop[1][0], (VkStencilOp)v.sop[1][1], (VkStencilOp)v.sop[1][2], (VkCompareOp)v.sop[1][3])));
 #undef SOP
 #undef SFN
     }
     v.dbe = (uint32_t)((R.poly[3] >> (R.poly[2] < 3 ? R.poly[2] : 2)) & 1);          /* offset enable bits: point, line, fill; the polygon mode picks one */
+    v.rd = (uint32_t)R.rast_discard;
+    if (g_dyn_ok && !memcmp(&g_dyn_last, &v, sizeof v)) return;
+    DYN_SET(vp, vkCmdSetViewport(R.cmd, 0, 1, &vp));
+    DYN_SET(sc, vkCmdSetScissor(R.cmd, 0, 1, &sc));
+    DYN_SET(lw, vkCmdSetLineWidth(R.cmd, v.lw));
+    DYN_SET(db, vkCmdSetDepthBias(R.cmd, v.db[0], v.db[1], v.db[2]));
+    DYN_SET(bc, vkCmdSetBlendConstants(R.cmd, v.bc));
+    DYN_SET(cm, v.cm[0] == v.cm[1] ? vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, v.cm[0]) :
+                  (vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, v.cm[0]), vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, v.cm[1])));
+    DYN_SET(wm, v.wm[0] == v.wm[1] ? vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, v.wm[0]) :
+                  (vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, v.wm[0]), vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, v.wm[1])));
+    DYN_SET(ref, v.ref[0] == v.ref[1] ? vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, v.ref[0]) :
+                   (vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_FRONT_BIT, v.ref[0]), vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_BACK_BIT, v.ref[1])));
+    DYN_SET(cull, vkCmdSetCullMode(R.cmd, v.cull));
+    DYN_SET(ff, vkCmdSetFrontFace(R.cmd, (VkFrontFace)v.ff));
+    if (tst & 1) vkCmdSetCullMode(R.cmd, VK_CULL_MODE_NONE);
+    if (tst & 4) vkCmdSetDepthBias(R.cmd, 0, 0, 0);
+    DYN_SET(dte, vkCmdSetDepthTestEnable(R.cmd, v.dte)); DYN_SET(dwe, vkCmdSetDepthWriteEnable(R.cmd, v.dwe));
+    DYN_SET(dco, vkCmdSetDepthCompareOp(R.cmd, (VkCompareOp)v.dco));
+    DYN_SET(ste, vkCmdSetStencilTestEnable(R.cmd, v.ste));
+    DYN_SET(sop, !memcmp(v.sop[0], v.sop[1], sizeof v.sop[0])
+            ? vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, (VkStencilOp)v.sop[0][0], (VkStencilOp)v.sop[0][1], (VkStencilOp)v.sop[0][2], (VkCompareOp)v.sop[0][3])
+            : (vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (VkStencilOp)v.sop[0][0], (VkStencilOp)v.sop[0][1], (VkStencilOp)v.sop[0][2], (VkCompareOp)v.sop[0][3]),
+               vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_BACK_BIT, (VkStencilOp)v.sop[1][0], (VkStencilOp)v.sop[1][1], (VkStencilOp)v.sop[1][2], (VkCompareOp)v.sop[1][3])));
     DYN_SET(dbe, vkCmdSetDepthBiasEnable(R.cmd, v.dbe));
-    v.rd = (uint32_t)R.rast_discard; DYN_SET(rd, vkCmdSetRasterizerDiscardEnable(R.cmd, v.rd));
+    DYN_SET(rd, vkCmdSetRasterizerDiscardEnable(R.cmd, v.rd));
     g_dyn_last = v; g_dyn_ok = !g_vk_test;          /* (a test override above is sent again every time) */
 }
 #undef DYN_SET
@@ -3359,17 +3366,18 @@ static void set_dynamic_state3(int samples) {
         v.eq[i].srcColorBlendFactor = blend_factor(b[0]); v.eq[i].dstColorBlendFactor = blend_factor(b[1]); v.eq[i].colorBlendOp = blend_op(b[4]);
         v.eq[i].srcAlphaBlendFactor = blend_factor(b[2]); v.eq[i].dstAlphaBlendFactor = blend_factor(b[3]); v.eq[i].alphaBlendOp = blend_op(b[5]);
     }
+    v.poly = R.poly[2] == 0 ? VK_POLYGON_MODE_POINT : R.poly[2] == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    v.a2c = R.ms[1] != 0;
+    v.samples = samples ? samples : 1; v.smask = R.sample_mask;
+    v.dclamp = (VkBool32)(R.depth_clamp != 0 || (g_vk_test & 2));
+    if (g_dyn3_ok && !memcmp(&g_dyn3_last, &v, sizeof v)) { R.dyn3_samples = samples; return; }
     DYN3_SET(en, vkCmdSetColorBlendEnableEXT(R.cmd, 0, n, v.en));
     DYN3_SET(eq, vkCmdSetColorBlendEquationEXT(R.cmd, 0, n, v.eq));
     DYN3_SET(wm, vkCmdSetColorWriteMaskEXT(R.cmd, 0, n, v.wm));
-    v.poly = R.poly[2] == 0 ? VK_POLYGON_MODE_POINT : R.poly[2] == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     DYN3_SET(poly, vkCmdSetPolygonModeEXT(R.cmd, v.poly));
-    v.a2c = R.ms[1] != 0;
     DYN3_SET(a2c, vkCmdSetAlphaToCoverageEnableEXT(R.cmd, v.a2c));
-    v.samples = samples ? samples : 1; v.smask = R.sample_mask;
     if (!g_dyn3_ok || g_dyn3_last.samples != v.samples || g_dyn3_last.smask != v.smask)
         vkCmdSetSampleMaskEXT(R.cmd, (VkSampleCountFlagBits)v.samples, &v.smask);
-    v.dclamp = (VkBool32)(R.depth_clamp != 0 || (g_vk_test & 2));
     if (D.f2.features.depthClamp) DYN3_SET(dclamp, vkCmdSetDepthClampEnableEXT(R.cmd, v.dclamp));
     g_dyn3_last = v; g_dyn3_ok = !g_vk_test;      /* (a test override is sent again every time, as in set_dynamic_state) */
     R.dyn3_samples = samples;
@@ -4635,10 +4643,8 @@ static int g_vi_valid;
  * itself (16 attribute format lookups and memsets) rather than the send. */
 static VkVertexInputBindingDescription2EXT g_vid_bd[17];
 static VkVertexInputAttributeDescription2EXT g_vid_ad[16];
-static uint32_t g_vid_vattr[16];
-static struct { uint32_t stride, divisor; } g_vid_vstream[16];
 static uint32_t g_vid_stream[17];   /* per binding: the stream it came from, 16 = the constant (0,0,0,1) binding */
-static uint32_t g_vid_nattr, g_vid_ints, g_vid_sints, g_vid_nb, g_vid_na, g_vid_supplied;
+static uint32_t g_vid_nattr, g_vid_ints, g_vid_sints, g_vid_nb, g_vid_na, g_vid_supplied, g_vid_va_serial, g_vid_vs_serial;
 static uint32_t g_vid_serial, g_vi_vid_serial;
 static int g_vid_valid, g_vi_from_vid;
 static VkDescriptorSet g_b0_set;
@@ -4909,6 +4915,8 @@ static int draw_prepare(unsigned prim) {
     {
         VkVertexInputBindingDescription2EXT bd[17];
         VkVertexInputAttributeDescription2EXT ad[16];
+        const VkVertexInputBindingDescription2EXT *pbd = bd;
+        const VkVertexInputAttributeDescription2EXT *pad = ad;
         VkBuffer vb[17];
         VkDeviceSize vo[17];
         uint32_t nb = 0, na = 0, bmap[32], need_const = 0, bind_stream[17];
@@ -4921,12 +4929,10 @@ static int draw_prepare(unsigned prim) {
         const int use_vidc = vidcache == 1 || (vidcache == 2 && !((nvn_front_frame_next() / 300) & 1));
         uint32_t supplied = 0;
         for (int s = 0; s < 16; s++) if (voff[s] != ~0ull) supplied |= 1u << s;
-        const int na16 = R.nattr < 0 ? 0 : R.nattr > 16 ? 16 : R.nattr;
         const int vid_hit = use_vidc && g_vid_valid && g_vid_nattr == (uint32_t)R.nattr && g_vid_ints == ints && g_vid_sints == sints && g_vid_supplied == supplied &&
-                            !memcmp(g_vid_vattr, R.vattr, sizeof(uint32_t) * (size_t)na16) && !memcmp(g_vid_vstream, R.vstream, sizeof g_vid_vstream);
+                            g_vid_va_serial == R.va_serial && g_vid_vs_serial == R.vs_serial;
         if (vid_hit) {
-            nb = g_vid_nb; na = g_vid_na;
-            memcpy(bd, g_vid_bd, sizeof bd[0] * nb); memcpy(ad, g_vid_ad, sizeof ad[0] * na);
+            nb = g_vid_nb; na = g_vid_na; pbd = g_vid_bd; pad = g_vid_ad;
             for (uint32_t i = 0; i < nb; i++) { uint32_t st = g_vid_stream[i]; if (st == 16) { vb[i] = R.zero; vo[i] = 65536; } else { vb[i] = vbufs[st]; vo[i] = voff[st]; } }
         } else {
         memset(bmap, 0xff, sizeof bmap);
@@ -4963,14 +4969,13 @@ static int draw_prepare(unsigned prim) {
             vb[nb] = R.zero; vo[nb] = 65536; bind_stream[nb] = 16; nb++;
         }
         if (use_vidc) {   /* snapshot for the next identical draw */
-            memset(g_vid_vattr, 0, sizeof g_vid_vattr);
-            for (int i = 0; i < na16; i++) g_vid_vattr[i] = R.vattr[i];
-            memcpy(g_vid_vstream, R.vstream, sizeof g_vid_vstream);
             memcpy(g_vid_stream, bind_stream, sizeof bind_stream);
             memcpy(g_vid_bd, bd, sizeof bd[0] * nb); memcpy(g_vid_ad, ad, sizeof ad[0] * na);
             g_vid_nattr = (uint32_t)R.nattr; g_vid_ints = ints; g_vid_sints = sints; g_vid_nb = nb; g_vid_na = na; g_vid_supplied = supplied; g_vid_valid = 1;
+            g_vid_va_serial = R.va_serial; g_vid_vs_serial = R.vs_serial;
             g_vid_serial++;
         }
+        pbd = bd; pad = ad;
         }   /* else (cache miss: the descriptions were rebuilt above) */
         {   /* the same descriptions and buffers as the draw before, in this command buffer: not sent again.
              * SSBU_VK_VIDSPLIT (default on, =0: as before; =2: in-run A/B): the descriptions alone repeating is
@@ -4981,19 +4986,19 @@ static int draw_prepare(unsigned prim) {
             const int use_split = vidsplit == 1 || (vidsplit == 2 && !((nvn_front_frame_next() / 300) & 1));
             const int vi_desc_same = fast && g_vi_valid && !R.vi_dirty && g_vi_cmd == R.cmd && g_vi_epoch == g_cmd_epoch && g_vi_nb == nb && g_vi_na == na &&
                                     ((vid_hit && g_vi_from_vid && g_vi_vid_serial == g_vid_serial) ||
-                                     (!memcmp(g_vi_bd, bd, sizeof bd[0] * nb) && !memcmp(g_vi_ad, ad, sizeof ad[0] * na)));
+                                     (!memcmp(g_vi_bd, pbd, sizeof pbd[0] * nb) && !memcmp(g_vi_ad, pad, sizeof pad[0] * na)));
             const int vi_same = vi_desc_same &&
                                 !memcmp(g_vi_vb, vb, sizeof vb[0] * nb) && !memcmp(g_vi_vo, vo, sizeof vo[0] * nb);
             if (!vi_same) {
                 if (!D.has_vids) {                         /* MAC2 / V_novids: the layout is the pipeline's (vi_key); only the strides are given here */
                     VkDeviceSize vst[17];
-                    for (uint32_t i = 0; i < nb; i++) vst[i] = bd[i].stride;
+                    for (uint32_t i = 0; i < nb; i++) vst[i] = pbd[i].stride;
                     if (nb) vkCmdBindVertexBuffers2(R.cmd, 0, nb, vb, vo, NULL, vst);
                 } else {
-                    if (!use_split || !vi_desc_same) vkCmdSetVertexInputEXT(R.cmd, nb, bd, na, ad);
+                    if (!use_split || !vi_desc_same) vkCmdSetVertexInputEXT(R.cmd, nb, pbd, na, pad);
                     if (nb) vkCmdBindVertexBuffers(R.cmd, 0, nb, vb, vo);
                 }
-                memcpy(g_vi_bd, bd, sizeof bd[0] * nb); memcpy(g_vi_ad, ad, sizeof ad[0] * na);
+                memcpy(g_vi_bd, pbd, sizeof pbd[0] * nb); memcpy(g_vi_ad, pad, sizeof pad[0] * na);
                 memcpy(g_vi_vb, vb, sizeof vb[0] * nb); memcpy(g_vi_vo, vo, sizeof vo[0] * nb);
                 g_vi_nb = nb; g_vi_na = na; g_vi_cmd = R.cmd; g_vi_epoch = g_cmd_epoch; g_vi_valid = 1;
                 g_vi_from_vid = vid_hit || use_vidc; g_vi_vid_serial = g_vid_serial;
@@ -5776,8 +5781,21 @@ static void exec(const Cmd *m, int depth) {
         break;
     }
     case OP_VBUF: for (int i = 0; i < (int)a[1] && (int)a[0] + i < 32; i++) memcpy(&R.vbuf[a[0] + i], blob + i * 16, 16); break;
-    case OP_VATTR: R.nattr = (int)a[0] < 32 ? (int)a[0] : 32; memcpy(R.vattr, blob, (size_t)R.nattr * 4); break;
-    case OP_VSTREAM: for (int i = 0; i < (int)a[0] && i < 32; i++) memcpy(&R.vstream[i], blob + i * 8, 8); break;
+    case OP_VATTR: {
+        uint32_t old[16];
+        const uint32_t newn = (uint32_t)a[0] < 32 ? (uint32_t)a[0] : 32;
+        memcpy(old, R.vattr, sizeof old);
+        memcpy(R.vattr, blob, (size_t)newn * 4); R.nattr = (int)newn;
+        if (memcmp(old, R.vattr, sizeof old)) R.va_serial++;
+        break;
+    }
+    case OP_VSTREAM: {
+        struct { uint32_t stride, divisor; } old[16];
+        memcpy(old, R.vstream, sizeof old);
+        for (int i = 0; i < (int)a[0] && i < 32; i++) memcpy(&R.vstream[i], blob + i * 8, 8);
+        if (memcmp(old, R.vstream, sizeof old)) R.vs_serial++;
+        break;
+    }
     case OP_BLEND: { const uint8_t *b = (const uint8_t *)&a[0]; if (b[7]) nvn_vk_missing("an advanced blend equation (nvnBlendStateSetAdvancedMode)"); memcpy(R.blend[b[0] & 7], b + 1, 6); R.dyn3_dirty = 1; break; }
     case OP_COLOR: { const uint8_t *b = (const uint8_t *)&a[0]; R.blend_on = b[0]; R.logic = b[1]; R.alpha_func = b[2]; R.dyn3_dirty = 1; if (b[1] != 3 && !D.f2.features.logicOp) nvn_vk_missing("a logic op on a GPU without logicOp"); break; }
     case OP_CHANMASK: R.chanmask = (uint32_t)a[0]; R.dyn3_dirty = 1; break;
