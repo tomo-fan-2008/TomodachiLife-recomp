@@ -5802,15 +5802,15 @@ static void exec(const Cmd *m, int depth) {
         if (memcmp(old, R.vstream, sizeof old)) R.vs_serial++;
         break;
     }
-    case OP_BLEND: { const uint8_t *b = (const uint8_t *)&a[0]; if (b[7]) nvn_vk_missing("an advanced blend equation (nvnBlendStateSetAdvancedMode)"); memcpy(R.blend[b[0] & 7], b + 1, 6); R.dyn3_dirty = 1; break; }
-    case OP_COLOR: { const uint8_t *b = (const uint8_t *)&a[0]; R.blend_on = b[0]; R.logic = b[1]; R.alpha_func = b[2]; R.dyn3_dirty = 1; if (b[1] != 3 && !D.f2.features.logicOp) nvn_vk_missing("a logic op on a GPU without logicOp"); break; }
-    case OP_CHANMASK: R.chanmask = (uint32_t)a[0]; R.dyn3_dirty = 1; break;
-    case OP_MULTISAMPLE: { const uint8_t *b = (const uint8_t *)&a[0]; memcpy(R.ms, b, 24); R.dyn3_dirty = 1; if (b[3] || b[5]) nvn_vk_missing("a multisample state with coverage-to-colour, coverage modulation, sample locations or raster samples"); break; }
-    case OP_POLYGON: memcpy(R.poly, &a[0], 4); R.dyn_dirty = 1; R.dyn3_dirty = 1; break;
-    case OP_DEPTHSTENCIL: R.ds = a[0]; R.dyn_dirty = 1; break;
-    case OP_VIEWPORTS: if (a[0] == 0 && a[1] > 0) { memcpy(R.viewport, blob, 16); R.have_viewport = 1; R.dyn_dirty = 1; } break;
-    case OP_SCISSORS: if (a[0] == 0 && a[1] > 0) { memcpy(R.scissor, blob, 16); if (R.scissor[2] < 0) R.scissor[2] = 0; if (R.scissor[3] < 0) R.scissor[3] = 0; R.have_scissor = 1; R.dyn_dirty = 1; } break;
-    case OP_DEPTHRANGES: if (a[0] == 0 && a[1] > 0) { memcpy(R.drange, blob, 8); R.dyn_dirty = 1; } break;
+    case OP_BLEND: { const uint8_t *b = (const uint8_t *)&a[0]; if (b[7]) nvn_vk_missing("an advanced blend equation (nvnBlendStateSetAdvancedMode)"); uint8_t *d = R.blend[b[0] & 7]; if (memcmp(d, b + 1, 6)) { memcpy(d, b + 1, 6); R.dyn3_dirty = 1; } break; }
+    case OP_COLOR: { const uint8_t *b = (const uint8_t *)&a[0]; if (R.blend_on != b[0]) R.dyn3_dirty = 1; R.blend_on = b[0]; R.logic = b[1]; R.alpha_func = b[2]; if (b[1] != 3 && !D.f2.features.logicOp) nvn_vk_missing("a logic op on a GPU without logicOp"); break; }
+    case OP_CHANMASK: if (R.chanmask != (uint32_t)a[0]) { R.chanmask = (uint32_t)a[0]; R.dyn3_dirty = 1; } break;
+    case OP_MULTISAMPLE: { const uint8_t *b = (const uint8_t *)&a[0]; if (memcmp(R.ms, b, 24)) { memcpy(R.ms, b, 24); R.dyn3_dirty = 1; } if (b[3] || b[5]) nvn_vk_missing("a multisample state with coverage-to-colour, coverage modulation, sample locations or raster samples"); break; }
+    case OP_POLYGON: if (memcmp(R.poly, &a[0], 4)) { memcpy(R.poly, &a[0], 4); R.dyn_dirty = 1; R.dyn3_dirty = 1; } break;
+    case OP_DEPTHSTENCIL: if (R.ds != a[0]) { R.ds = a[0]; R.dyn_dirty = 1; } break;
+    case OP_VIEWPORTS: if (a[0] == 0 && a[1] > 0 && (!R.have_viewport || memcmp(R.viewport, blob, 16))) { memcpy(R.viewport, blob, 16); R.have_viewport = 1; R.dyn_dirty = 1; } break;
+    case OP_SCISSORS: if (a[0] == 0 && a[1] > 0) { int sc[4]; memcpy(sc, blob, 16); if (sc[2] < 0) sc[2] = 0; if (sc[3] < 0) sc[3] = 0; if (!R.have_scissor || memcmp(R.scissor, sc, 16)) { memcpy(R.scissor, sc, 16); R.have_scissor = 1; R.dyn_dirty = 1; } } break;
+    case OP_DEPTHRANGES: if (a[0] == 0 && a[1] > 0 && memcmp(R.drange, blob, 8)) { memcpy(R.drange, blob, 8); R.dyn_dirty = 1; } break;
     case OP_TARGETS: {
         const TargetRef *col = (const TargetRef *)blob, *dep = col + 8;
         int n = (int)a[0] < 8 ? (int)a[0] : 8, nn = 0;
@@ -5844,19 +5844,20 @@ static void exec(const Cmd *m, int depth) {
     }
     case OP_STENCIL_REF: case OP_STENCIL_VMASK: case OP_STENCIL_MASK: {
         int *dst = m->op == OP_STENCIL_REF ? R.sref : m->op == OP_STENCIL_VMASK ? R.svmask : R.swmask;
+        const int o0 = dst[0], o1 = dst[1];
         if (a[0] & 1) dst[0] = (int)a[1];
         if (a[0] & 2) dst[1] = (int)a[1];
-        R.dyn_dirty = 1;
+        if (dst[0] != o0 || dst[1] != o1) R.dyn_dirty = 1;
         break;
     }
-    case OP_BLENDCOLOR: memcpy(R.blendc, blob, 16); R.dyn_dirty = 1; break;
+    case OP_BLENDCOLOR: if (memcmp(R.blendc, blob, 16)) { memcpy(R.blendc, blob, 16); R.dyn_dirty = 1; } break;
     case OP_ALPHAREF: memcpy(&R.alpha_ref, &a[0], 4); break;
     case OP_POINTSIZE: memcpy(&R.point_size, &a[0], 4); break;
-    case OP_LINEWIDTH: memcpy(&R.line_width, &a[0], 4); R.dyn_dirty = 1; break;
-    case OP_POLYOFFSET: memcpy(R.polyoff, &a[0], 12); R.dyn_dirty = 1; break;
-    case OP_SAMPLEMASK: R.sample_mask = (uint32_t)a[0]; R.dyn3_dirty = 1; break;
-    case OP_RASTDISCARD: R.rast_discard = a[0] & 1; R.dyn_dirty = 1; break;
-    case OP_DEPTHCLAMP: R.depth_clamp = a[0] & 1; R.dyn3_dirty = 1; if ((a[0] & 1) && !D.f2.features.depthClamp) nvn_vk_missing("depth clamp on a GPU without depthClamp"); break;
+    case OP_LINEWIDTH: if (memcmp(&R.line_width, &a[0], 4)) { memcpy(&R.line_width, &a[0], 4); R.dyn_dirty = 1; } break;
+    case OP_POLYOFFSET: if (memcmp(R.polyoff, &a[0], 12)) { memcpy(R.polyoff, &a[0], 12); R.dyn_dirty = 1; } break;
+    case OP_SAMPLEMASK: if (R.sample_mask != (uint32_t)a[0]) { R.sample_mask = (uint32_t)a[0]; R.dyn3_dirty = 1; } break;
+    case OP_RASTDISCARD: if (R.rast_discard != (int)(a[0] & 1)) { R.rast_discard = (int)(a[0] & 1); R.dyn_dirty = 1; } break;
+    case OP_DEPTHCLAMP: if (R.depth_clamp != (int)(a[0] & 1)) { R.depth_clamp = (int)(a[0] & 1); R.dyn3_dirty = 1; } if ((a[0] & 1) && !D.f2.features.depthClamp) nvn_vk_missing("depth clamp on a GPU without depthClamp"); break;
     case OP_PRIMRESTART: R.restart = a[0] & 1; break;
     case OP_PATCHSIZE: break;                      /* only read by tessellation, which stops at the draw */
     case OP_IMAGES: break;                         /* only read by compute programs: DispatchCompute stops with its name until M3 */
