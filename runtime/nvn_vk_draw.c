@@ -2517,12 +2517,12 @@ static VTex *discard_image(VkFormat fmt, int w, int h, int layers, int samples) 
 static void fl_pass(int w, int h, int fmt, int win, int ncol, int depth);      /* nvn_vk_flash.c (session 13) */
 static int g_vk_test;                              /* session 13, TEST ONLY: SSBU_VK_TEST (see the dynamic state) */
 static int pass_begin(void) {
+    if (R.in_pass) return 1;
     VkRenderingAttachmentInfo ca[8], da;
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
     int w = 0, h = 0;
     struct { Tex *t; int level, lay, w, h, layers, samples; VkFormat fmt; } bound[8];   /* subresources attached so far (duplicate test in the loop) */
     int nbound = 0;
-    if (R.in_pass) return 1;
     g_discard_gen++;
     LONG64 pb0 = g_dprof > 0 ? tk() : 0;   /* DRAWPROF sub-split of this pass begin (see PB_ADD) */
     if (g_split < 0) { const char *e = getenv("SSBU_VK_SPLIT"); g_split = e ? atoi(e) : VK_SPLIT_DEFAULT; }
@@ -2965,6 +2965,7 @@ static VTex *depth_shadow(VTex *vt) {                  /* the copy of target vt 
 static int bound_colour_level(const Tex *t) { for (int k = 0; k < R.ncol; k++) if (R.col[k].tex == t) return target_level(&R.col[k]); return -1; }
 static uint32_t g_bx[6][MX_BX];                     /* TEX.B on Vulkan: the candidate handles of the draw, per stage (0xffffffff = none) */
 static uint32_t g_bx_force;                         /* resolve_sampler of a TEX.B array slot: the candidate's handle */
+static int g_fs_qflip;                             /* this draw's fragment textures include a screen-class image not widened the same way (push-constant q) */
 static void resolve_sampler(int s, VStage *v, int i);
 static int g_bx_n[6] = {MX_BX, MX_BX, MX_BX, MX_BX, MX_BX, MX_BX};      /* candidates bx_scan found per stage (MX_BX: not known) */
 static LONG64 g_bx_calls, g_bx_hit, g_bx_wwhit, g_bx_wwmiss, g_bx_genmiss, g_bx_rangemiss, g_bx_hint, g_bx_fallback, g_bx_strides, g_bx_words, g_bx_gather_t, g_bx_blscan_t, g_bx_memo_t;   /* DRAWPROF: bx_scan split + memo outcomes */
@@ -3149,7 +3150,10 @@ static void resolve_sampler(int s, VStage *v, int i) {
         if (rm->gen == R.gen && rm->nh == rm_nh && rm->dim == (int)v->smp[i].dim && rm->tp == R.tpool && rm->sp == R.spool && rm->vt->layout == rm->layout && !rm->t->alias_from && R.depth.tex != rm->t) {
             int at = 0;
             for (int k = 0; k < R.ncol; k++) at |= R.col[k].tex == rm->t;
-            if (!at) { g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_dtex[g_ndtex].id = rm->view_id; g_ndtex++; if (g_dprof > 0) { g_dprof_smp_hit++; g_res_hit_t += tk() - rt0; } return; }
+            if (!at) {
+                if (s == 1 && u < 32 && !rm->t->dead && rm->vt->rs && rm->vt->sx != rm->vt->sy) g_fs_qflip = 1;
+                g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_dtex[g_ndtex].id = rm->view_id; g_ndtex++; if (g_dprof > 0) { g_dprof_smp_hit++; g_res_hit_t += tk() - rt0; } return;
+            }
         } else if (resmemo_xb() && rm->stamp && rm->nh == rm_nh && rm->dim == (int)v->smp[i].dim && rm->tp == R.tpool && rm->sp == R.spool && rm->t && rm->vt) {
             Tex *xt = NULL; View xv; SamplerParams xs;
             int xr = u >= 128 ? (g_bx_force != 0xffffffffu ? nvn_front_handle(R.tpool, R.spool, g_bx_force, &xt, &xv, &xs) : 0)
@@ -3163,6 +3167,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
                 else { const uint64_t now = nvn_front_range_keep((uint64_t)(uintptr_t)xt->mem, xt->data_size); kept = now && now <= rm->stamp; }
                 if (kept) {
                     if (rm->vt->layout != rm->layout) vt_layout(rm->vt, rm->layout);   /* as the miss path: the stored layout is the sampled one (not attached, above) */
+                    if (s == 1 && u < 32 && rm->vt->rs && rm->vt->sx != rm->vt->sy) g_fs_qflip = 1;
                     rm->gen = R.gen;
                     g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_dtex[g_ndtex].id = rm->view_id; g_ndtex++;
                     if (g_dprof > 0) { g_dprof_smp_hit++; g_res_hit_t += tk() - rt0; g_res_xb_n++; g_res_xb_t += tk() - rt0; }
@@ -3188,6 +3193,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
         if (t->alias_from) alias_refresh_vk(t, 0);
         LONG64 _mt = g_dprof > 0 ? tk() : 0;
         VTex *vt = vt_get(t);
+        if (s == 1 && u < 32 && vt && vt->rs && vt->sx != vt->sy) g_fs_qflip = 1;
         if (g_dprof > 0) g_res_vtget_t += tk() - _mt;
         EView e;
         int attached = R.depth.tex == t, dim = v->smp[i].dim;
@@ -4819,6 +4825,7 @@ static int draw_prepare(unsigned prim) {
     LONG64 texr1 = texw0;
     if (g_dprof > 0) { texr1 = tk(); g_tex_pre_t += texr1 - texw0; }
     g_cc_used = 0;                       /* this draw's own shadow use only: a compute dispatch's resolve_stage may have left it set, which would skip the post-resolve invalidation below (issue #41 follow-up) */
+    g_fs_qflip = 0;
     resolve_stage(0, vs);
     if (fs) resolve_stage(1, fs);
     DPP_ADD(DPP_TEXT_RES);
@@ -4837,8 +4844,8 @@ static int draw_prepare(unsigned prim) {
     for (int s = 0; s < (fs ? 2 : 1); s++) {
         VStage *v = s ? fs : vs;
         Stage *st = &R.prog[s]->st[s];
-        for (unsigned n = 1; n < 18; n++) {
-            if (!(v->cbufs >> n & 1)) continue;
+        for (uint32_t cb = v->cbufs & 0x3fffeu; cb; cb &= cb - 1) {
+            unsigned n = (unsigned)__builtin_ctz(cb);
             BufRef *b = &bufs[nbuf];
             bufs_bind[nbuf++] = 40u * (unsigned)s + n;
             b->zero = 0; b->buf = R.ring;
@@ -4847,8 +4854,8 @@ static int draw_prepare(unsigned prim) {
             else if (n >= 3 && R.ubo[s][n - 3].addr && R.ubo[s][n - 3].size) buf_ref(R.ubo[s][n - 3].addr, R.ubo[s][n - 3].size, sal, b);
             else b->zero = 1;
         }
-        for (unsigned k = 0; k < 16; k++) {
-            if (!(v->ssbos >> k & 1)) continue;
+        for (uint32_t sb = v->ssbos & 0xffffu; sb; sb &= sb - 1) {
+            unsigned k = (unsigned)__builtin_ctz(sb);
             BufRef *b = &bufs[nbuf];
             bufs_bind[nbuf++] = 40u * (unsigned)s + 20u + k;
             b->zero = !(R.ssbo[s][k].addr && R.ssbo[s][k].size); b->buf = R.ring;
@@ -4872,6 +4879,7 @@ static int draw_prepare(unsigned prim) {
     /* vertex streams: only the ones an attribute names (a stale binding of another mesh is not read, and is not copied) */
     uint64_t voff[16];
     VkBuffer vbufs[16];
+    uint32_t supplied = 0;
     int from_cb = 0;
     DPP_BEG();
     for (int i = 0; i < 16; i++) {
@@ -4879,7 +4887,7 @@ static int draw_prepare(unsigned prim) {
         voff[i] = ~0ull; vbufs[i] = R.ring;
         if (!(streams >> i & 1) || !R.vbuf[i].addr || !R.vbuf[i].size) continue;
         from_cb |= buf_ref(R.vbuf[i].addr, R.vbuf[i].size, 1, &b);
-        voff[i] = b.off; vbufs[i] = b.buf;
+        voff[i] = b.off; vbufs[i] = b.buf; supplied |= 1u << i;
     }
     DPP_ADD(DPP_VBUF);
     if (nvn_front_draw_tag()) { memcpy(g_dt_voff, voff, sizeof g_dt_voff); memcpy(g_dt_vb, vbufs, sizeof g_dt_vb); }      /* round 17, test (SSBU_DRAWTAG) */
@@ -4932,8 +4940,6 @@ static int draw_prepare(unsigned prim) {
         static int vidcache = -1;
         if (vidcache < 0) { const char *e = getenv("SSBU_VK_VIDCACHE"); vidcache = e ? atoi(e) : 1; }
         const int use_vidc = vidcache == 1 || (vidcache == 2 && !((nvn_front_frame_next() / 300) & 1));
-        uint32_t supplied = 0;
-        for (int s = 0; s < 16; s++) if (voff[s] != ~0ull) supplied |= 1u << s;
         const int vid_hit = use_vidc && g_vid_valid && g_vid_nattr == (uint32_t)R.nattr && g_vid_ints == ints && g_vid_sints == sints && g_vid_supplied == supplied &&
                             g_vid_va_serial == R.va_serial && g_vid_vs_serial == R.vs_serial;
         if (vid_hit) {
@@ -5217,14 +5223,7 @@ static int draw_prepare(unsigned prim) {
                      * Depth-only passes (shadow maps) keep the squeeze: their projection was not widened but their
                      * screen-class target may be, so the squeeze compensates the target width (removing it explodes shadows). */
                     q = 1.0f;
-                } else if (q != 1.0f && fs) {
-                    for (int i = 0; i < fs->nsmp; i++) {
-                        unsigned u = fs->smp[i].unit; Tex *t = NULL; View vv; SamplerParams sp;
-                        if (u >= 32 || !(nvn_front_handle(R.tpool, R.spool, R.nvn_tex[1][u], &t, &vv, &sp) & 1) || !t || t->dead || !t->vk) continue;
-                        VTex *sv = (VTex *)t->vk;
-                        if (sv->rs && sv->sx != sv->sy) { q = -q; break; }      /* (screen-class but not widened: sx == sy at scale 1... a scaled-only image has sx == sy too) */
-                    }
-                }
+                } else if (q != 1.0f && fs && g_fs_qflip) q = -q;      /* a resolved fragment texture is screen-class but not widened: sx == sy at scale 1... a scaled-only image has sx == sy too */
             }
             memcpy(&pc[3], &q, 4);
         }
