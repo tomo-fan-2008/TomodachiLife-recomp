@@ -4645,6 +4645,7 @@ static VkVertexInputBindingDescription2EXT g_vid_bd[17];
 static VkVertexInputAttributeDescription2EXT g_vid_ad[16];
 static uint32_t g_vid_stream[17];   /* per binding: the stream it came from, 16 = the constant (0,0,0,1) binding */
 static uint32_t g_vid_nattr, g_vid_ints, g_vid_sints, g_vid_nb, g_vid_na, g_vid_supplied, g_vid_va_serial, g_vid_vs_serial;
+static uint32_t g_ints_serial, g_ints_val, g_sints_val, g_streams_val;
 static uint32_t g_vid_serial, g_vi_vid_serial;
 static int g_vid_valid, g_vi_from_vid;
 static VkDescriptorSet g_b0_set;
@@ -4758,14 +4759,20 @@ static int draw_prepare(unsigned prim) {
     if (prim > 6 || topo[prim] < 0) { static char msg[64]; snprintf(msg, sizeof msg, "a draw with NVN primitive type %u", prim); nvn_vk_missing(msg); return 0; }
     if (!R.prog[0]) return 0;
     if (R.prog[2] || R.prog[3] || R.prog[4]) { nvn_vk_missing("a draw with a geometry or tessellation stage"); return 0; }
-    uint32_t ints = 0, sints = 0;
-    for (int i = 0; i < 16 && i < R.nattr; i++) {
-        int nf = (int)(R.vattr[i] & 0xff), k = nf >= 0x6D ? nf - 0x6D : (nf - 1) % 12;
-        if (((nf >= 1 && nf <= 0x30) || (nf >= 0x6D && nf <= 0x78)) && (k == 2 || k == 3 || k == 7 || k == 8 || k == 10 || k == 11)) { ints |= 1u << i; if (k == 3 || k == 8 || k == 11) sints |= 1u << i; }
-        if (nf == 0x3E) ints |= 1u << i;
-        if (nf == 0x6A) { ints |= 1u << i; sints |= 1u << i; }
-        if (nf == 0x69 && vfmt_snorm_emu()) ints |= 1u << (16 + i);      /* fetched as R32_UINT, decoded by the vertex code */
-    }
+    uint32_t ints, sints, streams;
+    if (g_ints_serial != R.va_serial) {
+        ints = sints = streams = 0;
+        for (int i = 0; i < 16 && i < R.nattr; i++) {
+            uint32_t va = R.vattr[i];
+            int nf = (int)(va & 0xff), k = nf >= 0x6D ? nf - 0x6D : (nf - 1) % 12;
+            if (va & 0xff) streams |= 1u << ((va >> 8) & 31);
+            if (((nf >= 1 && nf <= 0x30) || (nf >= 0x6D && nf <= 0x78)) && (k == 2 || k == 3 || k == 7 || k == 8 || k == 10 || k == 11)) { ints |= 1u << i; if (k == 3 || k == 8 || k == 11) sints |= 1u << i; }
+            if (nf == 0x3E) ints |= 1u << i;
+            if (nf == 0x6A) { ints |= 1u << i; sints |= 1u << i; }
+            if (nf == 0x69 && vfmt_snorm_emu()) ints |= 1u << (16 + i);      /* fetched as R32_UINT, decoded by the vertex code */
+        }
+        g_ints_val = ints; g_sints_val = sints; g_streams_val = streams; g_ints_serial = R.va_serial;
+    } else { ints = g_ints_val; sints = g_sints_val; streams = g_streams_val; }
     uint32_t key0[4] = {ints, sints, R.tex_int[0], R.tex_sint[0]}, key1[4] = {0, 0, R.tex_int[1], R.tex_sint[1]};
     int depth_only = !R.prog[1];
     /* fragment inputs the vertex code never writes are declared by a vertex variant of their own, left at (0, 0, 0, 1). Session 4:
@@ -4865,9 +4872,7 @@ static int draw_prepare(unsigned prim) {
     /* vertex streams: only the ones an attribute names (a stale binding of another mesh is not read, and is not copied) */
     uint64_t voff[16];
     VkBuffer vbufs[16];
-    uint32_t streams = 0;
     int from_cb = 0;
-    for (int i = 0; i < 16 && i < R.nattr; i++) if (R.vattr[i] & 0xff) streams |= 1u << ((R.vattr[i] >> 8) & 31);
     DPP_BEG();
     for (int i = 0; i < 16; i++) {
         BufRef b;
@@ -5784,9 +5789,10 @@ static void exec(const Cmd *m, int depth) {
     case OP_VATTR: {
         uint32_t old[16];
         const uint32_t newn = (uint32_t)a[0] < 32 ? (uint32_t)a[0] : 32;
+        const int oldn = R.nattr;
         memcpy(old, R.vattr, sizeof old);
         memcpy(R.vattr, blob, (size_t)newn * 4); R.nattr = (int)newn;
-        if (memcmp(old, R.vattr, sizeof old)) R.va_serial++;
+        if (oldn != R.nattr || memcmp(old, R.vattr, sizeof old)) R.va_serial++;
         break;
     }
     case OP_VSTREAM: {
