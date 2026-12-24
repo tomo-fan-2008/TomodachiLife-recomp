@@ -3348,30 +3348,19 @@ static void set_dynamic_state(void) {
 #undef DYN_SET
 static int have_targets_live(void) { return R.in_pass || R.have_targets; }
 /* Session 4: the state that left the pipeline key (VK_EXT_extended_dynamic_state3). Set after a pipeline is bound, whenever
- * one of the values changed, the pass changed, or a pipeline of our own (static state) was bound in between. Like
- * set_dynamic_state(), only the groups whose values changed are sent. */
-typedef struct {
+ * one of the values changed, the pass changed, or a pipeline of our own (static state) was bound in between. */
+static void set_dynamic_state3(int samples) {
     VkBool32 en[8];
     VkColorBlendEquationEXT eq[8];
     VkColorComponentFlags wm[8];
-    VkPolygonMode poly;
-    VkBool32 a2c;
-    int samples;
-    VkSampleMask smask;
-    VkBool32 dclamp;
-} Dyn3Vals;
-static Dyn3Vals g_dyn3_last;
-static int g_dyn3_ok;
-#define DYN3_SET(f, call) do { if (!g_dyn3_ok || memcmp(&g_dyn3_last.f, &v.f, sizeof v.f)) { call; } } while (0)
-static void set_dynamic_state3(int samples) {
-    Dyn3Vals v;
     uint32_t n = V.props.limits.maxColorAttachments < 8 ? V.props.limits.maxColorAttachments : 8;
     for (int i = 0; i < 8; i++) {
         const uint8_t *b = R.blend[i];
-        v.en[i] = R.blend_on >> i & 1; v.wm[i] = (R.chanmask >> (i * 4)) & 15;
-        v.eq[i].srcColorBlendFactor = blend_factor(b[0]); v.eq[i].dstColorBlendFactor = blend_factor(b[1]); v.eq[i].colorBlendOp = blend_op(b[4]);
-        v.eq[i].srcAlphaBlendFactor = blend_factor(b[2]); v.eq[i].dstAlphaBlendFactor = blend_factor(b[3]); v.eq[i].alphaBlendOp = blend_op(b[5]);
+        en[i] = R.blend_on >> i & 1; wm[i] = (R.chanmask >> (i * 4)) & 15;
+        eq[i].srcColorBlendFactor = blend_factor(b[0]); eq[i].dstColorBlendFactor = blend_factor(b[1]); eq[i].colorBlendOp = blend_op(b[4]);
+        eq[i].srcAlphaBlendFactor = blend_factor(b[2]); eq[i].dstAlphaBlendFactor = blend_factor(b[3]); eq[i].alphaBlendOp = blend_op(b[5]);
     }
+<<<<<<< HEAD
     v.poly = R.poly[2] == 0 ? VK_POLYGON_MODE_POINT : R.poly[2] == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     v.a2c = R.ms[1] != 0;
     v.samples = samples ? samples : 1; v.smask = R.sample_mask;
@@ -3386,9 +3375,17 @@ static void set_dynamic_state3(int samples) {
         vkCmdSetSampleMaskEXT(R.cmd, (VkSampleCountFlagBits)v.samples, &v.smask);
     if (D.f2.features.depthClamp) DYN3_SET(dclamp, vkCmdSetDepthClampEnableEXT(R.cmd, v.dclamp));
     g_dyn3_last = v; g_dyn3_ok = !g_vk_test;      /* (a test override is sent again every time, as in set_dynamic_state) */
+=======
+    vkCmdSetColorBlendEnableEXT(R.cmd, 0, n, en);
+    vkCmdSetColorBlendEquationEXT(R.cmd, 0, n, eq);
+    vkCmdSetColorWriteMaskEXT(R.cmd, 0, n, wm);
+    vkCmdSetPolygonModeEXT(R.cmd, R.poly[2] == 0 ? VK_POLYGON_MODE_POINT : R.poly[2] == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
+    vkCmdSetAlphaToCoverageEnableEXT(R.cmd, R.ms[1] != 0);
+    { VkSampleMask m = R.sample_mask; vkCmdSetSampleMaskEXT(R.cmd, (VkSampleCountFlagBits)(samples ? samples : 1), &m); }
+    if (D.f2.features.depthClamp) vkCmdSetDepthClampEnableEXT(R.cmd, R.depth_clamp != 0 || (g_vk_test & 2));
+>>>>>>> parent of a858b7f (Deduplicate Vulkan dynamic-state-3 and index-buffer binds)
     R.dyn3_samples = samples;
 }
-#undef DYN3_SET
 
 /* ---------------------------------------------------------------- compute (M3; design section 3, "DispatchCompute" and "Storage buffers written by compute")
  * A storage buffer a compute stage may write gets a Vulkan buffer of its own (CB: host-visible memory, filled from guest
@@ -4621,7 +4618,7 @@ void nvn_vk_exiting(void) { InterlockedExchange(&g_vk_exiting, 1); }
 /* SSBU_VK_FASTDRAW (1 the default, 0 off, 2 in-run A/B: off in the odd 300-frame windows): what a draw shares with the
  * draw before it is not looked up again: the pipeline of an equal key, the texture set of an equal list (not bound again
  * while it still is), the primitive restart state. 70-Mii island, 2026-11-03: 4467 draws a frame, 26.9 ms of preparation. */
-static int g_fastdraw = -1, g_pr_last = -1, g_fd_n, g_fast_this_draw;
+static int g_fastdraw = -1, g_pr_last = -1, g_fd_n;
 static Pipe *g_fd_p;
 static PKey g_fd_k;
 static VkDescriptorSet g_fd_set;
@@ -4665,18 +4662,6 @@ static VkPipelineLayout g_b1_layout;
 static VkCommandBuffer g_b1_cmd;
 static uint64_t g_b1_epoch;
 static int g_b1_valid;
-/* Repeat index-buffer bind skip: pure command-buffer state, like the vertex-input skip. */
-static VkBuffer g_ib_buf;
-static VkDeviceSize g_ib_off;
-static VkIndexType g_ib_type;
-static VkCommandBuffer g_ib_cmd;
-static uint64_t g_ib_epoch;
-static int g_ib_valid;
-static void bind_index_buffer(VkBuffer buf, VkDeviceSize off, VkIndexType type) {
-    if (g_fast_this_draw && g_ib_valid && g_ib_cmd == R.cmd && g_ib_epoch == g_cmd_epoch && g_ib_buf == buf && g_ib_off == off && g_ib_type == type) return;
-    vkCmdBindIndexBuffer(R.cmd, buf, off, type);
-    g_ib_buf = buf; g_ib_off = off; g_ib_type = type; g_ib_cmd = R.cmd; g_ib_epoch = g_cmd_epoch; g_ib_valid = 1;
-}
 /* F12 (vk_present2): one line a draw: its target, programs and the fragment stage's bound textures (memory addresses: what stays the same between frames) */
 static Tex *g_flk_tex;               /* TEST: the 1920x1080 format-0x25 texture sampled by program #295 in a logged frame: dumped at its present */
 static Tex *g_5390_tex[4];           /* TEST: inputs of program #5390 (the backdrop capture) in a logged frame: dumped at its present */
@@ -4749,7 +4734,6 @@ static int draw_prepare(unsigned prim) {
     if (g_flk_log) flk_log_draw();
     if (g_fastdraw < 0) g_fastdraw = getenv("SSBU_VK_FASTDRAW") ? atoi(getenv("SSBU_VK_FASTDRAW")) : 1;
     const int fast = g_fastdraw == 1 || (g_fastdraw == 2 && !((nvn_front_frame_next() / 300) & 1));
-    g_fast_this_draw = fast;
     if (!g_dprof) g_dprof = getenv("SSBU_VK_DRAWPROF") && atoi(getenv("SSBU_VK_DRAWPROF")) ? 1 : -1;
     if (g_dprof > 0) g_dprof_last = tk();
     {   /* TEST (SSBU_VK_UILOG): the state of the draws into the window texture in the logged frame */
@@ -4915,7 +4899,7 @@ static int draw_prepare(unsigned prim) {
     else { p = pipe_get(&k, vs, fs); if (p) { g_fd_k = k; g_fd_p = p; } }
     if (!p) return 0;                              /* shader_wait = skip: the pipeline is being made by a worker, the draw is left out (counted in pipe_get) */
     DPP_ADD(DPP_PASS_GET);
-    if (!R.pipe_bound) { R.dyn3_dirty = 1; g_dyn_ok = 0; g_dyn3_ok = 0; g_topo_last = -1; g_pr_last = -1; g_fd_cmd = NULL; }      /* a new command buffer, or a pipeline of our own with static state was bound */
+    if (!R.pipe_bound) { R.dyn3_dirty = 1; g_dyn_ok = 0; g_topo_last = -1; g_pr_last = -1; g_fd_cmd = NULL; }      /* a new command buffer, or a pipeline of our own with static state was bound */
     if (R.pipe_bound != p) { vkCmdBindPipeline(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->p); R.pipe_bound = p; }
     if (R.dyn_dirty) { set_dynamic_state(); R.dyn_dirty = 0; }
     if (D.has_eds3 && (R.dyn3_dirty || R.dyn3_samples != k.samples)) { set_dynamic_state3(k.samples); R.dyn3_dirty = 0; }
@@ -5984,7 +5968,7 @@ static void exec(const Cmd *m, int depth) {
                 uint32_t *dst = (uint32_t *)((uint8_t *)R.ring_mem.map + off);
                 for (uint32_t i = 0; i < cnt; i++) dst[i] = i;
                 dst[cnt] = 0;
-                bind_index_buffer(R.ring, off, VK_INDEX_TYPE_UINT32);
+                vkCmdBindIndexBuffer(R.cmd, R.ring, off, VK_INDEX_TYPE_UINT32);
                 vkCmdDrawIndexed(R.cmd, cnt + 1, (uint32_t)a[4], 0, (int32_t)a[1], (uint32_t)a[3]);
                 { static int ll; if (ll++ < 5) printf("nvn_vk: line-loop draw of %u vertices closed with a staged index buffer\n", cnt); }
             } else {
@@ -6002,7 +5986,7 @@ static void exec(const Cmd *m, int depth) {
         BufRef ib;
         buf_ref(a[3], (uint64_t)count << t, (uint64_t)1 << t, &ib);    /* before the draw is prepared: a ring wrap submits */
         { LONG64 t0 = tk(); int ok = draw_prepare((unsigned)a[0]); g_tm[8] += tk() - t0; { int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), ok, m, 1, &ib); } if (!ok) { R.frame_skipped++; nvn_front_count(1, 1); break; } }
-        bind_index_buffer(ib.buf, ib.off, t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        vkCmdBindIndexBuffer(R.cmd, ib.buf, ib.off, t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         if (D.has_ckpt) ckpt_mark(1, (unsigned)a[0], (uint32_t)count, (uint32_t)a[6], 0, (int32_t)a[4], t);
         vkCmdDrawIndexed(R.cmd, (uint32_t)count, (uint32_t)a[6], 0, (int32_t)a[4], (uint32_t)a[5]);
         if (a[0] == 2 && count > 2) {            /* line loop (issue #55): the strip above lacks the closing segment; draw it (last index, first index) from a staged pair */
@@ -6014,7 +5998,7 @@ static void exec(const Cmd *m, int depth) {
                 memcpy(dst, (const uint8_t *)P(a[3]) + (uint64_t)(count - 1) * sz, sz);
                 memcpy(dst + sz, (const uint8_t *)P(a[3]), sz);
                 vkCmdSetPrimitiveTopology(R.cmd, VK_PRIMITIVE_TOPOLOGY_LINE_LIST); g_topo_last = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
-                bind_index_buffer(R.ring, off, t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+                vkCmdBindIndexBuffer(R.cmd, R.ring, off, t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
                 vkCmdDrawIndexed(R.cmd, 2, (uint32_t)a[6], 0, (int32_t)a[4], (uint32_t)a[5]);
                 { static int ll; if (ll++ < 5) printf("nvn_vk: line-loop draw of %d indices closed with a staged segment\n", count); }
             } else { static int ll; if (ll++ < 5) printf("nvn_vk: line-loop draw of %d indices: closing segment skipped (stream ring full)\n", count); }
