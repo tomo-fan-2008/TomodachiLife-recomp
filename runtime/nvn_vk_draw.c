@@ -2761,11 +2761,6 @@ static TexDesc g_tset_list[NSLOT][32768]; /* full-list checks; entries survive c
 typedef struct { VkBuffer buf; uint64_t off, range; uint32_t binding; } BufDesc;   /* one set-0 write (buffer, offset, range, binding) */
 static struct { uint64_t key; VkDescriptorSet set; uint64_t gen; VkDescriptorSetLayout dl; int n, off; } g_bset[NSLOT][2048]; /* buffer sets per slot, as g_tset for textures */
 static BufDesc g_bset_list[NSLOT][16384];
-static BufDesc g_bp_list[80];       /* last set-0 push descriptors: repeat-push skip */
-static VkPipelineLayout g_bp_layout;
-static VkCommandBuffer g_bp_cmd;
-static uint64_t g_bp_epoch;
-static int g_bp_n, g_bp_valid;
 static int buf_desc_list_equal(const BufDesc *a, const BufDesc *b, int n) {
     for (int i = 0; i < n; i++) if (a[i].buf != b[i].buf || a[i].off != b[i].off || a[i].range != b[i].range || a[i].binding != b[i].binding) return 0;
     return 1;
@@ -4634,8 +4629,7 @@ static uint32_t g_vid_vattr[16];
 static struct { uint32_t stride, divisor; } g_vid_vstream[16];
 static uint32_t g_vid_stream[17];   /* per binding: the stream it came from, 16 = the constant (0,0,0,1) binding */
 static uint32_t g_vid_nattr, g_vid_ints, g_vid_sints, g_vid_nb, g_vid_na, g_vid_supplied;
-static uint32_t g_vid_serial, g_vi_vid_serial;
-static int g_vid_valid, g_vi_from_vid;
+static int g_vid_valid;
 static VkDescriptorSet g_b0_set;
 static VkDescriptorSetLayout g_b0_dl;
 static VkPipelineLayout g_b0_layout;
@@ -4964,7 +4958,6 @@ static int draw_prepare(unsigned prim) {
             memcpy(g_vid_stream, bind_stream, sizeof bind_stream);
             memcpy(g_vid_bd, bd, sizeof bd[0] * nb); memcpy(g_vid_ad, ad, sizeof ad[0] * na);
             g_vid_nattr = (uint32_t)R.nattr; g_vid_ints = ints; g_vid_sints = sints; g_vid_nb = nb; g_vid_na = na; g_vid_supplied = supplied; g_vid_valid = 1;
-            g_vid_serial++;
         }
         }   /* else (cache miss: the descriptions were rebuilt above) */
         {   /* the same descriptions and buffers as the draw before, in this command buffer: not sent again.
@@ -4975,8 +4968,7 @@ static int draw_prepare(unsigned prim) {
             if (vidsplit < 0) { const char *e = getenv("SSBU_VK_VIDSPLIT"); vidsplit = e ? atoi(e) : 1; }
             const int use_split = vidsplit == 1 || (vidsplit == 2 && !((nvn_front_frame_next() / 300) & 1));
             const int vi_desc_same = fast && g_vi_valid && !R.vi_dirty && g_vi_cmd == R.cmd && g_vi_epoch == g_cmd_epoch && g_vi_nb == nb && g_vi_na == na &&
-                                    ((vid_hit && g_vi_from_vid && g_vi_vid_serial == g_vid_serial) ||
-                                     (!memcmp(g_vi_bd, bd, sizeof bd[0] * nb) && !memcmp(g_vi_ad, ad, sizeof ad[0] * na)));
+                                    !memcmp(g_vi_bd, bd, sizeof bd[0] * nb) && !memcmp(g_vi_ad, ad, sizeof ad[0] * na);
             const int vi_same = vi_desc_same &&
                                 !memcmp(g_vi_vb, vb, sizeof vb[0] * nb) && !memcmp(g_vi_vo, vo, sizeof vo[0] * nb);
             if (!vi_same) {
@@ -4991,7 +4983,6 @@ static int draw_prepare(unsigned prim) {
                 memcpy(g_vi_bd, bd, sizeof bd[0] * nb); memcpy(g_vi_ad, ad, sizeof ad[0] * na);
                 memcpy(g_vi_vb, vb, sizeof vb[0] * nb); memcpy(g_vi_vo, vo, sizeof vo[0] * nb);
                 g_vi_nb = nb; g_vi_na = na; g_vi_cmd = R.cmd; g_vi_epoch = g_cmd_epoch; g_vi_valid = 1;
-                g_vi_from_vid = vid_hit || use_vidc; g_vi_vid_serial = g_vid_serial;
             }
             R.vi_dirty = 0;
         }
@@ -5030,16 +5021,14 @@ static int draw_prepare(unsigned prim) {
         int ncur = 0, cached = 0;
         unsigned bslot = 2048;
         uint64_t bkey = 0xcbf29ce484222325ULL ^ (uint64_t)(uintptr_t)p->dl[0] * 0x9E3779B97F4A7C15ULL;
-        if ((use_bset0 && !p->push0 && p->nb[0]) || (p->push0 && use_fast0)) {
+        if (use_bset0 && !p->push0 && p->nb[0]) {
             if (use_fast0) {
                 for (int i = 0; i < nbuf; i++) {
                     BufRef *b = &bufs[i];
                     cur[i].buf = b->zero ? R.zero : b->buf; cur[i].off = b->zero ? 0 : b->off;
                     cur[i].range = b->zero ? 65536 : b->size; cur[i].binding = bufs_bind[i];
-                    if (use_bset0 && !p->push0) {
-                        bkey ^= (uint64_t)cur[i].binding * 0x100000001B3ULL ^ (uint64_t)(uintptr_t)cur[i].buf * 0x9E3779B97F4A7C15ULL ^ cur[i].off * 0xC2B2AE3D27D4EB4FULL ^ cur[i].range * 0x165667B19E3779F9ULL;
-                        bkey *= 0x100000001B3ULL; bkey ^= bkey >> 29;
-                    }
+                    bkey ^= (uint64_t)cur[i].binding * 0x100000001B3ULL ^ (uint64_t)(uintptr_t)cur[i].buf * 0x9E3779B97F4A7C15ULL ^ cur[i].off * 0xC2B2AE3D27D4EB4FULL ^ cur[i].range * 0x165667B19E3779F9ULL;
+                    bkey *= 0x100000001B3ULL; bkey ^= bkey >> 29;
                 }
                 ncur = nbuf;
             } else for (int s = 0; s < (fs ? 2 : 1); s++) {
@@ -5057,15 +5046,13 @@ static int draw_prepare(unsigned prim) {
                     ncur++;
                 }
             }
-            if (use_bset0 && !p->push0) {
-                if (!bkey) bkey = 1;
-                if (ncur <= 80) {
-                    for (bslot = (unsigned)bkey & 2047; g_bset[R.cur][bslot].gen == g_tset_gen[R.cur] && g_bset[R.cur][bslot].key != bkey; bslot = (bslot + 1) & 2047) {}
-                    if (g_bset[R.cur][bslot].gen == g_tset_gen[R.cur] && g_bset[R.cur][bslot].key == bkey &&
-                        (g_bset[R.cur][bslot].dl != p->dl[0] || g_bset[R.cur][bslot].n != ncur || !buf_desc_list_equal(&g_bset_list[R.cur][g_bset[R.cur][bslot].off], cur, ncur)))
-                        bslot = 2048;      /* a collision: this draw gets a set of its own, uncached */
-                    else if (g_bset[R.cur][bslot].gen == g_tset_gen[R.cur]) { sets[0] = g_bset[R.cur][bslot].set; cached = 1; }
-                }
+            if (!bkey) bkey = 1;
+            if (ncur <= 80) {
+                for (bslot = (unsigned)bkey & 2047; g_bset[R.cur][bslot].gen == g_tset_gen[R.cur] && g_bset[R.cur][bslot].key != bkey; bslot = (bslot + 1) & 2047) {}
+                if (g_bset[R.cur][bslot].gen == g_tset_gen[R.cur] && g_bset[R.cur][bslot].key == bkey &&
+                    (g_bset[R.cur][bslot].dl != p->dl[0] || g_bset[R.cur][bslot].n != ncur || !buf_desc_list_equal(&g_bset_list[R.cur][g_bset[R.cur][bslot].off], cur, ncur)))
+                    bslot = 2048;      /* a collision: this draw gets a set of its own, uncached */
+                else if (g_bset[R.cur][bslot].gen == g_tset_gen[R.cur]) { sets[0] = g_bset[R.cur][bslot].set; cached = 1; }
             }
         }
         if (!sets[0] && !p->push0 && p->nb[0]) sets[0] = set_alloc(p->dl[0]);
@@ -5106,16 +5093,7 @@ static int draw_prepare(unsigned prim) {
         }
         DPP_ADD(DPP_DESC_S0WRITE);
         DPP_BEG();
-        if (p->push0) {
-            if (nw) {
-                if (!(fast && use_fast0 && g_bp_valid && g_bp_cmd == R.cmd && g_bp_epoch == g_cmd_epoch && g_bp_layout == p->layout && g_bp_n == (int)nw && !buf_desc_list_equal(g_bp_list, cur, (int)nw))) {
-                    vkCmdPushDescriptorSetKHR(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, (uint32_t)nw, w);
-                    memcpy(g_bp_list, cur, sizeof cur[0] * (size_t)nw);
-                    g_bp_n = (int)nw; g_bp_layout = p->layout; g_bp_cmd = R.cmd; g_bp_epoch = g_cmd_epoch; g_bp_valid = 1;
-                }
-            }
-            g_b0_valid = 0;
-        }
+        if (p->push0) { if (nw) vkCmdPushDescriptorSetKHR(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, (uint32_t)nw, w); g_b0_valid = 0; }
         else if (sets[0]) {
             vkUpdateDescriptorSets(V.device, (uint32_t)nw, w, 0, NULL); vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL);
             g_b0_set = sets[0]; g_b0_dl = p->dl[0]; g_b0_layout = p->layout; g_b0_cmd = R.cmd; g_b0_epoch = g_cmd_epoch; g_b0_valid = 1;
