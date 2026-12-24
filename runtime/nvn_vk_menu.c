@@ -213,7 +213,11 @@ static void menu_vk_draw(uint32_t index) {
     vkCmdEndRendering(R.cmd);
     image_barrier(V.images[index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 <<<<<<< HEAD
+<<<<<<< HEAD
     R.pipe_bound = NULL; R.dyn_dirty = R.vi_dirty = 1; R.dyn3_dirty = 1; g_vi_valid = 0; g_b0_valid = 0; g_ib_valid = 0; g_bp_valid = 0;      /* the game's state tracking: nothing of ours stays bound for it */
+=======
+    R.pipe_bound = NULL; R.dyn_dirty = R.vi_dirty = 1; R.dyn3_dirty = 1; g_vi_valid = 0; g_b0_valid = 0;      /* the game's state tracking: nothing of ours stays bound for it */
+>>>>>>> parent of a858b7f (Deduplicate Vulkan dynamic-state-3 and index-buffer binds)
 =======
     R.pipe_bound = NULL; R.dyn_dirty = R.vi_dirty = 1; R.dyn3_dirty = 1; g_vi_valid = 0; g_b0_valid = 0;      /* the game's state tracking: nothing of ours stays bound for it */
 >>>>>>> parent of a858b7f (Deduplicate Vulkan dynamic-state-3 and index-buffer binds)

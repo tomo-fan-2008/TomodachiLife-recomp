@@ -3361,6 +3361,7 @@ static void set_dynamic_state3(int samples) {
         eq[i].srcAlphaBlendFactor = blend_factor(b[2]); eq[i].dstAlphaBlendFactor = blend_factor(b[3]); eq[i].alphaBlendOp = blend_op(b[5]);
     }
 <<<<<<< HEAD
+<<<<<<< HEAD
     v.poly = R.poly[2] == 0 ? VK_POLYGON_MODE_POINT : R.poly[2] == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     v.a2c = R.ms[1] != 0;
     v.samples = samples ? samples : 1; v.smask = R.sample_mask;
@@ -3376,6 +3377,8 @@ static void set_dynamic_state3(int samples) {
     if (D.f2.features.depthClamp) DYN3_SET(dclamp, vkCmdSetDepthClampEnableEXT(R.cmd, v.dclamp));
     g_dyn3_last = v; g_dyn3_ok = !g_vk_test;      /* (a test override is sent again every time, as in set_dynamic_state) */
 =======
+=======
+>>>>>>> parent of a858b7f (Deduplicate Vulkan dynamic-state-3 and index-buffer binds)
     vkCmdSetColorBlendEnableEXT(R.cmd, 0, n, en);
     vkCmdSetColorBlendEquationEXT(R.cmd, 0, n, eq);
     vkCmdSetColorWriteMaskEXT(R.cmd, 0, n, wm);
@@ -3383,6 +3386,9 @@ static void set_dynamic_state3(int samples) {
     vkCmdSetAlphaToCoverageEnableEXT(R.cmd, R.ms[1] != 0);
     { VkSampleMask m = R.sample_mask; vkCmdSetSampleMaskEXT(R.cmd, (VkSampleCountFlagBits)(samples ? samples : 1), &m); }
     if (D.f2.features.depthClamp) vkCmdSetDepthClampEnableEXT(R.cmd, R.depth_clamp != 0 || (g_vk_test & 2));
+<<<<<<< HEAD
+>>>>>>> parent of a858b7f (Deduplicate Vulkan dynamic-state-3 and index-buffer binds)
+=======
 >>>>>>> parent of a858b7f (Deduplicate Vulkan dynamic-state-3 and index-buffer binds)
     R.dyn3_samples = samples;
 }
