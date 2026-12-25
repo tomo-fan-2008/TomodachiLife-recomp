@@ -457,3 +457,55 @@ profiling flags, resolution scale 1.00, idle CPU ~7–12% before the run. Steady
 (draws/frame from the pacelog windows). Menus run at 59.6–60.0 fps. Against the previous capture
 (`...141621`, 36.2–39.8 @ 2,252–2,752) the matched ~2,500–2,800-draw windows improve to
 40.1–46.6 fps, consistent with the ~4% preparation cut. *(Trailing sentence in source capture was truncated.)*
+
+## 2026-12-25 -- menu-pass set-1 bind cache invalidation (correctness) + uninstrumented capture
+
+Change (commit `Update nvn_vk_menu.c`): `menu_vk_draw` ends by resetting the game's bound-state
+caches (`R.pipe_bound`, dyn/vi/dyn3 dirty flags, `g_vi_valid`, `g_b0_valid`, `g_ib_valid`)
+because the menu pass binds its own pipeline, layout, descriptor set 0, vertex/index buffers and push
+constants over the same command buffer (the present's `cmd_begin` is a no-op while the game's command
+buffer is still recording). The set-1 bind cache `g_b1_valid` was not cleared, although the file's own
+model says a set-0 bind under another layout may disturb set 1 (`nvn_vk_draw.c` clears `g_fd_cmd`
+for exactly that at a layout change, and `stencil_clear_masked` already clears `g_b1_valid`). It is
+now cleared with the others. A stale-cache hit would have skipped `vkCmdBindDescriptorSets` for set 1
+of the first game draw after a menu pass in the same command buffer. No behaviour change in the
+measured route (the epoch guard already covers a new command buffer); this closes the same-buffer window
+and makes the invalidation line complete. The menu path itself is exercised every frame of this capture
+(`stats_overlay = on` draws the stats box through the same menu pass).
+
+`game_20261225_021421.log`: clean run, exit 0 after 165 s (8,071 presented frames), pristine copy of
+the 12-23 save (`build/ud_playtest_20261225`), recorded route `play_20261225_002306.rec` replayed
+(`SSBU_PLAY`, anchor-relative), 1280x720 windowed, vsync off, resolution scale 1.00, machine idle
+(3.8-5.4% CPU before the run), no profiling flags, 0 draws skipped, 0 shader skips, 0 white flashes
+(the flash detector saw all 8,071 presented frames).
+
+Steady-state busy-island windows (start frame >= 3000, all 300-frame windows with fighters; fps avg of
+the window; draws/frame at the window's last frame line):
+
+| window | fps avg | 1% low | p99 ms | max ms | draws/frame |
+|---|---|---|---|---|---|
+| 3000..3300 | 57.5 | 27.1 | 36.89 | 41.53 | 2,570 (f3600 mark) |
+| 3300..3600 | 55.5 | 35.3 | 28.32 | 77.06 | 2,570 |
+| 3600..3900 | 55.4 | 34.7 | 28.86 | 33.41 | 2,570 |
+| 3900..4200 | 53.3 | 28.9 | 34.63 | 39.22 | 1,944 (f4200) |
+| 4200..4500 | 56.8 | 29.2 | 34.19 | 35.58 | 1,944 |
+| 4500..4800 | 57.9 | 41.5 | 24.10 | 27.26 | 3,123 (f4800) |
+| 4800..5100 | 55.5 | 17.5 | 57.03 | 171.48 | 3,123 |
+| 5100..5400 | 49.7 | 20.7 | 48.42 | 51.65 | 3,213 (f5400) |
+| 5400..5700 | 49.1 | 28.6 | 35.01 | 44.43 | 3,213 |
+| 5700..6000 | 46.1 | 18.1 | 55.33 | 95.13 | 3,427 (f6000) |
+| 6000..6300 | 49.9 | 39.2 | 25.51 | 30.45 | 3,427 |
+| 6300..6600 | 52.3 | 30.8 | 32.46 | 35.27 | 3,668 (f6600) |
+| 6600..6900 | 54.0 | 45.3 | 22.08 | 31.40 | 3,668 |
+| 6900..7200 | 58.3 | 37.7 | 26.50 | 33.61 | 3,309 (f7200) |
+| 7200..7500 | 58.8 | 45.1 | 22.16 | 29.67 | 3,309 |
+| 7500..7800 | 52.4 | 14.8 | 67.61 | 143.14 | 2,945 (f7800) |
+
+Summary for the README row: **46.1-58.8 fps at 1,944-3,668 draws/frame**; worst window 46.1 fps at
+3,427 draws/frame; four windows hold single stutters up to 171 ms (77 / 171 / 95 / 143 ms maxes, worst
+steady p99 67.61 ms), 1% lows 14.8-45.3 fps. Menus: 60.0 fps at 10 draws/frame (frames 600..900).
+Caveats: the four >60 ms single frames are one-frame hitches, not sustained; the route is a recorded
+hand-played island tour (replayed), so the camera work differs from the 2026-12-19 scripted alternating
+pan and the two captures are comparable per-draw, not per-window; `latency = lowest` and
+`stats_overlay = on` were set as found on this machine. The previous 2026-12-19 row's numbers stand
+in git history; this row replaces them per the playtest rule (update the measured renderer's row only).

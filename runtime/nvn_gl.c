@@ -10976,6 +10976,16 @@ void nvn_front_counter_report(int type, uint64_t addr) {
 void nvn_front_report_value(uint32_t value, uint64_t addr) { if (addr) { uint64_t d[2] = {value, gpu_ts()}; memcpy(P(addr), d, 16); } }
 int nvn_front_render_off(int mode1, uint64_t addr) {          /* mode1: the conditional mode + 1, addr: two 16-byte counters */
     int eq = addr && cond_equal(addr);
+    {   /* TEST ONLY: TOMO_CONDLOG=<from frame>:<count>, as the OpenGL path's OP_RENDER_ENABLE: the conditional the
+         * Vulkan back end asks about, with the slot's two words (the draw index is the OpenGL replay's counter). */
+        static long long from = -2; static int left;
+        if (from == -2) { const char *e = getenv("TOMO_CONDLOG"); from = -1; if (e) { from = atoll(e); left = strchr(e, ':') ? atoi(strchr(e, ':') + 1) : 400; } }
+        if (addr && from >= 0 && (long long)g_st.frames + 1 >= from && left > 0) { left--;
+            int mem_eq = rd64(addr) == rd64(addr + 16);
+            printf("condexec: frame %lld draw %d mode %d at %llx: %llx | %llx mem_eq %d forced %d -> %s\n",
+                   (long long)g_st.frames + 1, g_frame_draw_index, (int)mode1 - 1, (unsigned long long)addr,
+                   (unsigned long long)rd64(addr), (unsigned long long)rd64(addr + 16), mem_eq, eq && !mem_eq,
+                   (mode1 == 1 ? !eq : eq) ? "OFF" : "on"); } }
     return mode1 == 1 ? !eq : eq;
 }
 /* V1 session 5: compute outputs of the two back ends compared OFFLINE (tests/vk5_ccmp.py). SSBU_COMPUTE_CMP=<folder>: every

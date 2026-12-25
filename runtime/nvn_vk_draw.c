@@ -2885,8 +2885,13 @@ static int depth_copy_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("SSBU_VK_DEPTHCOPY");
-        on = e && e[0] ? atoi(e) != 0 : V.props.vendorID == 0x1002;
-        printf("nvn_vk: depth targets sampled while bound: %s (%s)\n", on ? "a copy is sampled" : "sampled in place (GENERAL layout)", e && e[0] ? "SSBU_VK_DEPTHCOPY" : on ? "AMD: the default there" : "the default");
+        /* 2026-12-25: ON everywhere (was AMD only). The soft-shadow / fog / particle passes sample the depth target
+         * they write; an in-place GENERAL-layout read is the driver's business and AMD's shimmered (the original
+         * 2026-10-21 fix, retaken per draw by issues #29/#34). The same shadow-flicker symptom class is reported on
+         * other vendors, and a driver-timing-dependent read is no more defined there than it was on AMD; the copy
+         * path is the defined semantics. SSBU_VK_DEPTHCOPY=0: sampled in place, as before. */
+        on = e && e[0] ? atoi(e) != 0 : 1;
+        printf("nvn_vk: depth targets sampled while bound: %s (%s)\n", on ? "a copy is sampled" : "sampled in place (GENERAL layout)", e && e[0] ? "SSBU_VK_DEPTHCOPY" : "the default");
     }
     return on;
 }
@@ -2903,8 +2908,15 @@ static int g_ccopy = -1, g_cc_used;
 static int colour_copy_on(void) {
     if (g_ccopy < 0) {
         const char *e = getenv("SSBU_VK_COLORCOPY");
-        g_ccopy = e && e[0] ? atoi(e) != 0 : V.props.vendorID == 0x8086;
-        printf("nvn_vk: colour targets sampled while bound: %s (%s)\n", g_ccopy ? "a copy is sampled" : "sampled in place (GENERAL layout)", e && e[0] ? "SSBU_VK_COLORCOPY" : g_ccopy ? "Intel: the default there" : "the default");
+        /* 2026-12-25: ON everywhere (was Intel only). The glow / light chains sample the colour target they write
+         * (the flashlight scene: a 128x128 chain drawn through 15 levels, each level sampling the bound texture; the
+         * composite reads the screen-class target). An in-place GENERAL-layout read is the driver's business and did
+         * not hold a steady value frame to frame on NVIDIA or AMD: the captured flicker of 2026-12-25 (frames
+         * f2813/f2814/f2817 of the watched replay) is a small-amplitude intensity shift of the whole lit area, and
+         * AMD reported the same class (issue #2, Steam Deck). Intel already took the copy (issue #41's speckles).
+         * SSBU_VK_COLORCOPY=0: sampled in place, as before. */
+        g_ccopy = e && e[0] ? atoi(e) != 0 : 1;
+        printf("nvn_vk: colour targets sampled while bound: %s (%s)\n", g_ccopy ? "a copy is sampled" : "sampled in place (GENERAL layout)", e && e[0] ? "SSBU_VK_COLORCOPY" : "the default");
     }
     return g_ccopy;
 }
