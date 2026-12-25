@@ -509,3 +509,44 @@ hand-played island tour (replayed), so the camera work differs from the 2026-12-
 pan and the two captures are comparable per-draw, not per-window; `latency = lowest` and
 `stats_overlay = on` were set as found on this machine. The previous 2026-12-19 row's numbers stand
 in git history; this row replaces them per the playtest rule (update the measured renderer's row only).
+
+### 2026-12-25 (session note): the sampled-while-bound copy hypothesis tested and rejected
+
+Two experiments, both captured on the recorded island route (RTX 3070, 1280x720, scale 1.00):
+
+1. `SSBU_VK_COLORCOPY`/`SSBU_VK_DEPTHCOPY` defaulted ON for every vendor (commit f4f8a77): the player's
+   flicker PERSISTED (F12 capture at frame 2487, `game_20261225_035015.log`: burst f2487..f2494 with the
+   same small-amplitude whole-area shifts as the pre-change capture f2810..f2817 of `game_20261225_021421.log`),
+   and the busy-island windows fell from ~50-58 fps (pre-change, same route) to 27.3: every copy retake ends
+   the pass (the target is attached), and the retakes were per feedback draw.
+2. The retake rewritten to be write-precise (a draw that CAN write depth/stencil/colour stales the copy at
+   the end of its own draw_prepare; read-only feedback runs share one copy per binding): flicker still
+   present, fps still ~27 in the same window. The copy cost is structural (pass end + barriers per retake),
+   not per-draw retake count.
+
+Both defaults are back to their vendor gates (AMD depth, Intel colour; `=1` forces a copy). The
+write-precise invalidation stays: it is strictly cheaper and more complete than the per-draw retake it
+replaced and than the old colour-only `!g_cc_used` sweep (which missed a copy-using writer).
+
+What the session did establish, with captures:
+
+- The lazy conditional clears rotate their slots every 3rd frame exactly (TOMO_CONDLOG on Vulkan, 88 slots,
+  `game_20261225_031251.log`): that mechanism is stream-faithful, not the flicker.
+- No draw is ever skipped by the renderer on the island (draw-tagged frames 1803..1813: all ok=1; the only
+  ok=0 draws in any capture were the shutdown's, frame 2007 of `game_20261225_033440.log`); statistics
+  counters are never used for culling (only TIMESTAMP_TOP), and no texture resolves fall to dummy views.
+  `shader_wait = hold` throughout.
+- The glow/light chain (program family #5388: a 128x128 target drawn through 15 levels, each draw sampling
+  the bound texture) is on screen when the player sees the flicker, but making its reads well-defined did not
+  stop it - so the fault is not the feedback read itself.
+- Three free-play F12 bursts (`game_20261225_032953.log`) caught whole-frame picture changes (90-99% of
+  pixels, runs of up to 12 mutually-incoherent frames) - a different class from the small-amplitude shimmer:
+  these look like the presented picture changing generation entirely (video/transition content or a
+  render-target generation mix-up), and they are the strongest lead for the disappearing-objects reports.
+
+The remaining suspect for the three-level shadow/glow flicker (matching the repo's own description in
+DEVELOPMENT.md, issues #29/#34: ""the soft shadow under each Mii has exactly three levels, one per frame of a
+three-frame cycle"") is the render-target GENERATION bookkeeping - the alias/rt_tick/alias_pull system that
+decides which generation a texture object over shared memory holds when the game rotates its targets on a
+three-frame cycle. That system is correct in stream order but its ""newest picture"" rule
+(nvn_front_alias_newest) is exactly where an off-by-one generation would produce a three-level cycle.

@@ -2885,12 +2885,10 @@ static int depth_copy_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("SSBU_VK_DEPTHCOPY");
-        /* 2026-12-25: ON everywhere (was AMD only). The soft-shadow / fog / particle passes sample the depth target
-         * they write; an in-place GENERAL-layout read is the driver's business and AMD's shimmered (the original
-         * 2026-10-21 fix, retaken per draw by issues #29/#34). The same shadow-flicker symptom class is reported on
-         * other vendors, and a driver-timing-dependent read is no more defined there than it was on AMD; the copy
-         * path is the defined semantics. SSBU_VK_DEPTHCOPY=0: sampled in place, as before. */
-        on = e && e[0] ? atoi(e) != 0 : 1;
+        /* 2026-12-25: tried ON everywhere for the reported shadow flicker (issues #2/#29/#34) - NOT the cause: the
+         * flicker persisted in a same-route capture (F12 at frame 2487, game_20261225_035015.log) while the island
+         * windows fell from ~50-58 fps to 27.3 (each retake ends the pass). Back to AMD, as 2026-10-21; =1 forces it. */
+        on = e && e[0] ? atoi(e) != 0 : V.props.vendorID == 0x1002;
         printf("nvn_vk: depth targets sampled while bound: %s (%s)\n", on ? "a copy is sampled" : "sampled in place (GENERAL layout)", e && e[0] ? "SSBU_VK_DEPTHCOPY" : "the default");
     }
     return on;
@@ -2908,14 +2906,10 @@ static int g_ccopy = -1, g_cc_used;
 static int colour_copy_on(void) {
     if (g_ccopy < 0) {
         const char *e = getenv("SSBU_VK_COLORCOPY");
-        /* 2026-12-25: ON everywhere (was Intel only). The glow / light chains sample the colour target they write
-         * (the flashlight scene: a 128x128 chain drawn through 15 levels, each level sampling the bound texture; the
-         * composite reads the screen-class target). An in-place GENERAL-layout read is the driver's business and did
-         * not hold a steady value frame to frame on NVIDIA or AMD: the captured flicker of 2026-12-25 (frames
-         * f2813/f2814/f2817 of the watched replay) is a small-amplitude intensity shift of the whole lit area, and
-         * AMD reported the same class (issue #2, Steam Deck). Intel already took the copy (issue #41's speckles).
-         * SSBU_VK_COLORCOPY=0: sampled in place, as before. */
-        g_ccopy = e && e[0] ? atoi(e) != 0 : 1;
+        /* 2026-12-25: tried ON everywhere for the reported glow/shadow flicker (issues #2/#29/#34) - NOT the cause:
+         * the flicker persisted in a same-route capture (F12 at frame 2487, game_20261225_035015.log) and the island
+         * windows fell from ~50-58 fps to 27.3. Back to Intel, as issue #41; =1 forces it. */
+        g_ccopy = e && e[0] ? atoi(e) != 0 : V.props.vendorID == 0x8086;
         printf("nvn_vk: colour targets sampled while bound: %s (%s)\n", g_ccopy ? "a copy is sampled" : "sampled in place (GENERAL layout)", e && e[0] ? "SSBU_VK_COLORCOPY" : "the default");
     }
     return g_ccopy;
@@ -3209,11 +3203,15 @@ static void resolve_sampler(int s, VStage *v, int i) {
                  ((dim == DIM_CUBE || dim == DIM_CUBEA) && (have == DIM_2DA) && e.nlay >= 6 && vt->w == vt->h);
         int blvl = bound_colour_level(t);          /* the level this texture is bound at as colour (-1: not bound): issue #41 */
         if (ok && vt->samples == 1 && attached && R.depth.tex == t && vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT && !vt->is3d && have_targets_live() && depth_copy_on()) {
-            vt->shadow_ok = 0;               /* retaken for every such draw, as the colour copy below (issues #29/#34: a feedback draw may write depth it sampled; a once-per-binding copy then goes stale and flickers) */
+            /* 2026-12-25 (issues #29/#34): the copy is retaken only when it can be stale - a draw that CAN write the
+             * depth or the stencil invalidates at the end of its own draw_prepare (the block after the resolve), so
+             * this once-per-stale retake replaces the retake-before-every-such-draw that ended the pass dozens of
+             * times a frame on the island (the write that staled the copy still costs the next reader a retake). */
             VTex *sh = depth_shadow(vt);              /* (AMD render bugs) the copy, not the bound image */
             { VView *vv = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0; if (g_dprof > 0) g_res_out_shadow++;
         } else if (ok && vt->samples == 1 && attached && vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !vt->is3d && have_targets_live() && colour_copy_on() && blvl >= e.lvl0 && blvl < e.lvl0 + e.nlvl) {
-            vt->shadow_ok = 0;               /* retaken for every such draw (issue #41): a multi-target feedback draw may write new texels into the target it sampled */
+            /* as the depth branch above (issue #41): a multi-target feedback draw that CAN write the colour target
+             * stales the copy for the next reader at the end of this draw_prepare */
             VTex *sh = depth_shadow(vt);
             g_cc_used = 1;
             { VView *vv = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].view = vv->view; g_dtex[g_ndtex].id = vv->id; } g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0; if (g_dprof > 0) g_res_out_shadow++;
@@ -4810,8 +4808,21 @@ static int draw_prepare(unsigned prim) {
     resolve_stage(0, vs);
     if (fs) resolve_stage(1, fs);
     DPP_ADD(DPP_TEXT_RES);
-    if (g_ccopy > 0) {                             /* (colour_copy_on) this draw may write what the next one reads */
-        if (!g_cc_used) for (int k = 0; k < R.ncol; k++) if (R.col[k].tex && R.col[k].tex->vk) ((VTex *)R.col[k].tex->vk)->shadow_ok = 0;
+    {   /* 2026-12-25 (issues #29/#34, #41): a draw that CAN write an attached target stales its sampled-while-bound copy
+         * HERE, after the resolve (so this draw's own fresh copy stays valid for this draw; its write costs the NEXT
+         * reader a retake). Depth: test + write enabled, or a stencil write. Colour: any channel of the attachment.
+         * This replaces both the retake-before-every-feedback-draw (which ended the pass for each one, dozens of times
+         * a frame on the island) and the colour-only !g_cc_used sweep (which missed a copy-using writer, relying on the
+         * per-draw retake). g_cc_used stays as bookkeeping of a colour-copy use in this draw. */
+        if (R.depth.tex && R.depth.tex->vk) {
+            VTex *dvt = (VTex *)R.depth.tex->vk;
+            if (dvt->shadow && (((R.ds & 3) == 3) || (((R.ds >> 2) & 1) && (R.swmask[0] | R.swmask[1])))) dvt->shadow_ok = 0;
+        }
+        for (int k = 0; k < R.ncol; k++)
+            if (R.col[k].tex && R.col[k].tex->vk && ((R.chanmask >> (k * 4)) & 15)) {
+                VTex *cvt = (VTex *)R.col[k].tex->vk;
+                if (cvt->shadow) cvt->shadow_ok = 0;
+            }
         g_cc_used = 0;
     }
     if (g_dprof > 0) g_tex_post_t += tk() - texr1;
