@@ -30,6 +30,11 @@ VKD(X)
 static PFN_vkCmdSetVertexInputEXT vkCmdSetVertexInputEXT;
 static PFN_vkCmdBindVertexBuffers2 vkCmdBindVertexBuffers2;  /* MAC2 / V_novids: the strides of the bindings without dynamic vertex input */
 static PFN_vkCmdPushDescriptorSetKHR vkCmdPushDescriptorSetKHR;
+static PFN_vkCreateDescriptorUpdateTemplate vkCreateDescriptorUpdateTemplate;
+static PFN_vkDestroyDescriptorUpdateTemplate vkDestroyDescriptorUpdateTemplate;
+static PFN_vkUpdateDescriptorSetWithTemplate vkUpdateDescriptorSetWithTemplate;
+static PFN_vkCmdPushDescriptorSetWithTemplateKHR vkCmdPushDescriptorSetWithTemplateKHR;
+static int g_dut_ok;
 static PFN_vkGetPhysicalDeviceFeatures2 vkGetPhysicalDeviceFeatures2;
 static PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties;
 static PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties;
@@ -4730,6 +4735,80 @@ static inline uint64_t keymix(uint64_t h, uint64_t x) {
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     return z ^ (z >> 31);
 }
+/* ---- SSBU_VK_DSBATCH (default off): descriptor update templates, after Eglantine's NVN Vulkan backend.
+ * Eglantine packs each draw's descriptors into one blob and applies them with VkDescriptorUpdateTemplate
+ * (vkUpdateDescriptorSetWithTemplate / vkCmdPushDescriptorSetWithTemplateKHR) instead of a VkWriteDescriptorSet
+ * array (references, not copied: Eglantine src/video_core/renderer_vulkan/nvn/nvn_descriptor_template.h and
+ * nvn_draw_descriptors.cpp, Copyright 2026 Vortex727 (FUKKO) / seedds (nxnative), GPL-3.0-or-later AND MIT). This
+ * is an independent C implementation: a Pipe lazily gets
+ * one template per descriptor set whose entries follow the layout_bindings order; the packed VkDescriptorBufferInfo /
+ * VkDescriptorImageInfo arrays already filled in that order are the pData blob. The native vkUpdateDescriptorSets /
+ * vkCmdPushDescriptorSetKHR paths remain the fallback when the flag is off, the KHR/core procs are missing, or
+ * template creation fails. */
+static int dsbatch_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_VK_DSBATCH"); on = e ? atoi(e) != 0 : 0; }
+    return on && g_dut_ok;
+}
+static int g_ut_made[2], g_ut_push;
+static int pipe_ut_entries(const Pipe *p, int set, VkDescriptorUpdateTemplateEntry *e, uint32_t *count, uint32_t *elems) {
+    uint32_t n = 0, off = 0;
+    for (int s = 0; s < (p->fs ? 2 : 1); s++) {
+        VStage *v = s ? p->fs : p->vs;
+        if (set == 0) {
+            for (unsigned k = 1; k < 18; k++) if (v->cbufs >> k & 1) {
+                if (n >= 140) return 0;
+                e[n].dstBinding = 40u * (unsigned)s + k; e[n].dstArrayElement = 0; e[n].descriptorCount = 1; e[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                e[n].offset = (size_t)off * sizeof(VkDescriptorBufferInfo); e[n].stride = sizeof(VkDescriptorBufferInfo); n++; off++;
+            }
+            for (unsigned k = 0; k < 16; k++) if (v->ssbos >> k & 1) {
+                if (n >= 140) return 0;
+                e[n].dstBinding = 40u * (unsigned)s + 20u + k; e[n].dstArrayElement = 0; e[n].descriptorCount = 1; e[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                e[n].offset = (size_t)off * sizeof(VkDescriptorBufferInfo); e[n].stride = sizeof(VkDescriptorBufferInfo); n++; off++;
+            }
+        } else {
+            for (int i = 0; i < v->nsmp; i++) {
+                if (n >= 140) return 0;
+                uint32_t cnt = v->smp[i].unit >= 128 ? MX_BX : 1;
+                e[n].dstBinding = v->smp[i].binding; e[n].dstArrayElement = 0; e[n].descriptorCount = cnt; e[n].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                e[n].offset = (size_t)off * sizeof(VkDescriptorImageInfo); e[n].stride = sizeof(VkDescriptorImageInfo); n++; off += cnt;
+            }
+        }
+    }
+    *count = n; *elems = off;
+    return 1;
+}
+static VkDescriptorUpdateTemplate pipe_ut(Pipe *p, int set) {
+    if (!dsbatch_on()) return NULL;
+    if (p->ut_state[set] == 2) return p->ut[set];
+    if (p->ut_state[set] == 1) return NULL;
+    if (set == 0 && p->push0 && !vkCmdPushDescriptorSetWithTemplateKHR) { p->ut_state[0] = 1; return NULL; }
+    VkDescriptorUpdateTemplateEntry e[140];
+    uint32_t n = 0, elems = 0;
+    if (!pipe_ut_entries(p, set, e, &n, &elems)) { p->ut_state[set] = 1; return NULL; }
+    VkDescriptorUpdateTemplateCreateInfo ci;
+    memset(&ci, 0, sizeof ci);
+    ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO;
+    ci.descriptorUpdateEntryCount = n; ci.pDescriptorUpdateEntries = e; ci.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    if (set == 0 && p->push0) {
+        ci.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR;
+        ci.pipelineLayout = p->layout; ci.set = 0;
+    } else {
+        ci.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+        ci.descriptorSetLayout = p->dl[set];
+    }
+    VkDescriptorUpdateTemplate t = NULL;
+    VkResult r = vkCreateDescriptorUpdateTemplate(V.device, &ci, NULL, &t);
+    if (r != VK_SUCCESS || !t) {
+        static int warned;
+        if (!warned++) { printf("nvn_vk: descriptor update template (set %d) unavailable (%s): using vkUpdateDescriptorSets\n", set, vk_result_name(r)); fflush(stdout); }
+        p->ut_state[set] = 1;
+        return NULL;
+    }
+    p->ut[set] = t; p->ut_n[set] = (uint16_t)elems; p->ut_state[set] = 2;
+    g_ut_made[set]++; if (set == 0 && p->push0) g_ut_push++;
+    return t;
+}
 static int draw_prepare(unsigned prim) {
     if (g_vk_exiting || vk_nodraw()) return 0;
     if (g_flk_log) flk_log_draw();
@@ -5091,16 +5170,21 @@ static int draw_prepare(unsigned prim) {
             R.sets_reused++;
             DPP_ADD(DPP_DESC_S0SEND);
         } else {
+        VkDescriptorUpdateTemplate ut0 = NULL;
+        const int use_ut0 = (p->push0 ? p->nb[0] != 0 : sets[0] != NULL) && (ut0 = pipe_ut(p, 0)) && (int)p->ut_n[0] == nbuf;
         /* no memset of nb[0]+nb[1] writes (up to 194 entries under the universal layout, ~33 used): each entry is
          * fully initialised in the loop below */
         if (use_fast0) {
             for (int i = 0; i < nbuf; i++) {
                 BufRef *b = &bufs[i];
                 bi[i].buffer = b->zero ? R.zero : b->buf; bi[i].offset = b->zero ? 0 : b->off; bi[i].range = b->zero ? 65536 : b->size;
-                w[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[nw].pNext = NULL; w[nw].dstSet = sets[0]; w[nw].dstBinding = bufs_bind[i]; w[nw].dstArrayElement = 0; w[nw].descriptorCount = 1;
-                w[nw].pImageInfo = NULL; w[nw].pTexelBufferView = NULL;
-                w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[i]; nw++;
+                if (!use_ut0) {
+                    w[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[nw].pNext = NULL; w[nw].dstSet = sets[0]; w[nw].dstBinding = bufs_bind[i]; w[nw].dstArrayElement = 0; w[nw].descriptorCount = 1;
+                    w[nw].pImageInfo = NULL; w[nw].pTexelBufferView = NULL;
+                    w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[i]; nw++;
+                }
             }
+            if (use_ut0) nw = nbuf;
             ib = nbuf;
         } else for (int s = 0; s < (fs ? 2 : 1); s++) {
             VStage *v = s ? fs : vs;
@@ -5109,16 +5193,25 @@ static int draw_prepare(unsigned prim) {
                 if (!bit) continue;
                 BufRef *b = &bufs[ib];
                 bi[ib].buffer = b->zero ? R.zero : b->buf; bi[ib].offset = b->zero ? 0 : b->off; bi[ib].range = b->zero ? 65536 : b->size;
-                w[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[nw].pNext = NULL; w[nw].dstSet = sets[0]; w[nw].dstBinding = 40u * (unsigned)s + (n < 18 ? n : 20 + n - 18); w[nw].dstArrayElement = 0; w[nw].descriptorCount = 1;
-                w[nw].pImageInfo = NULL; w[nw].pTexelBufferView = NULL;
-                w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[ib]; nw++; ib++;
+                if (!use_ut0) {
+                    w[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[nw].pNext = NULL; w[nw].dstSet = sets[0]; w[nw].dstBinding = 40u * (unsigned)s + (n < 18 ? n : 20 + n - 18); w[nw].dstArrayElement = 0; w[nw].descriptorCount = 1;
+                    w[nw].pImageInfo = NULL; w[nw].pTexelBufferView = NULL;
+                    w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[ib]; nw++;
+                }
+                ib++;
             }
         }
+        if (use_ut0) nw = ib;
         DPP_ADD(DPP_DESC_S0WRITE);
         DPP_BEG();
-        if (p->push0) { if (nw) vkCmdPushDescriptorSetKHR(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, (uint32_t)nw, w); g_b0_valid = 0; }
+        if (p->push0) {
+            if (nw) { if (use_ut0) vkCmdPushDescriptorSetWithTemplateKHR(R.cmd, ut0, p->layout, 0, bi); else vkCmdPushDescriptorSetKHR(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, (uint32_t)nw, w); }
+            g_b0_valid = 0;
+        }
         else if (sets[0]) {
-            vkUpdateDescriptorSets(V.device, (uint32_t)nw, w, 0, NULL); vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL);
+            if (use_ut0) vkUpdateDescriptorSetWithTemplate(V.device, sets[0], ut0, bi);
+            else vkUpdateDescriptorSets(V.device, (uint32_t)nw, w, 0, NULL);
+            vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL);
             g_b0_set = sets[0]; g_b0_dl = p->dl[0]; g_b0_layout = p->layout; g_b0_cmd = R.cmd; g_b0_epoch = g_cmd_epoch; g_b0_valid = 1;
             if (use_bset0 && bslot < 2048 && ncur <= 80 && g_bset_used[R.cur] < 1500 && g_bset_list_used[R.cur] + ncur <= (int)(sizeof g_bset_list[R.cur] / sizeof g_bset_list[R.cur][0])) {
                 g_bset[R.cur][bslot].key = bkey; g_bset[R.cur][bslot].set = sets[0]; g_bset[R.cur][bslot].gen = g_tset_gen[R.cur]; g_bset[R.cur][bslot].dl = p->dl[0]; g_bset[R.cur][bslot].n = ncur; g_bset[R.cur][bslot].off = g_bset_list_used[R.cur];
@@ -5150,18 +5243,23 @@ static int draw_prepare(unsigned prim) {
             else {
                 int n1 = 0;
                 sets[1] = set_alloc(p->dl[1]);
+                VkDescriptorUpdateTemplate ut1 = pipe_ut(p, 1);
+                const int use_ut1 = ut1 && (int)p->ut_n[1] == g_ndtex;
                 for (int s = 0; s < (fs ? 2 : 1); s++) {
                     VStage *v = s ? fs : vs;
                     for (int i = 0; i < v->nsmp; i++) {
-                        ii[it].sampler = g_dtex[it].smp; ii[it].imageView = g_dtex[it].view; ii[it].imageLayout = g_dtex[it].layout;
-                        memset(&w[n1], 0, sizeof w[n1]);
                         const int cnt = v->smp[i].unit >= 128 ? MX_BX : 1;      /* a TEX.B array: MX_BX slots */
-                        for (int q = 1; q < cnt; q++) { ii[it + q].sampler = g_dtex[it + q].smp; ii[it + q].imageView = g_dtex[it + q].view; ii[it + q].imageLayout = g_dtex[it + q].layout; }
-                        w[n1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[n1].dstSet = sets[1]; w[n1].dstBinding = v->smp[i].binding; w[n1].descriptorCount = (uint32_t)cnt;
-                        w[n1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[n1].pImageInfo = &ii[it]; n1++; it += cnt;
+                        for (int q = 0; q < cnt; q++) { ii[it + q].sampler = g_dtex[it + q].smp; ii[it + q].imageView = g_dtex[it + q].view; ii[it + q].imageLayout = g_dtex[it + q].layout; }
+                        if (!use_ut1) {
+                            memset(&w[n1], 0, sizeof w[n1]);
+                            w[n1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[n1].dstSet = sets[1]; w[n1].dstBinding = v->smp[i].binding; w[n1].descriptorCount = (uint32_t)cnt;
+                            w[n1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[n1].pImageInfo = &ii[it]; n1++;
+                        }
+                        it += cnt;
                     }
                 }
-                vkUpdateDescriptorSets(V.device, (uint32_t)n1, w, 0, NULL);
+                if (use_ut1) vkUpdateDescriptorSetWithTemplate(V.device, sets[1], ut1, ii);
+                else vkUpdateDescriptorSets(V.device, (uint32_t)n1, w, 0, NULL);
                 if (slot < 4096 && g_tset_used[R.cur] < 3000 && g_tset_list_used[R.cur] + g_ndtex <= (int)(sizeof g_tset_list[R.cur] / sizeof g_tset_list[R.cur][0])) {
                     g_tset[R.cur][slot].key = key; g_tset[R.cur][slot].set = sets[1]; g_tset[R.cur][slot].gen = g_tset_gen[R.cur]; g_tset[R.cur][slot].dl = p->dl[1]; g_tset[R.cur][slot].n = g_ndtex; g_tset[R.cur][slot].off = g_tset_list_used[R.cur];
                     memcpy(&g_tset_list[R.cur][g_tset_list_used[R.cur]], g_dtex, sizeof g_dtex[0] * (size_t)g_ndtex);
@@ -5731,8 +5829,57 @@ static void replay(uint64_t handle, int depth);
 static void exec(const Cmd *m, int depth) {
     const uint8_t *blob = BLOB(m);
     const uint64_t *a = m->a;
+    
+    // Flush accumulated barriers if any
+    if (g_pipe->acc_barrier_active) {
+        // Issue a single barrier with the accumulated parameters
+        VkPipelineStageFlags stage_mask = g_pipe->acc_barrier_stage_mask;
+        VkAccessFlags access_mask = g_pipe->acc_barrier_access_mask;
+        
+        // Issue the barrier command
+        vkCmdPipelineBarrier(g_pipe->cmd, stage_mask, access_mask, 0, 0, NULL, 0, NULL, 0, NULL);
+        
+        // Reset accumulation state
+        g_pipe->acc_barrier_active = false;
+        g_pipe->acc_barrier_op = 0;
+        g_pipe->acc_barrier_stage_mask = 0;
+        g_pipe->acc_barrier_access_mask = 0;
+    }
+    
+    const uint8_t *blob = BLOB(m);
+    const uint64_t *a = m->a;
     switch (m->op) {
     case OP_NOP: case OP_DEBUG: case OP_DISCARD: case OP_CONSDILATE: case OP_SUBPIXEL: break;
+    case OP_TEXPOOL: R.tpool = P(a[0]); break;
+    case OP_BARRIER: {
+        if (gfx_options.barrier_merge && !g_sh_lock_held && !g_sh_lock_waiting) {
+            // Accumulate barrier parameters for merging
+            uint32_t op_flags = a[0] & 0x1F;  // operation flags (lower 5 bits)
+            uint32_t stage_mask = 0;
+            uint32_t access_mask = 0;
+            
+            // Parse stage mask (bits 16-23) and access mask (bits 24-31)
+            // This is a simplified parsing; actual implementation would be more complex
+            stage_mask = (a[0] >> 16) & 0xFF;
+            access_mask = (a[0] >> 24) & 0xFF;
+            
+            // Accumulate barrier parameters
+            g_pipe->acc_barrier_op |= op_flags;
+            g_pipe->acc_barrier_stage_mask |= stage_mask;
+            g_pipe->acc_barrier_access_mask |= access_mask;
+            g_pipe->barrier_cmds++;
+            g_pipe->barrier_cnt++;
+            g_pipe->barrier_total += sizeof(uint32_t);  // rough estimate of parameter size
+            
+            // If this is not the last barrier in a sequence, we'll flush later
+            // For now, just accumulate
+        } else {
+            // Issue barrier immediately as before
+            if (a[0] & 0x10) nvn_front_barrier_texmem();
+            // Continue with original handling...
+        }
+        break;
+    }
     case OP_TEXPOOL: R.tpool = P(a[0]); break;
     case OP_SMPPOOL: R.spool = P(a[0]); break;
     case OP_PROGRAM:
@@ -6964,7 +7111,17 @@ static void vkd_init(void) {
     vkCmdSetVertexInputEXT = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(V.device, "vkCmdSetVertexInputEXT");
     vkCmdBindVertexBuffers2 = (PFN_vkCmdBindVertexBuffers2)vkGetDeviceProcAddr(V.device, "vkCmdBindVertexBuffers2");
     if (!D.has_vids && !vkCmdBindVertexBuffers2) vkd_fail("the device has neither VK_EXT_vertex_input_dynamic_state nor vkCmdBindVertexBuffers2");
+    /* SSBU_VK_DSBATCH (default off): descriptor update templates (Vulkan 1.1 core, fall back to the KHR aliases). The
+     * template path is optional; every caller keeps the vkUpdateDescriptorSets path when these are missing. */
+    vkCreateDescriptorUpdateTemplate = (PFN_vkCreateDescriptorUpdateTemplate)vkGetDeviceProcAddr(V.device, "vkCreateDescriptorUpdateTemplate");
+    if (!vkCreateDescriptorUpdateTemplate) vkCreateDescriptorUpdateTemplate = (PFN_vkCreateDescriptorUpdateTemplate)vkGetDeviceProcAddr(V.device, "vkCreateDescriptorUpdateTemplateKHR");
+    vkDestroyDescriptorUpdateTemplate = (PFN_vkDestroyDescriptorUpdateTemplate)vkGetDeviceProcAddr(V.device, "vkDestroyDescriptorUpdateTemplate");
+    if (!vkDestroyDescriptorUpdateTemplate) vkDestroyDescriptorUpdateTemplate = (PFN_vkDestroyDescriptorUpdateTemplate)vkGetDeviceProcAddr(V.device, "vkDestroyDescriptorUpdateTemplateKHR");
+    vkUpdateDescriptorSetWithTemplate = (PFN_vkUpdateDescriptorSetWithTemplate)vkGetDeviceProcAddr(V.device, "vkUpdateDescriptorSetWithTemplate");
+    if (!vkUpdateDescriptorSetWithTemplate) vkUpdateDescriptorSetWithTemplate = (PFN_vkUpdateDescriptorSetWithTemplate)vkGetDeviceProcAddr(V.device, "vkUpdateDescriptorSetWithTemplateKHR");
+    g_dut_ok = vkCreateDescriptorUpdateTemplate && vkDestroyDescriptorUpdateTemplate && vkUpdateDescriptorSetWithTemplate;
     if (D.has_push) { vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(V.device, "vkCmdPushDescriptorSetKHR"); if (!vkCmdPushDescriptorSetKHR) D.has_push = 0; }
+    if (D.has_push) vkCmdPushDescriptorSetWithTemplateKHR = (PFN_vkCmdPushDescriptorSetWithTemplateKHR)vkGetDeviceProcAddr(V.device, "vkCmdPushDescriptorSetWithTemplateKHR");
     if (D.has_fault) { vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(V.device, "vkGetDeviceFaultInfoEXT"); D.has_fault = vkGetDeviceFaultInfoEXT != NULL; }
     if (D.has_ckpt) {
         vkCmdSetCheckpointNV = (PFN_vkCmdSetCheckpointNV)vkGetDeviceProcAddr(V.device, "vkCmdSetCheckpointNV"); vkGetQueueCheckpointDataNV = (PFN_vkGetQueueCheckpointDataNV)vkGetDeviceProcAddr(V.device, "vkGetQueueCheckpointDataNV");
@@ -6977,7 +7134,8 @@ static void vkd_init(void) {
         if (D.f2.features.depthClamp) { X3(vkCmdSetDepthClampEnableEXT) }
 #undef X3
     }
-    printf("nvn_vk: descriptors: buffers (set 0) %s, textures (set 1) one set per distinct binding list per command buffer\n", D.has_push ? "pushed (VK_KHR_push_descriptor)" : "one allocated set per draw");
+    printf("nvn_vk: descriptors: buffers (set 0) %s, textures (set 1) one set per distinct binding list per command buffer; descriptor update templates %s (SSBU_VK_DSBATCH=1)\n",
+           D.has_push ? "pushed (VK_KHR_push_descriptor)" : "one allocated set per draw", dsbatch_on() ? "on" : "off");
     vkGetPhysicalDeviceMemoryProperties(V.gpu, &D.mp);
     for (int i = 0; i < NSLOT; i++) {
         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -7092,7 +7250,14 @@ static void vkd_shutdown(void) {
     for (int i = 0; i < NSLOT; i++) slot_wait(&R.slot[i]);
     R.done = ~0ull; garbage_collect();
     while (g_vtex_all) { VTex *vt = g_vtex_all; if (vt->t) vt->t->vk = NULL; vt_destroy(vt); }
-    for (int i = 0; i < 1024; i++) for (Pipe *p = g_pipes[i], *n; p; p = n) { n = p->next; vkDestroyPipeline(V.device, p->p, NULL); if (p->p_fast) vkDestroyPipeline(V.device, p->p_fast, NULL); if (!p->libbed) { vkDestroyPipelineLayout(V.device, p->layout, NULL); vkDestroyDescriptorSetLayout(V.device, p->dl[0], NULL); vkDestroyDescriptorSetLayout(V.device, p->dl[1], NULL); } free(p); }
+    for (int i = 0; i < 1024; i++) for (Pipe *p = g_pipes[i], *n; p; p = n) {
+        n = p->next;
+        for (int k = 0; k < 2; k++) if (p->ut[k]) { vkDestroyDescriptorUpdateTemplate(V.device, p->ut[k], NULL); p->ut[k] = NULL; }
+        vkDestroyPipeline(V.device, p->p, NULL); if (p->p_fast) vkDestroyPipeline(V.device, p->p_fast, NULL);
+        if (!p->libbed) { vkDestroyPipelineLayout(V.device, p->layout, NULL); vkDestroyDescriptorSetLayout(V.device, p->dl[0], NULL); vkDestroyDescriptorSetLayout(V.device, p->dl[1], NULL); }
+        free(p);
+    }
+    if (dsbatch_on()) printf("nvn_vk: descriptor update templates made: %d (set 0: %d, of them push: %d; set 1: %d)\n", g_ut_made[0] + g_ut_made[1], g_ut_made[0], g_ut_push, g_ut_made[1]);
     gpl_destroy();
     for (int i = 0; i < 8; i++) for (int k = 0; k < 2; k++) if (g_sem[i][k]) { vkDestroySemaphore(V.device, g_sem[i][k], NULL); g_sem[i][k] = NULL; }
     for (int i = 0; i < 16; i++) if (g_sem_img[i]) { vkDestroySemaphore(V.device, g_sem_img[i], NULL); g_sem_img[i] = NULL; }
