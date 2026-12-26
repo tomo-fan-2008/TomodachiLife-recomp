@@ -16,6 +16,7 @@ typedef struct {
     int profile;            /* 0 custom (the keys as written), 1 low: scale, aniso and present are set by the profile (gfx_options.c) */
     int shader_prepare;     /* track V session 14 (appended: older objects keep their offsets): 0 first_run (the game is held at its first frame until every shader of the game's data is prepared, once per GPU + driver), 1 background (as before), 2 off;  env SSBU_VK_PREPARE wins */
     int shader_load;        /* 2026-10-16 (appended): 0 start (on a prepared PC every shader of the game's data is loaded into memory before the first frame, behind a "LOADING SHADERS" screen: no shader work at the loading screens before a fight), 1 loading (as before: each at its loading screen);  env SSBU_VK_LOAD_AT_START=0/1 wins */
+    int barrier_merge;        /* 0 = disabled (default), 1 = enable barrier command merging */
 } GfxOptions;
 int gfx_options_fresh(void);              /* graphics.ini was written with the defaults at this start */
 void gfx_scale_set(float v);              /* resolution_scale before the renderer has read it (display.c, Android) */
