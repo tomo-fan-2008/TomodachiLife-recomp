@@ -544,12 +544,26 @@ What the session did establish, with captures:
   these look like the presented picture changing generation entirely (video/transition content or a
   render-target generation mix-up), and they are the strongest lead for the disappearing-objects reports.
 
-The remaining suspect for the three-level shadow/glow flicker (matching the repo's own description in
-DEVELOPMENT.md, issues #29/#34: ""the soft shadow under each Mii has exactly three levels, one per frame of a
-three-frame cycle"") is the render-target GENERATION bookkeeping - the alias/rt_tick/alias_pull system that
-decides which generation a texture object over shared memory holds when the game rotates its targets on a
-three-frame cycle. That system is correct in stream order but its ""newest picture"" rule
-(nvn_front_alias_newest) is exactly where an off-by-one generation would produce a three-level cycle.
+The render-target generation bookkeeping (`alias`/`rt_tick`/`alias_pull`) remains one hypothesis for the
+three-level shadow/glow cycle described in DEVELOPMENT.md and issues #29/#34. Its newest-picture selection
+could produce a three-generation cycle if it chose the wrong render-target generation, but the available
+captures do not establish that this is happening. The 2026-12-28 RTX 3070 capture below did not reproduce
+the reported symptom, so this is not yet a basis for a source change.
+
+## 2026-12-28 — RTX 3070 Vulkan flicker capture
+
+`game_20261228_003119.log` is an unprofiled Vulkan run on the RTX 3070 with the recorded route
+`play_20261225_002306.rec`, 1280x720 windowed, vsync off, and resolution scale 1.00. The F12-equivalent
+capture was scheduled at frame 3600. It reached the Mii News scene and saved `f3600.bmp` through
+`f3607.bmp` under `build/work/flicker/`, plus the following two frames' draw log in the session log.
+The close Mii face and the rest of the scene remain consistent across the eight pictures; the observed
+changes are normal character motion/expression. I did not see the one-in-three glow loss or whole-object
+blink in this window. This does not verify the outdoor shadow-cycle report, and no Vulkan validation
+layer was enabled. No source change follows from this capture.
+
+An initial capture attempt (`game_20261228_002740.log`) is excluded: it logged that the route file could
+not be opened because `SSBU_PLAY` was relative to `build/work`. The successful run used the correct
+`../logs/` path. Neither run should be treated as an FPS playtest.
 
 ## 2026-12-28 — fresh RTX 3070 draw-preparation profile and ring-cache lookup tests
 
