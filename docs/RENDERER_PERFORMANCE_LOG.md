@@ -561,9 +561,20 @@ changes are normal character motion/expression. I did not see the one-in-three g
 blink in this window. This does not verify the outdoor shadow-cycle report, and no Vulkan validation
 layer was enabled. No source change follows from this capture.
 
+`game_20261228_003614.log` is another capture on the same renderer and route at frame 8000. It shows a
+wide nighttime island view; there is no obvious one-frame scene blink in the eight pictures. The game
+clock was still at night, and the Miis were too small to assess their soft shadows, so this is not a
+check of the reported daytime shadow cycle.
+
+`game_20261228_004533.log` repeats the frame-8000 capture with `TOMO_CLOCK_SHIFT=43200` and a scripted
+camera zoom/pan after the recorded route. The view is daytime and closer to the fountain. The scene is
+consistent across the eight pictures, with no obvious whole-object blink, but the camera did not frame
+a Mii's feet; the reported shadow cycle remains unverified. No source change follows from these
+captures. They are not FPS playtests.
+
 An initial capture attempt (`game_20261228_002740.log`) is excluded: it logged that the route file could
-not be opened because `SSBU_PLAY` was relative to `build/work`. The successful run used the correct
-`../logs/` path. Neither run should be treated as an FPS playtest.
+not be opened because `SSBU_PLAY` was relative to `build/work`. The successful runs used the correct
+`../logs/` path.
 
 ## 2026-12-28 — fresh RTX 3070 draw-preparation profile and ring-cache lookup tests
 
