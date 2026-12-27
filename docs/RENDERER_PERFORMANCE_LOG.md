@@ -550,3 +550,43 @@ three-frame cycle"") is the render-target GENERATION bookkeeping - the alias/rt_
 decides which generation a texture object over shared memory holds when the game rotates its targets on a
 three-frame cycle. That system is correct in stream order but its ""newest picture"" rule
 (nvn_front_alias_newest) is exactly where an off-by-one generation would produce a three-level cycle.
+
+## 2026-12-28 — fresh RTX 3070 draw-preparation profile and ring-cache lookup tests
+
+Two instrumented runs used the recorded island route `play_20261225_002306.rec`, separate copies of
+`build/ud_playtest_20261225`, the RTX 3070, 1280x720 windowed, vsync off, and resolution scale 1.00.
+Both exited cleanly with no Vulkan call failures. GPU/pass timestamps and `SSBU_VK_DRAWPROF=1` were
+enabled, so these runs locate cost and are not FPS playtests.
+
+`game_20261227_235205.log` (current committed behavior) confirms that the busy render thread is still
+preparation-bound: in frames 6000..7500, draw preparation is 15.8-17.3 ms/frame at 2,450-2,589 draws
+per frame; wait-for-GPU is 0.85-2.43 ms/frame. The 20,000-draw profiler windows are noisy, but the
+repeated steady ranges are about 5.5-6.3 us/draw total, with buffers 2.2-2.6 us/draw, textures
+0.9-1.2, descriptors 1.0-1.2, and pass+pipeline 0.9-1.1. The stream-ring subprofile reports 7.4-7.5
+ranges/draw, about 3.1 found in the batch cache, 3.1 fast repeats, 2.4 kept from an earlier batch,
+roughly 3-4 KB copied, 0.52-0.60 us/draw in look-ups, 0.21-0.35 in copies, and 1.3-1.5 in `ring_put`
+overall.
+
+`game_20261228_000037.log` tests only the order used by the existing eight-entry `RPLAST` memo:
+newest-first on even 300-frame windows and the original oldest-first on odd windows. This leaves the
+memo entries, slot validation, and lifetime checks unchanged. At the similar 4,270-4,361 draw counts
+in frames 7200..9300, the profiler's draw-preparation means were 6.15 us/draw in newest-first windows
+and 5.91 us/draw in oldest-first windows (four and three windows respectively). Scene activity still
+varies, but the experiment gives no evidence that reverse search helps; the original lookup order is
+retained and the probe-only source change was reverted. The flash detector reported zero near-white
+flashes, which does not test the reported three-frame shadow/glow shimmer. Neither run enabled Vulkan
+validation layers.
+
+`game_20261228_001155.log` tests a separate move-to-front memo against FIFO, with separate eight-entry
+cache state for the two modes. In frames 7200..9900 at about 4,285 draws/window for move-to-front and
+4,362 for FIFO, draw preparation averaged 5.267 us/draw for move-to-front and 5.219 for FIFO across
+five and four windows respectively. This is within scene variation and does not justify keeping the
+extra cache state or mutation work; that code was also reverted. This run exited cleanly with zero
+Vulkan call failures and the near-white flash detector reported zero flashes. It was not run with the
+validation layer, and it does not verify the three-frame shimmer.
+
+No README FPS row is changed from these instrumented captures. The next performance unit should
+measure buffer range-resolution and ring work at a finer granularity; neither lookup-order nor
+move-to-front memo searches improved the measured result. An additional descriptor write batching
+layer is not justified by this profile because descriptor writes are already grouped per draw and
+buffers are the largest measured bucket.
