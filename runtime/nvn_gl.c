@@ -11235,8 +11235,10 @@ void nvn_front_memory_invalidate(uint64_t addr, uint64_t size) {
     else {
         size_t lo = 0, hi = g_tex_range_count;
         while (lo < hi) { size_t mid = lo + (hi - lo) / 2; if (g_tex_ranges[mid].prefix_end <= j.addr) lo = mid + 1; else hi = mid; }
-        for (size_t i = lo; i < g_tex_range_count && g_tex_ranges[i].begin < end && !hit; i++)
-            hit = g_tex_ranges[i].end > j.addr && g_tex_ranges[i].tex->gpu_written;
+        for (size_t i = lo; i < g_tex_range_count && g_tex_ranges[i].begin < end && !hit; i++) {
+            Tex *t = g_tex_ranges[i].tex;
+            hit = g_tex_ranges[i].end > j.addr && t->cpu_read && t->gpu_written;
+        }
     }
     ReleaseSRWLockShared(&g_tex_range_lock);
     /* Vulkan took the same gate on 2026-12-15: it ran the job for every call, and a diagnostic run counted

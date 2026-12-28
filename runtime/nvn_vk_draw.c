@@ -3965,7 +3965,7 @@ static int cb_touches(uint64_t addr, uint64_t size) {     /* a live, pending or 
 }
 /* Guest-thread hint for nvn_front_memory_invalidate (nvn_gl.c): does a compute buffer hold
  * writes to this range that the CPU is about to read (states 1/2/4, the cb_touches set, plus
- * kept state 3, which an overlapping read must land)? An exact overlap scan, not the kept/live
+ * kept state 3 only when dirty/stale, which an overlapping read must land)? An exact overlap scan, not the kept/live
  * bounds: those span whole pools and passed 11,670 of 16,424 calls in the 2026-12-15 smoke
  * that had no compute buffer over the range either. Render-thread state read without a lock,
  * like the OpenGL gate's gpu_written hint (the GL retire gate reads its read-back list the
@@ -3977,7 +3977,8 @@ int nvn_vk_cb_hint(uint64_t addr, uint64_t size) {
     volatile CB *cb = g_cb;
     int n = g_cb_scan ? g_cb_hi : 256;              /* g_cb_scan is set on the render thread; a stale read only widens/narrows the scan by entries that are state 0 */
     for (int i = 0; i < n; i++) {
-        if (!cb[i].state) continue;
+        int state = cb[i].state;
+        if (!state || (state == 3 && !cb[i].dirty && !cb[i].stale)) continue;
         uint64_t a = cb[i].addr, s = cb[i].size;
         if (s && a < end && addr < a + s) return 1;
     }
@@ -5600,11 +5601,11 @@ void nvn_vk_memory_invalidate(void *arg) {
     for (size_t i = 0; i < n; i++) {
         Tex *t = overlap[i];
         uint64_t begin = (uint64_t)(uintptr_t)t->mem;
-        if (t->dead || !t->gpu_written || t->b.packaged || !t->vk) {
+        if (t->dead || !t->cpu_read || !t->gpu_written || t->b.packaged || !t->vk) {
             skipped++;
             if (vk_copylog()) printf("vk-invalidate: skip overlap %dx%dx%d format 0x%x flags 0x%x target %d levels %d mem %p storage %llx: %s\n",
                                      t->b.width, t->b.height, t->b.depth, t->b.format, t->b.flags, t->b.target, t->glevels, (void *)t->mem, (unsigned long long)t->storage,
-                                     t->dead ? "dead" : !t->gpu_written ? "not gpu_written" : t->b.packaged ? "packaged" : "no vk image");
+                                     t->dead ? "dead" : !t->cpu_read ? "CPU cannot read this pool" : !t->gpu_written ? "not gpu_written" : t->b.packaged ? "packaged" : "no vk image");
             continue;
         }
         vk_copy_back(t, 0);
