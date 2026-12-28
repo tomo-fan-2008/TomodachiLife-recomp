@@ -34,7 +34,7 @@ Source: `build/logs/game_20261218_210647.log` (see log entry (14)).
 ## Main shipped cuts (all default on unless noted)
 
 - Deferred texture/pool mutation: `SSBU_VK_DEFER_MUT=1` (`=0` rollback).
-- Submission splitting at pass boundaries: default split 250 (`SSBU_VK_SPLIT=0` rollback).
+- Submission splitting at pass boundaries: NVIDIA default has no draw-count threshold; `SSBU_VK_SPLIT=250` restores the earlier threshold.
 - Buffers: `SSBU_VK_CBASM2`, `SSBU_VK_CBASMBOUND`, `SSBU_VK_CBWW`,
   `SSBU_VK_CBKEPTIDX`, `SSBU_VK_CBKEPTRANGE`, `SSBU_VK_CBNEG`, and new `SSBU_VK_CBNEGRING`
   (cached kept-fallthrough ring offsets, `=0` rollback).

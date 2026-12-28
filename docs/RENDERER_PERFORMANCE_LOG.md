@@ -683,3 +683,40 @@ on the RTX 3070 surface and captures after the blit/overlay path. Flushing the r
 82 ms hitch to the following frame, so this diagnostic run is not performance evidence. A single
 frame does not verify the reported three-frame shimmer. Repeating the hook at selected frame numbers
 can include actual swapchain images without opening the settings menu.
+
+## 2026-12-28 — RTX 3070 submission and pacing follow-up
+
+The recorded island route was replayed at 2560x1440 with scale 1.50 on the RTX 3070. In the split-0
+run (`game_20261228_051118.log`), fight windows 8400..9000 measured 22.02 and 21.90 ms/frame batch
+replay, 13.60 and 13.63 ms/frame draw preparation, and 5.3 and 5.2 submissions/frame. The split-250
+run (`game_20261228_050217.log`) measured 24.70 and 23.54 ms/frame batch replay and 15.71 and 14.68
+ms/frame draw preparation over frames 8400..9000, with 11.7 and 11.3 submissions/frame. These are
+different route timings and scene workloads (21 dispatches/frame in the split-250 windows versus
+16.7 and 20 in split-0), so they are not a controlled speedup measurement. They do show that the
+250-draw threshold adds many submits and more CPU preparation on this high-resolution target; the
+NVIDIA default now disables draw-count splitting, while `SSBU_VK_SPLIT=250` remains available. The
+2026-12-14 720p result where splitting helped remains historical evidence for that workload; non-NVIDIA behavior is unchanged.
+
+`game_20261228_051941.log` verifies the new NVIDIA default without an `SSBU_VK_SPLIT` override and
+with `latency=normal`, `vsync=mailbox`. It used the same route and a copied pristine playtest save,
+presented 10,479 frames, and exited cleanly with zero Vulkan call failures; no validation layer was
+active. The renderer logged 2,989 presents held for the 60 Hz tick and 2,051 late frames presented at
+once, compared with zero held frames under the previous `latency=lowest` setting. This reduces
+immediate mailbox replacement and tearing risk, but it does not verify or fix the reported three-frame
+shadow cycle.
+
+Steady busy-island windows from that run, at or above 2,000 draws/frame:
+
+| Frames | FPS | Draws/frame | p99 frame time | 1% low | Max frame | Batch replay | Draw preparation | GPU wait |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 3000..3300 | 25.6 | 4,327 | 67.00 ms | 14.9 fps | 83.42 ms | 23.72 ms | 14.93 ms | 1.14 ms |
+| 3300..3600 | 33.0 | 2,790 | 46.65 ms | 21.4 fps | 59.99 ms | 16.51 ms | 9.19 ms | 1.08 ms |
+| 8400..8700 | 20.7 | 4,358 | 82.45 ms | 12.1 fps | 103.99 ms | 31.04 ms | 19.44 ms | 1.14 ms |
+| 8700..9000 | 26.9 | 4,390 | 60.36 ms | 16.6 fps | 89.61 ms | 22.65 ms | 14.04 ms | 1.13 ms |
+| 9000..9300 | 26.5 | 4,354 | 64.95 ms | 15.4 fps | 72.91 ms | 22.83 ms | 14.23 ms | 1.12 ms |
+| 9300..9600 | 30.0 | 4,328 | 48.96 ms | 20.4 fps | 55.00 ms | 21.22 ms | 12.90 ms | 0.98 ms |
+| 9600..9900 | 30.7 | 4,323 | 49.94 ms | 20.0 fps | 55.41 ms | 20.57 ms | 12.58 ms | 0.94 ms |
+| 9900..10200 | 30.5 | 4,334 | 42.65 ms | 23.4 fps | 44.22 ms | 21.05 ms | 12.86 ms | 1.02 ms |
+
+This run updates the Vulkan README row. It does not update OpenGL numbers. The 250-vs-0 split A/B
+comparison above remains directional because the replay scenes were not frame-matched.

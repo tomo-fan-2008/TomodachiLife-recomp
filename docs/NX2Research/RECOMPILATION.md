@@ -50,7 +50,7 @@ Both projects statically recompile AArch64 console code into C and run it on the
   - `SSBU_VK_BXSKIP`, `SSBU_VK_BXWW` (bx_scan / write-watch memo)
   - `SSBU_VK_GPU_ASTC` (GPU ASTC decode; `=0` rollback to software decoder)
   - `SSBU_VK_LAYERED` (2D-array layered attachments)
-  - Submission splitting at pass boundaries: default split 250, `SSBU_VK_SPLIT=0` rollback
+  - Submission splitting at pass boundaries: NVIDIA default has no draw-count splits; `SSBU_VK_SPLIT=250` enables the earlier threshold
 - **Correctness fixes tracked in the log:** Vulkan sampler parity (wrap 0 -> `CLAMP_TO_BORDER`,
   compare mode stripped for colour/compressed textures), SSBO barrier fixes, 3D slice attachment
   layer bindings (`SSBU_VK_LAYERED`).

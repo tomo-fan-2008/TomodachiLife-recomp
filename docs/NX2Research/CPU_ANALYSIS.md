@@ -71,10 +71,11 @@ timer overhead), with batch replay and GPU wait still leaving busy frames CPU-bo
 
 ### 5. Submission splitting
 
-- **Shipped:** split command-buffer submission at pass boundaries (default split 250,
-  `SSBU_VK_SPLIT=0` rollback) reduced wait-for-GPU from ~12.6 ms/frame to ~2.4-3.5 ms/frame in the
-  busy captures. Further splitting showed diminishing returns; verify with GPU timestamps before
-  changing.
+- **Shipped:** split command-buffer submission at pass boundaries reduced wait-for-GPU from ~12.6
+  ms/frame to ~2.4-3.5 ms/frame in the 2026-12-14 720p profile when enabled at 250 draws. On the
+  RTX 3070 at 2560x1440 / scale 1.5, the 2026-12-28 replay measured ~13.6 ms/frame draw preparation
+  with split 0 vs ~14.7-16.1 ms/frame at split 250, with roughly half as many submissions. Those
+  runs were not frame-matched, so NVIDIA now defaults to 0; `SSBU_VK_SPLIT=250` remains an override.
 
 ### 6. Write-watch bounded validation
 

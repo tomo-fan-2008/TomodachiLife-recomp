@@ -242,7 +242,7 @@ Vulkan busy frames are CPU-bound in preparation, not GPU-bound: draw preparation
 | Fix | Measured effect | Rollback |
 |---|---|---|
 | Phase 1 deferred texture/pool mutation | Barrier cost 15.03 ms → 0 in the heavy window; ~3.8 µs/draw | `SSBU_VK_DEFER_MUT=0` |
-| Submission splitting (250 draws, at pass boundaries) | Wait-for-GPU 12.59 → ~2.4–3.5 ms/frame busy | `SSBU_VK_SPLIT=0` |
+| Submission splitting (historical 250-draw threshold, at pass boundaries) | On the 2026-12-14 720p profile, wait-for-GPU 12.59 → ~2.4–3.5 ms/frame busy; on the 2026-12-28 RTX 3070 1440p replay, split 0 used about half as many submissions and had lower prep time, with non-matched scenes | NVIDIA defaults to no draw-count splits; `SSBU_VK_SPLIT=250` restores the historical threshold |
 | Live compute-buffer index + search cache | ~80–155 entries walked/draw instead of ~350–380; ~0.1–0.2 µs/draw | `SSBU_VK_LIVEIDX=0` |
 | `bx_scan` TEX.B-skip + write-watch memo | ~1.1 µs/draw at stake; memo hits ~10–30% of calls (~0.05–0.15 µs/draw net) | `SSBU_VK_BXSKIP=0`, `SSBU_VK_BXWW=0` |
 | Merged/bounded `cb_assemble`, sorted kept index | Assemble 1.00 → 0.39 µs/draw; kept-scan iterations ~317/draw → ~0 | `SSBU_VK_CBASM2=0`, `SSBU_VK_CBKEPTRANGE=0`, `SSBU_VK_CBKEPTIDX=0`, `SSBU_VK_CBASMBOUND=0` |

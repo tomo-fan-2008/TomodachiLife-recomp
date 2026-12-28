@@ -26,7 +26,7 @@ this pass; it only adds opt-in `=3` / `=check` self-check modes for `SSBU_VK_RIN
 - **Other default-on cuts:** `SSBU_VK_WWLE` (bounded write-watch validation), `SSBU_VK_PUSHSKIP`
   (push-constant repeat skip), `SSBU_VK_BLID` (bindless scan bounds filter), `SSBU_VK_LAYERED`,
   `SSBU_VK_RPLAST` (last-N repeat of consecutive `ring_put` lookups; `=0` rollback).
-- **Submission splitting:** default split 250 (`SSBU_VK_SPLIT=0` rollback).
+- **Submission splitting:** NVIDIA default disables draw-count splits based on the 2026-12-28 RTX 3070 replay; `SSBU_VK_SPLIT=250` restores the earlier threshold for workloads where earlier submission helps.
 
 Use `=0` for the corresponding flag as the rollback for any default-on optimization above.
 

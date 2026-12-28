@@ -387,9 +387,9 @@ static LONG64 g_cur_frame, g_battle_frames;
  * SSBU_VK_PASSTIME=1 (with SSBU_VK_GPUTIME=1): a timestamp at the start of every pass (and of every run of compute
  *   dispatches, and of the present blit); the time to the next mark of the same command buffer is that segment's GPU time.
  *   Summed per kind of pass over the frames with fighters: "nvn_vk_pass:" lines at exit.
- * SSBU_VK_SPLIT=<n>: the command buffer is given to the GPU at the first pass change after n draws instead of once per
- *   batch (the whole frame), so the GPU works on the frame's first passes while the render thread still records the rest.
- *   0 = one submission per batch as before.
+ * SSBU_VK_SPLIT=<n>: optionally submit at the first pass change after n draws, so the GPU works on the frame's first
+ *   passes while the render thread still records the rest. 0 disables draw-count-triggered splits; mandatory submits
+ *   for sync, ring wraps, and resource visibility still apply.
  * "nvn_vk_timeline:" line (every 300 frames, frames with fighters): when, after the start of the batch replay, the first
  *   and the last submission of the frame were made, when the present job began, and the game's waits for a fence. */
 #define PT_MAX 96
@@ -407,10 +407,11 @@ static struct { int n, fight, last_what; uint8_t kind[PT_MAX]; LONG64 d0; } g_pt
  * libraries; made = compiled at the draw or waited for; newsig = the pass signature (render-target formats) was new. */
 static LONG64 g_fu_fr_n, g_fu_fr_linked, g_fu_fr_made, g_fu_fr_tk, g_fu_fr_newsig;
 static LONG64 g_fu_frames, g_fu_total, g_fu_linked, g_fu_made, g_fu_newsig, g_fu_tk, g_fu_slow, g_fu_fight_frames, g_fu_fight_slow, g_fu_slow_tex;
-/* Submit at pass boundaries once this many draws are recorded, so the GPU works while the CPU prepares the
- * rest of the frame (2026-12-14: at ~4,200 draws/frame the wait for the GPU at batch end fell 12.6 -> 3.5 ms
- * and fps rose 19.1 -> 24.4 at the same draw count and preparation cost; 125 differed from 250 by <1%).
- * SSBU_VK_SPLIT=0: one submission per pass run, as before. */
+/* Draw-count splitting reduced GPU wait on the 2026-12-14 720p profile. On the RTX 3070 at 2560x1440 / scale 1.5,
+ * the 2026-12-28 route replay showed lower busy-fight draw preparation with splitting disabled (about 13.6 vs
+ * 14.7-16.1 ms/frame) and about half as many submissions (5.2 vs 11.3-11.9); the scenes were not frame-matched and
+ * GPU wait was similar. Default NVIDIA to the lower CPU overhead; retain 250 elsewhere until measured there. The
+ * override remains available for both. 0 disables only draw-count-triggered splits; non-NVIDIA behavior is unchanged. */
 #define VK_SPLIT_DEFAULT 250
 static LONG64 g_tl_t0, g_tl_first, g_tl_last, g_tl_sum[8], g_tl_n;      /* sums: 0 first submission, 1 last submission, 2 present job, 3 fence waits (count), 4 fence wait ticks, 5 end of a fence wait after the batch start */
 static void slot_wait(Slot *s) {
@@ -2525,7 +2526,7 @@ static int pass_begin(void) {
     if (R.in_pass) return 1;
     g_discard_gen++;
     LONG64 pb0 = g_dprof > 0 ? tk() : 0;   /* DRAWPROF sub-split of this pass begin (see PB_ADD) */
-    if (g_split < 0) { const char *e = getenv("SSBU_VK_SPLIT"); g_split = e ? atoi(e) : VK_SPLIT_DEFAULT; }
+    if (g_split < 0) { const char *e = getenv("SSBU_VK_SPLIT"); g_split = e ? atoi(e) : V.props.vendorID == 0x10DE ? 0 : VK_SPLIT_DEFAULT; }
     if (g_split > 0 && R.recording && g_cmd_draws >= g_split) { cmd_submit(NULL, NULL); g_splits++; }      /* round 16: the GPU starts on what is recorded so far (a pass has just ended: nothing is cut in two) */
     /* issue #45: drivers that charge a pool for every descriptor of a layout (Mesa: 61 KB per texture set of the stage libraries' layout) filled 16 pools in one frame. A slot keeps its pools, so this bounds what they hold */
     if (R.recording && R.slot[R.cur].ipool >= 16) { cmd_submit(NULL, NULL); g_pool_splits++; }
