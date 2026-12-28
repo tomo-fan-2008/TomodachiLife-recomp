@@ -572,6 +572,15 @@ consistent across the eight pictures, with no obvious whole-object blink, but th
 a Mii's feet; the reported shadow cycle remains unverified. No source change follows from these
 captures. They are not FPS playtests.
 
+`game_20261228_005752.log` is a further frame-8000 capture at the same daytime clock. The right-stick
+sequence holds a short horizontal pan and a 30-poll zoom after the replay; the captured island view
+includes a walking Mii and the cast shadow beside its feet. Across `f8000.bmp` through `f8007.bmp`, the
+shadow stays visually consistent while the Mii moves. The crop contact sheet
+`build/work/flicker/f8000_left_mii_contact.png` enlarges that same region across all eight frames. This
+did not reproduce the reported three-level shadow cycle. The session presented 8,598 frames, exited
+cleanly, and reported zero Vulkan call failures; validation layers were off. No source change follows
+from this capture.
+
 An initial capture attempt (`game_20261228_002740.log`) is excluded: it logged that the route file could
 not be opened because `SSBU_PLAY` was relative to `build/work`. The successful runs used the correct
 `../logs/` path.
