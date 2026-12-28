@@ -151,7 +151,7 @@ static void wd_dump(double stall_s, LONG64 tries_since) {
     wdp("\nnvn_vk_watchdog: ======== NO FRAME PRESENTED FOR %.1f s ======== %04d-%02d-%02d %02d:%02d:%02d, process %lu, game frame %lld\n", stall_s, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, (unsigned long)pid, (long long)nvn_front_frame_next());
     wdp("  presents: %lld frames reached the window so far; present attempts since the last one that did: %lld (%s); frames not presented %lld, failed Vulkan calls %lld, swapchain made again %lld times; window %s\n",
         (long long)g_vk_frames, (long long)tries_since, tries_since ? "the game still presents but nothing reaches the window: see the failures" : "none: the game's present never came, or the render thread is held",
-        (long long)g_vk_skipped, (long long)g_vk_errors, (long long)g_vk_recreated, IsIconic((HWND)nvn_front_hwnd()) ? "MINIMISED" : "not minimised");
+        (long long)g_vk_skipped, (long long)g_vk_errors, (long long)g_vk_recreated, display_window_hidden() ? "MINIMISED OR HIDDEN" : "visible");
     wdp("  render thread %lu, place in its present: %s; %s; fight near: %s\n", (unsigned long)g_render_tid, g_wd_where == 1 ? "the loading barrier (waits for the workers, at most 20 s)" : g_wd_where == 2 ? "vkAcquireNextImageKHR" : g_wd_where == 3 ? "blit and submit" : g_wd_where == 4 ? "vkQueuePresentKHR" : "not in a present",
         g_in_fight ? "the last frame was a FIGHT frame" : "the last frame was not a fight frame", fight_recent() ? "yes" : "no");
     wdp("  workers: %d threads; foreground jobs %lld queued / %lld done, background %lld / %lld, preparation %lld / %lld (%lld running); preparation state %d (0 not started, 1 running, 2 finished, 3 no containers, 5 store being built)%s, %d of %d containers read; loading-barrier holds %lld (time-outs %lld)\n",
@@ -361,12 +361,16 @@ static DWORD WINAPI wd_main(void *arg) {
         double s = (double)(tk() - b) / (double)fq.QuadPart;
         if (stall_on && !sampled && s > 0.150) {
             sampled = 1;
-            if (IsIconic((HWND)nvn_front_hwnd())) sampled = 0, seen = 0;      /* minimised: no frames by design */
-            else { s_where = g_wd_where; s_fight = fight_recent(); wd_stall_sample(sample, sizeof sample); }
+            if (!display_window_hidden()) { s_where = g_wd_where; s_fight = fight_recent(); wd_stall_sample(sample, sizeof sample); }
+            else sampled = 0;                     /* minimised or hidden: presents are expected to be skipped */
         }
         static int dumps_short;                     /* reports of stalls under 5 s (loading screens can make them) have their own limit of 6 */
         if (s < next || dumps >= 6 || (s < 4.0 && dumps_short >= 6)) continue;
-        if (IsIconic((HWND)nvn_front_hwnd()) && g_wd_try != try0) { next = s + limit; continue; }      /* a minimised window: presents are skipped, the game runs */
+        if (display_window_hidden() && g_wd_try != try0) {
+            /* Minimised or hidden and the renderer is still presenting frames: nothing reaches the window by design.
+             * Advance the reference only when frames are attempted, so a real freeze while hidden still reports. */
+            try0 = g_wd_try; next = s + limit; continue;
+        }
         if (s < 4.0) dumps_short++; else dumps++;
         wd_dump(s, g_wd_try - try0);
         if (s >= 4.0) { static int minidumps; if (minidumps < 2) minidumps += diag_minidump(NULL, "freeze"); }      /* only with SSBU_MINIDUMP=freeze, never for the 1 s reports */

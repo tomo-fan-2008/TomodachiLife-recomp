@@ -330,10 +330,20 @@ static DWORD WINAPI oe_watch(LPVOID unused) {
         EnterCriticalSection(&g_oe_lock);
         int ours = oe_observe_foreground();
         if (!g_oe_was_foreground) { LeaveCriticalSection(&g_oe_lock); continue; }
-        int minimised = g_oe_window && IsIconic(g_oe_window);
+        int minimised = g_oe_window && (IsIconic(g_oe_window) || !IsWindowVisible(g_oe_window));
         static int scripted = -1;                       /* a scripted test run (SSBU_SEQ / SSBU_SCRIPT / SSBU_PRESS) never suspends */
         if (scripted < 0) scripted = getenv("SSBU_SEQ") || getenv("SSBU_SCRIPT") || getenv("SSBU_PRESS");
-        int runnable = ours || scripted || g_oe_exit_requested || (minimised ? g_oe_focus_mode == 1 : g_oe_focus_mode != 3);
+        /* Keep the guest and its Vulkan workload running while the window is minimised or hidden (background rendering,
+         * no focus stealing). SSBU_MINIMIZE_SUSPEND=1 restores the old applet-manager suspension; Android and the
+         * SSBU_FREEZE_TEST self-test keep the old rule so their background/resume checks are unchanged. */
+        static int min_suspend = -1;
+        if (min_suspend < 0) { const char *e = getenv("SSBU_MINIMIZE_SUSPEND"); min_suspend = e ? atoi(e) != 0 : 0; }
+        int suspend_min = min_suspend;
+#ifdef __ANDROID__
+        suspend_min = 1;
+#endif
+        if (test) suspend_min = 1;
+        int runnable = ours || scripted || g_oe_exit_requested || (minimised ? (g_oe_focus_mode == 1 || !suspend_min) : g_oe_focus_mode != 3);
         if (!runnable && !g_guest_frozen) {
             if (g_oe_resume_notify) oe_push(OE_MSG_RESUME);
             frozen_at = GetTickCount64(); polls_at = g_oe_poll_count;
@@ -373,7 +383,7 @@ static void oe_track_focus(void) {
      * (something else has the input, as under an overlay or a library applet); minimised = Background (as behind the HOME menu).
      * The handling mode is what [sdk 0x32c3d0, table 0xa7ff70] sends for the oe mode: 0 = (notify 0, suspend 1), 1 = (notify 1,
      * suspend 0) NoSuspend, 2 = (notify 1, suspend 1), 3 = (notify 0, suspend 1) + SetOutOfFocusSuspendingEnabled(1) AlwaysSuspend. */
-    int minimised = g_oe_window && IsIconic(g_oe_window);
+    int minimised = g_oe_window && (IsIconic(g_oe_window) || !IsWindowVisible(g_oe_window));
     int state = ours ? 1                                                    /* InFocus */
               : g_oe_focus_mode == 3 ? 1                                    /* AlwaysSuspend: the application never learns it */
               : !minimised ? 2                                              /* obscured: NotInFocus in the other three modes */
@@ -562,10 +572,12 @@ static void err_Variant_toCode(Ctx *c) { RET(rd64(A0 + 4)); }
 /* The console's error viewer shows "Error Code: 2MMM-DDDD" (2000 + module, description) in a dialog and returns when
  * the user closes it. Here it is a Windows message box on the calling thread, which blocks the same way. Scripted
  * runs (SSBU_SEQ / SSBU_PLAY / SSBU_PRESS / SSBU_SCRIPT) and SSBU_ERROR_DIALOG=0 only log, so tests never hang. */
+int display_window_hidden(void);                           /* display.c: minimised or hidden window */
 static void err_dialog(unsigned category, unsigned number) {
     const char *off = getenv("SSBU_ERROR_DIALOG");
     char text[160];
     if ((off && off[0] == '0') || getenv("SSBU_SEQ") || getenv("SSBU_PLAY") || getenv("SSBU_PRESS") || getenv("SSBU_SCRIPT")) return;
+    if (display_window_hidden()) return;                   /* never show a popup while minimised or hidden */
     snprintf(text, sizeof text, "Error Code: %04u-%04u\n\nAn error has occurred.", category, number);
     MessageBoxA(NULL, text, "Error", MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TASKMODAL);
 }

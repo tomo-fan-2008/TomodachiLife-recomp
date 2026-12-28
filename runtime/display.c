@@ -439,6 +439,11 @@ static void windowed_px(HMONITOR mon, int *cw, int *ch) {
     if (*cw > ww) { *ch = MulDiv(*ch, ww, *cw); *cw = ww; }
     if (*ch > wh) { *cw = MulDiv(*cw, wh, *ch); *ch = wh; }
 }
+/* 1 while the player window is minimised or hidden (never activates or restores it). Used to keep guest runs and
+ * input-free Vulkan rendering alive while suppressing popups and focus stealing. */
+int display_window_hidden(void) {
+    return g_hwnd && (IsIconic(g_hwnd) || !IsWindowVisible(g_hwnd));
+}
 static int g_full;                                    /* F11 state: 1 = borderless over the monitor */
 static volatile LONG g_topmost;                       /* U1: window = fullscreen (borderless and topmost) */
 static WINDOWPLACEMENT g_windowed;
@@ -452,10 +457,10 @@ static void toggle_fullscreen(HWND h) {
         g_have_windowed = GetWindowPlacement(h, &g_windowed);
         SetWindowLongPtrA(h, GWL_STYLE, (LONG_PTR)(WS_POPUP | WS_VISIBLE));
         SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
-                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
     } else {
         SetWindowLongPtrA(h, GWL_STYLE, (LONG_PTR)(WS_OVERLAPPEDWINDOW | WS_VISIBLE));
-        SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOOWNERZORDER);      /* window = fullscreen in graphics.ini made it topmost */
+        SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);      /* window = fullscreen in graphics.ini made it topmost */
         if (g_have_windowed) SetWindowPlacement(h, &g_windowed);
         else {                                        /* started borderless / fullscreen: the configured client size, centred */
             const GfxOptions *go = gfx_options();
@@ -468,7 +473,7 @@ static void toggle_fullscreen(HWND h) {
             AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
             int w = r.right - r.left, wh = r.bottom - r.top;
             SetWindowPos(h, NULL, mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - wh) / 2, w, wh,
-                         SWP_NOZORDER | SWP_NOOWNERZORDER);
+                         SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
         }
     }
     g_full = !g_full;
@@ -479,7 +484,7 @@ static void toggle_fullscreen(HWND h) {
  * mode: 0 windowed, 1 borderless over the monitor, 2 the same and topmost (graphics.ini window = windowed | borderless | fullscreen). */
 static void window_mode_set(HWND h, int mode) {
     if ((mode != 0) != (g_full != 0)) toggle_fullscreen(h);
-    SetWindowPos(h, mode == 2 ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER);
+    SetWindowPos(h, mode == 2 ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
     InterlockedExchange(&g_topmost, mode == 2);
     printf("display: window mode %s (settings menu)\n", mode == 2 ? "fullscreen (borderless, topmost)" : mode ? "borderless" : "windowed"); fflush(stdout);
 }
@@ -489,7 +494,7 @@ static void window_size_set(HWND h, int cw, int ch) {
     RECT r = {0, 0, cw, ch}, cur;
     AdjustWindowRectEx(&r, (DWORD)GetWindowLongPtrA(h, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrA(h, GWL_EXSTYLE));
     GetWindowRect(h, &cur);
-    SetWindowPos(h, NULL, cur.left, cur.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOOWNERZORDER);
+    SetWindowPos(h, NULL, cur.left, cur.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
     printf("display: window client %dx%d (settings menu)\n", cw, ch); fflush(stdout);
 }
 static HWND g_hwnd_menu;                               /* g_hwnd, for the functions below (set by window_thread) */
@@ -916,7 +921,7 @@ static void vsync_test_key(void) {
         }
         tick++;
         if (key && down && tick - down >= 8) { keybd_event((BYTE)key, 0, KEYEVENTF_KEYUP, 0); down = 0; }
-        else if (key && !down && tick >= first * 60 && (tick - first * 60) % (every * 60) == 0 && ((tick % 600 == 0 ? (void)printf("display: test key wanted, window foreground: %d%c", GetForegroundWindow() == g_hwnd, 10) : (void)0), 1) && (GetForegroundWindow() == g_hwnd || (SetForegroundWindow(g_hwnd), GetForegroundWindow() == g_hwnd))) { keybd_event((BYTE)key, 0, 0, 0); down = tick; printf("display: test key %c pressed at frame tick %d%c", key, tick, 10); }
+        else if (key && !down && tick >= first * 60 && (tick - first * 60) % (every * 60) == 0 && ((tick % 600 == 0 ? (void)printf("display: test key wanted, window foreground: %d%c", GetForegroundWindow() == g_hwnd, 10) : (void)0), 1) && (GetForegroundWindow() == g_hwnd || (!display_window_hidden() && (SetForegroundWindow(g_hwnd), GetForegroundWindow() == g_hwnd)))) { keybd_event((BYTE)key, 0, 0, 0); down = tick; printf("display: test key %c pressed at frame tick %d%c", key, tick, 10); }
     }
 }
 

@@ -75,6 +75,7 @@
 
 void os_init_event(uint64_t key, int autoclear);          /* os_threads.c */
 void os_signal_event(uint64_t key);
+int display_window_hidden(void);                          /* display.c: minimised or hidden window */
 
 /* ================================================================ nn::web */
 #define WEB_RESULT_TERMINATED 0x2d2u
@@ -209,8 +210,10 @@ static INT_PTR CALLBACK kbd_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         if (k->password) SendDlgItemMessageW(dlg, IDC_EDIT, EM_SETPASSWORDCHAR, (WPARAM)L'*', 0);
         SetDlgItemTextW(dlg, IDC_EDIT, k->initial);
         SendDlgItemMessageW(dlg, IDC_EDIT, EM_SETSEL, 0, -1);
-        SetForegroundWindow(dlg);
-        SetFocus(GetDlgItem(dlg, IDC_EDIT));
+        if (!display_window_hidden()) {
+            SetForegroundWindow(dlg);
+            SetFocus(GetDlgItem(dlg, IDC_EDIT));
+        }
         return FALSE;
     }
     case WM_COMMAND:
@@ -239,6 +242,7 @@ static uint8_t *tmpl_item(uint8_t *p, DWORD style, int x, int y, int w, int h, i
     return p;
 }
 static int kbd_run_dialog(KbdDialog *k) {
+    if (display_window_hidden()) { printf("nn::swkbd: window is minimised or hidden: text dialog suppressed, answered as cancelled\n"); return 0; }
     uint8_t buf[1024], *p = buf;
     memset(buf, 0, sizeof buf);
     DLGTEMPLATE dt = {DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_SETFOREGROUND, WS_EX_TOPMOST, 4, 0, 0, 260, 96};
@@ -259,6 +263,7 @@ static int kbd_run_dialog(KbdDialog *k) {
 /* Linux build: the desktop's own text prompt (kdialog, else zenity), run as a child process. No prompt program, or
  * closed without OK: cancelled. */
 static int kbd_run_dialog(KbdDialog *k) {
+    if (display_window_hidden()) { printf("nn::swkbd: window is minimised or hidden: text prompt suppressed, answered as cancelled\n"); return 0; }
     char info[1800], init[1600], cmd[4096], out[2048];
     char hdr[600], sub[600], guide[600];
     WideCharToMultiByte(CP_UTF8, 0, k->header, -1, hdr, sizeof hdr, NULL, NULL);
@@ -399,6 +404,10 @@ static void swkbd_ShowKeyboard(Ctx *c) {
                 int osk_message(const wchar_t *msg, int question);      /* osk.c: the message over our keyboard (-1 = not here) */
                 int said = osk_message(message, verdict == 2);
                 if (said >= 0) { if (verdict == 2 && said == 1) verdict = 0; }
+                else if (display_window_hidden()) {
+                    printf("nn::swkbd: window is minimised or hidden: text-check dialog suppressed, answered as cancelled\n");
+                    break;
+                }
                 else if (verdict == 2 && MessageBoxW(NULL, message, L"Software keyboard", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES) verdict = 0;
                 else if (verdict != 2) MessageBoxW(NULL, message, L"Software keyboard", MB_OK | MB_ICONWARNING | MB_TOPMOST);
                 if (verdict) { wcsncpy(initial, k.text, SWKBD_MAX_CHARS); initial[SWKBD_MAX_CHARS] = 0; continue; }

@@ -431,9 +431,10 @@ static void gl_cache_defaults(void) {
 }
 /* The message of a start that cannot work, on the console and on stderr. A box on the screen as well, unless the run is a
  * scripted one or SSBU_ERROR_DIALOG=0 (the rule of nnmisc.c err_dialog: tests never hang on a dialog). Exit code 2. */
+int display_window_hidden(void);                           /* display.c: minimised or hidden window */
 void romfs_fail(const char *msg) {
     const char *off = getenv("SSBU_ERROR_DIALOG");
-    int quiet = (off && off[0] == '0') || getenv("SSBU_SEQ") || getenv("SSBU_PLAY") || getenv("SSBU_PRESS") || getenv("SSBU_SCRIPT");
+    int quiet = (off && off[0] == '0') || display_window_hidden() || getenv("SSBU_SEQ") || getenv("SSBU_PLAY") || getenv("SSBU_PRESS") || getenv("SSBU_SCRIPT");
     printf("\n%s\n", msg);
     if (quiet) fprintf(stderr, "%s\n", msg);
     else MessageBoxA(NULL, msg, "Tomodachi Life native", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);

@@ -23,7 +23,7 @@ especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. Th
 | Renderer | Menus (~10 draws/frame) | Busy island (~2,000-5,000 draws/frame) | Log |
 |---|---|---|---|
 | OpenGL | ~59 fps | 50.9-56.9 fps at 2,515-3,216 draws/frame (steady-state windows from frame 3000; worst 50.9 fps at 3,149 sampled draws/frame) | `build/logs/game_20261214_151442.log` |
-| Vulkan | 60.0 fps | 20.7-33.0 fps at 2,790-4,390 draws/frame (steady-state windows from frame 3000 in the 2026-12-28 replayed-route capture; 2560x1440 windowed, resolution scale 1.50, vsync=mailbox, latency=normal; recorded camera route replayed from a pristine save copy; worst 20.7 fps at 4,358 draws/frame; worst steady p99 82.45 ms, 1% lows 12.1-23.4 fps) | `build/logs/game_20261228_051941.log` |
+| Vulkan | 60.0 fps | 26.5-60.0 fps at 2,445-4,723 draws/frame (steady-state windows from frame 3000+ in the 2026-12-28 recorded-route capture; 2560x1440 windowed, resolution scale 1.50, vsync=mailbox, latency=normal; recorded camera route replayed from a pristine save copy; worst 26.5 fps at 4,723 draws/frame; worst steady p99 320.1 ms, 1% lows 3.1-27.4 fps) | `build/logs/game_20261228_070720.log` |
 
 - In the 2026-12-14 paired captures, at matched draw counts OpenGL delivered roughly **1.2x** Vulkan's
   busy-scene frame rate at ~2,600-2,800 draws/frame (54.4 fps OpenGL at 2,759 draws vs 44.2 fps Vulkan at

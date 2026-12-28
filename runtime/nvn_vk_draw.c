@@ -6341,13 +6341,34 @@ static void vk_present2(void *arg, int progress);
  * nvn_vk_present_flush_job at the tick (render thread, between two other jobs). An out-of-date swapchain found here is
  * made again at the next present (not in the middle of a frame's commands). */
 int display_present_defer(void); int display_present_due(void); void display_present_flushed(void); void display_present_done(int fight);      /* display.c */
+int display_window_hidden(void);                          /* display.c: minimised or hidden window */
 static struct { int on, suboptimal, fight, recreate; VkSwapchainKHR sc; uint32_t index; VkSemaphore rend; } g_pend;
 static volatile LONG64 g_gap_prev, g_gap_max, g_wd_beat;
+/* Consume a signalled binary semaphore whose present operation was abandoned (swapchain recreated/destroyed while the
+ * frame was kept). The command buffer already signalled it; submitting a wait with no commands clears the signal so
+ * the per-image semaphore can be used again without an invalid double-signal. */
+static void queue_consume_semaphore(VkSemaphore sem) {
+    if (!sem) return;
+    VkFence f = VK_NULL_HANDLE;
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vkCreateFence(V.device, &fi, NULL, &f) != VK_SUCCESS) return;
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    VkSubmitInfo sb = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    sb.waitSemaphoreCount = 1; sb.pWaitSemaphores = &sem; sb.pWaitDstStageMask = &stage;
+    VkResult sr = vkQueueSubmit(V.queue, 1, &sb, f);
+    if (sr == VK_SUCCESS) (void)vkWaitForFences(V.device, 1, &f, VK_TRUE, 5000000000ull);
+    else vk_ok("vkQueueSubmit (drain present semaphore)", sr);
+    vkDestroyFence(V.device, f, NULL);
+}
 static void present_flush(void) {
     if (!g_pend.on) return;
     g_pend.on = 0;
     display_present_flushed();
-    if (g_pend.sc != V.swapchain || !V.swapchain) return;      /* the swapchain was made again meanwhile: the image went with it */
+    if (g_pend.sc != V.swapchain || !V.swapchain) {            /* the swapchain was made again meanwhile: the image went with it */
+        queue_consume_semaphore(g_pend.rend);                  /* clear the frame's signal before this semaphore is reused */
+        display_present_done(g_pend.fight);                    /* keep the display pacing timeline continuous */
+        return;
+    }
     VkPresentInfoKHR pr = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pr.waitSemaphoreCount = 1; pr.pWaitSemaphores = &g_pend.rend; pr.swapchainCount = 1; pr.pSwapchains = &g_pend.sc; pr.pImageIndices = &g_pend.index;
     VkResult r = vkQueuePresentKHR(V.queue, &pr);
@@ -6611,12 +6632,15 @@ swap: ;
     g_isem = (g_isem + 1) % 8;
     if (!g_sem[g_isem][0]) { VkSemaphoreCreateInfo smi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; VKC(vkCreateSemaphore(V.device, &smi, NULL, &g_sem[g_isem][0])); VKC(vkCreateSemaphore(V.device, &smi, NULL, &g_sem[g_isem][1])); }
     VkSemaphore acq = g_sem[g_isem][0], rend = g_sem[g_isem][1];
-    int ok = V.swapchain || swapchain_create();
+    /* While the window is minimised or hidden a zero-area surface makes swapchain creation fail; do not query the
+     * surface every frame. The guest and the Vulkan command submissions continue, and the swapchain is made again
+     * as soon as the window is visible on restore. */
+    int ok = V.swapchain || (!display_window_hidden() && swapchain_create());
     InterlockedIncrement64(&g_wd_try);
     if (ok) {
         g_wd_where = 2;
         r = vkAcquireNextImageKHR(V.device, V.swapchain, 1000000000ull, acq, NULL, &index);
-        if (r == VK_ERROR_OUT_OF_DATE_KHR) { cmd_wait_all(); swapchain_destroy(); InterlockedIncrement64(&g_vk_recreated); ok = swapchain_create(); if (ok) r = vkAcquireNextImageKHR(V.device, V.swapchain, 1000000000ull, acq, NULL, &index); }
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) { cmd_wait_all(); swapchain_destroy(); InterlockedIncrement64(&g_vk_recreated); ok = !display_window_hidden() && swapchain_create(); if (ok) r = vkAcquireNextImageKHR(V.device, V.swapchain, 1000000000ull, acq, NULL, &index); }
         if (ok && r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { vk_ok("vkAcquireNextImageKHR", r); ok = 0; }
     }
     tp[7] = tk();

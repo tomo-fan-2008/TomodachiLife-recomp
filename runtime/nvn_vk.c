@@ -39,6 +39,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>                         /* Linux build: the window is an SDL window; SDL makes the surface */
 #endif
+int display_window_hidden(void);                          /* display.c: minimised or hidden window */
 #include "nvn_front.h"
 #include "gfx_options.h"
 #define P(a) ((void *)(uintptr_t)(a))                     /* guest addresses are host addresses (as in nvn_gl.c) */
@@ -513,7 +514,7 @@ int nvn_vk_init(void *hwnd) {
                                   "at best, and it can stop for an hour or more when a new scene appears.\n\nInstall your graphics card's Vulkan driver, then start the game again.";
         const char *off = getenv("SSBU_ERROR_DIALOG");
         printf("nvn_vk: %s\n", msg);
-        if (!(off && off[0] == '0') && !getenv("SSBU_SEQ") && !getenv("SSBU_PLAY") && !getenv("SSBU_PRESS") && !getenv("SSBU_SCRIPT") && !getenv("TOMO_PREPARE_ONLY"))
+        if (!(off && off[0] == '0') && !display_window_hidden() && !getenv("SSBU_SEQ") && !getenv("SSBU_PLAY") && !getenv("SSBU_PRESS") && !getenv("SSBU_SCRIPT") && !getenv("TOMO_PREPARE_ONLY"))
             MessageBoxA(NULL, msg, "Tomodachi Life", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
     }
 
@@ -615,13 +616,13 @@ static void wait_last_submit(void) {
 static void present_colour(const float rgba[4]) {
     if (!V.alive) return;
     wait_last_submit();
-    if (!V.swapchain && !swapchain_create()) { InterlockedIncrement64(&g_vk_skipped); return; }
+    if (!V.swapchain && (display_window_hidden() || !swapchain_create())) { InterlockedIncrement64(&g_vk_skipped); return; }
     uint32_t index = 0;
     VkResult r = vkAcquireNextImageKHR(V.device, V.swapchain, 1000000000ull, V.acquired, NULL, &index);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {                        /* the window changed size: a new swapchain, this frame is shown by it */
         swapchain_destroy();
         InterlockedIncrement64(&g_vk_recreated);
-        if (!swapchain_create()) { InterlockedIncrement64(&g_vk_skipped); return; }
+        if (display_window_hidden() || !swapchain_create()) { InterlockedIncrement64(&g_vk_skipped); return; }
         r = vkAcquireNextImageKHR(V.device, V.swapchain, 1000000000ull, V.acquired, NULL, &index);
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { vk_ok("vkAcquireNextImageKHR", r); InterlockedIncrement64(&g_vk_skipped); return; }
