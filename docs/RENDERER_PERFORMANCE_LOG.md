@@ -581,6 +581,12 @@ did not reproduce the reported three-level shadow cycle. The session presented 8
 cleanly, and reported zero Vulkan call failures; validation layers were off. No source change follows
 from this capture.
 
+`game_20261228_010235.log` repeats the same daytime close-up with `SSBU_VK_VALIDATE=2`. Its
+`f8000_validation_mii_contact.png` crop also shows a stable cast shadow across frames 8000–8007. The
+requested `VK_LAYER_KHRONOS_validation` was not installed, so the run fell back to no Vulkan layer;
+this is not synchronization-validation evidence. It presented 8,148 frames and exited cleanly with
+zero Vulkan call failures. The flicker remains unverified on this RTX 3070.
+
 An initial capture attempt (`game_20261228_002740.log`) is excluded: it logged that the route file could
 not be opened because `SSBU_PLAY` was relative to `build/work`. The successful runs used the correct
 `../logs/` path.
@@ -624,3 +630,37 @@ measure buffer range-resolution and ring work at a finer granularity; neither lo
 move-to-front memo searches improved the measured result. An additional descriptor write batching
 layer is not justified by this profile because descriptor writes are already grouped per draw and
 buffers are the largest measured bucket.
+
+`game_20261228_012039.log` is a fresh profile on the current Windows 10 / RTX 3070 setup at the
+user's current 2560x1440, 1.5x scale, vsync-off configuration. It used the same recorded route and
+the draw, GPU, and pass profilers, so it is not an FPS playtest. In the 7,200–7,800 busy-fight
+windows, batch replay reached 29.91–35.02 ms/frame, with 21.15–25.08 ms/frame in draw preparation;
+GPU wait was 0.89–0.98 ms/frame. The reported battle interval averaged 31.4 FPS, but this instrumented
+fight run is not a README sample. A temporary 8-versus-16-entry recent-range memo comparison did not
+show a stable lookup-hit or draw-preparation improvement; the experiment was reverted. The run
+presented 8,294 frames and exited cleanly with zero Vulkan call failures. Its validation count was
+zero because the layer was inactive. No renderer source change or README FPS update follows from it.
+
+`game_20261228_013235.log` is a further 2560x1440, 1.5x scale Vulkan run with the same route and
+`TOMO_FLICKER_SAMPLE_AT=8000`. The route reached only 6,864 presented frames in 198 seconds, so the
+eight-frame sample did not fire. Vulkan reported zero call failures, zero swapchain recreations, and
+zero events in its near-white flash detector. That detector reads the game's window texture before
+the swapchain present, so this run does not rule out a presentation-only flicker and does not verify
+the reported shadow cycle.
+
+`game_20261228_013727.log` and `game_20261228_014203.log` test the supported
+`SSBU_VK_BARRIER_ALL=2` diagnostic, which uses layout-specific barriers in even 300-frame windows
+and broad `ALL_COMMANDS` barriers in odd windows. The frame-6000 sample is in an even window; the
+frame-6300 sample is in an odd window. Both eight-picture sequences are visually consistent apart
+from expected Mii mouth animation, and both runs exited with zero Vulkan call failures and no
+near-white flashes. The route changed from one resident-reaction scene to another between the two
+samples, so this is not a controlled same-scene comparison and does not verify the reported shadow
+cycle. The captures are of the pre-present window texture; no barrier change is justified by this
+evidence.
+
+`game_20261228_014700.log` exercises the mailbox presentation mode and the renderer's 60 Hz clock
+with `SSBU_VK_PRESENT=mailbox`, `SSBU_PACE=clock`, and `SSBU_PACE_HOLD=1`. It presented 8,697 frames
+with zero failed presents, zero swapchain recreations, and a clean shutdown. The run is not an FPS
+playtest and did not visually verify the shadow cycle. The machine was at 143.990 Hz, so the existing
+`vsync=off` setting selected Vulkan immediate mode; the local graphics configuration is now set to
+`vsync=mailbox` to avoid tearing while retaining the 60 Hz game clock.
