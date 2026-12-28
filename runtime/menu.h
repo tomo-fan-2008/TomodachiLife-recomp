@@ -34,6 +34,7 @@ int  menu_frame(int width, int height, MenuDraw *out);      /* 1 = something to 
 const unsigned char *menu_font_rgba(int *w, int *h);         /* the font atlas, after the first menu_frame that returned 1 */
 int  menu_shot_wanted(char *path, int n);                    /* SSBU_MENU_TEST: 1 = read the swapchain image back after drawing this frame, into path */
 void menu_shot_done(const char *path, int w, int h, int ok); /* the BMP was written (or not) */
+void menu_vk_swapshot(uint32_t image, int64_t frame);        /* SSBU_VK_SWAPSHOT: read one Vulkan presented image back without opening the menu */
 
 #ifdef __cplusplus
 }

@@ -20,7 +20,7 @@ static struct {
     VkImage font; VMem font_mem; VkImageView font_view; VkSampler sampler; VkBuffer font_stage; VMem font_stage_mem; int font_ok;
     VkSwapchainKHR views_sc; VkImageView views[16];
     VkBuffer vb[MU_RING], ib[MU_RING]; VMem vbm[MU_RING], ibm[MU_RING]; uint64_t vcap[MU_RING], icap[MU_RING]; int ring;
-    VkBuffer shot; VMem shot_mem; int shot_pending, shot_w, shot_h; char shot_path[300];
+    VkBuffer shot; VMem shot_mem; int shot_pending, shot_w, shot_h, shot_swapchain; char shot_path[300];
     LONG64 frames;
 } g_mu;
 
@@ -167,7 +167,43 @@ static void mu_shot_write(void) {
         ok = !fclose(f) && ok;
     }
     vkDestroyBuffer(V.device, g_mu.shot, NULL); vmem_free(g_mu.shot_mem); g_mu.shot = NULL;
-    menu_shot_done(g_mu.shot_path, w, h, ok);
+    if (g_mu.shot_swapchain) printf("nvn_vk_swapshot: frame capture %s %dx%d %s\n", g_mu.shot_path, w, h, ok ? "written" : "NOT written");
+    else menu_shot_done(g_mu.shot_path, w, h, ok);
+    g_mu.shot_swapchain = 0;
+}
+void menu_vk_swapshot(uint32_t index, int64_t frame) {
+    static int target = -2, done;
+    static char dir[240];
+    if (target == -2) {
+        const char *e = getenv("SSBU_VK_SWAPSHOT");
+        target = e && e[0] ? atoi(e) : -1;
+        const char *d = getenv("SSBU_VK_SWAPSHOT_DIR");
+        snprintf(dir, sizeof dir, "%s", d && d[0] ? d : "flicker");
+        if (target >= 0) printf("nvn_vk_swapshot: frame %d will be saved from the actual swapchain image in %s\n", target, dir);
+    }
+    if (target < 0) return;
+    mu_shot_write();
+    if (done) return;
+    if (frame != target) return;
+    if (!g_mu_shot_src) {
+        printf("nvn_vk_swapshot: the surface does not support TRANSFER_SRC; no capture made\n");
+        done = 1;
+        return;
+    }
+    int W = (int)V.extent.width, H = (int)V.extent.height;
+    if (index >= V.image_count || W <= 0 || H <= 0) { done = 1; return; }
+    CreateDirectoryA(dir, NULL);
+    snprintf(g_mu.shot_path, sizeof g_mu.shot_path, "%s\\swap_%lld.bmp", dir, (long long)frame);
+    g_mu.shot = vbuf_new((uint64_t)W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &g_mu.shot_mem);
+    image_barrier(V.images[index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy cp;
+    memset(&cp, 0, sizeof cp);
+    cp.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; cp.imageSubresource.layerCount = 1;
+    cp.imageExtent.width = (uint32_t)W; cp.imageExtent.height = (uint32_t)H; cp.imageExtent.depth = 1;
+    vkCmdCopyImageToBuffer(R.cmd, V.images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_mu.shot, 1, &cp);
+    image_barrier(V.images[index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    g_mu.shot_w = W; g_mu.shot_h = H; g_mu.shot_pending = 1; g_mu.shot_swapchain = 1; done = 1;
+    printf("nvn_vk_swapshot: queued actual swapchain image for frame %lld: %s\n", (long long)frame, g_mu.shot_path);
 }
 static void menu_vk_draw(uint32_t index) {
     if (!menu_enabled() || g_mu.failed) return;

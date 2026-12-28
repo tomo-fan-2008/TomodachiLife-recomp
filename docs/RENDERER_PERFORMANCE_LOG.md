@@ -664,3 +664,22 @@ with zero failed presents, zero swapchain recreations, and a clean shutdown. The
 playtest and did not visually verify the shadow cycle. The machine was at 143.990 Hz, so the existing
 `vsync=off` setting selected Vulkan immediate mode; the local graphics configuration is now set to
 `vsync=mailbox` to avoid tearing while retaining the 60 Hz game clock.
+
+`game_20261228_015310.log` then verified the local `vsync=mailbox` configuration without presentation
+environment overrides. At 144.012 Hz, Vulkan selected mailbox and presented 8,007 frames with zero
+failed presents, zero swapchain recreations, and a clean shutdown. `latency=lowest` was still active,
+so `display.c` deliberately presented each finished frame as soon as ready instead of holding it for
+the 60 Hz tick; mailbox avoids tearing, but this run does not establish even frame cadence. The
+frame-8000..8007 BMPs show no obvious scene or shadow blink in their wide island view, but they are
+saved before presentation and the Miis are small. A title-targeted Windows capture produced no
+usable frames. The three-frame shadow shimmer and any presentation-only flicker remain unverified.
+
+`game_20261228_050217.log` validates the new one-frame actual-swapchain capture path with
+`SSBU_VK_SWAPSHOT=8000` and `SSBU_VK_SWAPSHOT_DIR=../work/swapshot_capture` on the same recorded
+island route and a copied playtest save. The readback wrote
+`build/work/swapshot_capture/swap_8000.bmp` at 2240x1260. The run presented 10,044 frames and exited
+cleanly with zero Vulkan call failures; no validation layer was active. This confirms readback works
+on the RTX 3070 surface and captures after the blit/overlay path. Flushing the readback added an
+82 ms hitch to the following frame, so this diagnostic run is not performance evidence. A single
+frame does not verify the reported three-frame shimmer. Repeating the hook at selected frame numbers
+can include actual swapchain images without opening the settings menu.

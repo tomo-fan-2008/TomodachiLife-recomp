@@ -280,8 +280,9 @@ static int swapchain_create(void) {
     ci.imageExtent = ext;
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    {   const char *mt = getenv("SSBU_MENU_TEST");             /* U1, test only: the settings menu's picture is read back from the swapchain image */
-        g_mu_shot_src = mt && mt[0] && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    {   const char *mt = getenv("SSBU_MENU_TEST");             /* U1 and flicker diagnostics: read back a swapchain image only when explicitly requested */
+        const char *ss = getenv("SSBU_VK_SWAPSHOT");
+        g_mu_shot_src = ((mt && mt[0]) || (ss && ss[0])) && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         if (g_mu_shot_src) ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT; }
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.preTransform = caps.currentTransform;
