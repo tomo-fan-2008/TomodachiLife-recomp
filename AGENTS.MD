@@ -13,6 +13,8 @@
 - Don't remove functionality just to simplify implementation.
 - Don't modify generated files unless necessary.
 - Explain significant architectural changes.
+- Keep user-facing documentation concise; avoid enumerating every function name.
+- Do not overshare internal details or sensitive information in logs, commits, or documentation.
 
 ## Testing
 - Build the project after making changes.
