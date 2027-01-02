@@ -354,9 +354,15 @@ def game_import_lib(objdir):
     return lld_def_lib(d, os.path.join(objdir, 'ssbu_game_import.lib'))
 
 
+# The renderer's two translation units (nvn_vk.c takes the other nvn_vk*.c files in) run ~4,000 draws a frame on one thread.
+RENDER_SRC = ('nvn_vk.c', 'nvn_gl.c')
+
+
 def compile_host(job):
     src, obj = job
     flags = CXX_FLAGS if src.endswith('.cpp') else HOST_FLAGS
+    if os.path.basename(src) in RENDER_SRC:
+        flags = [os.environ.get('RECOMP_RENDER_OPT', '-O2') if f == '-O1' else f for f in flags]
     if TARGET_ANDROID and os.path.basename(src) == 'boot.c':
         flags = flags + ['-Dmain=tomo_main']        # android_main.c's SDL_main calls it
     r = subprocess.run([CLANG, '-c'] + flags + [src, '-o', obj], capture_output=True, text=True, errors='replace')
