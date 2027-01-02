@@ -316,6 +316,27 @@ static int swapchain_create(void) {
     return 1;
 }
 
+/* VK_SUBOPTIMAL_KHR says the swapchain still presents correctly but no longer matches the surface exactly. Rebuilding it
+ * costs a vkDeviceWaitIdle (a whole-GPU drain plus image and view re-creation), and a driver that keeps answering SUBOPTIMAL
+ * for a size it will not change (a scaled-DPI or compositor-resized window) made every present pay that. Only an OUT_OF_DATE
+ * result, or a surface whose size really differs from the swapchain's, is worth the rebuild. SSBU_VK_SUBOPT=1 restores
+ * "every SUBOPTIMAL rebuilds". Android keeps the old rule (its pre-rotation case is decided by the compositor, not the size). */
+static int swapchain_suboptimal_rebuild(void) {
+    static int force = -1, logged;
+    if (force < 0) { const char *e = getenv("SSBU_VK_SUBOPT"); force = e && atoi(e) ? 1 : 0; }
+#ifdef __ANDROID__
+    force = 1;
+#endif
+    if (force || !V.swapchain) return 1;
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(V.gpu, V.surface, &caps) != VK_SUCCESS) return 1;
+    VkExtent2D ext = caps.currentExtent;
+    if (ext.width == 0xffffffffu) return 0;              /* the surface leaves the size to the swapchain: nothing to match */
+    if (ext.width != V.extent.width || ext.height != V.extent.height) return 1;
+    if (!logged) { logged = 1; printf("nvn_vk: the surface reported VK_SUBOPTIMAL_KHR at an unchanged size (%ux%u): the swapchain is kept (SSBU_VK_SUBOPT=1 rebuilds it)\n", ext.width, ext.height); fflush(stdout); }
+    return 0;
+}
+
 /* ---------------------------------------------------------------- start */
 static void *vk_sym(const char *name) {
     void *p = (void *)GetProcAddress(V.loader, name);
@@ -664,7 +685,7 @@ static void present_colour(const float rgba[4]) {
     pr.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     pr.waitSemaphoreCount = 1; pr.pWaitSemaphores = &V.rendered; pr.swapchainCount = 1; pr.pSwapchains = &V.swapchain; pr.pImageIndices = &index;
     r = vkQueuePresentKHR(V.queue, &pr);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || suboptimal) { swapchain_destroy(); InterlockedIncrement64(&g_vk_recreated); }      /* made again at the next present */
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || ((r == VK_SUBOPTIMAL_KHR || suboptimal) && swapchain_suboptimal_rebuild())) { swapchain_destroy(); InterlockedIncrement64(&g_vk_recreated); }      /* made again at the next present */
     else vk_ok("vkQueuePresentKHR", r);
     InterlockedIncrement64(&g_vk_frames);
 }

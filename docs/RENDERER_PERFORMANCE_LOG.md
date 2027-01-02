@@ -720,3 +720,16 @@ Steady busy-island windows from that run, at or above 2,000 draws/frame:
 
 This run updates the Vulkan README row. It does not update OpenGL numbers. The 250-vs-0 split A/B
 comparison above remains directional because the replay scenes were not frame-matched.
+
+### 2026-12-31 (session note): swapchain rebuilds on `VK_SUBOPTIMAL_KHR`
+
+Static audit only; **not built on Windows and not playtested** (no GPU, game data or Windows toolchain in that session).
+
+- Finding: every `VK_SUBOPTIMAL_KHR` from acquire or present destroyed and re-created the swapchain
+  (`vkDeviceWaitIdle`, a full GPU drain). The spec keeps a suboptimal swapchain presentable, so a driver that keeps
+  answering SUBOPTIMAL at an unchanged size (scaled DPI, compositor-resized window) would pay that drain every frame.
+- Change: `swapchain_suboptimal_rebuild()` (`nvn_vk.c`) rebuilds on SUBOPTIMAL only when the surface's current extent
+  differs from the swapchain's; `OUT_OF_DATE` always rebuilds. `SSBU_VK_SUBOPT=1` restores the old rule; Android keeps it.
+- To confirm: the `g_vk_recreated` count in the `nvn_vk` summary line should stay near 0 over a long run, and the log
+  prints one `the surface reported VK_SUBOPTIMAL_KHR at an unchanged size` line if this path was ever hit. If that line
+  never appears on a machine, this change is a no-op there.
