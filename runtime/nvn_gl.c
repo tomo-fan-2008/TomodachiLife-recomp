@@ -2560,10 +2560,8 @@ static void rt_note_cpu_read(Tex *t, const View *v) {
  * the far background still took a glow pulse's pink tint for single frames.) Measured: the game never changes a copied
  * range between its submission and its next flush, sync wait or present (TOMO_SNAP_FLUSHCHECK=1), so the copy holds what
  * the console's GPU reads. Cost: 0.07-0.6 ms a batch on the game's thread (100-1100 KB). TOMO_SNAP=0: off, as before. */
-#define SNAP_MAX_UBO 65536
-#define SNAP_MAX_VBUF 32768
 typedef struct { uint64_t addr, size; size_t off, aoff; LONG64 emu_at; uint32_t aserial; int state; } SnapEnt;      /* state: 0 not looked at in the replay, 1 guest memory, 2 the copy (uploaded at aoff) */
-typedef struct SnapSet { SnapEnt *e; unsigned cap, n; int bad; uint8_t *data; size_t len, dcap; LONG64 emu; uint64_t inval_seq; struct SnapSet *next; volatile LONG ready; } SnapSet;   /* inval_seq: deferred-invalidate watermark at snap_begin (below) */
+typedef struct SnapSet { SnapEnt *e; unsigned cap, n; int bad; uint8_t *data; size_t len, dcap; LONG64 emu; uint64_t inval_seq; struct SnapSet *next; volatile LONG ready; uint64_t *seen; } SnapSet;   /* inval_seq: deferred-invalidate watermark at snap_begin (below) */
 static SnapSet *g_snap_cur;                              /* the batch being replayed (render thread) */
 static SnapSet *g_snap_pool;                             /* sets to use again (g_snap_lock) */
 static SRWLOCK g_snap_lock = SRWLOCK_INIT;
@@ -4343,7 +4341,7 @@ static const char *const k_op_name[OP_COUNT] = {
     "DispatchComputeIndirect", "SetRenderEnable", "ResetCounter", "ReportCounter", "ReportValue", "FenceSync", "WaitSync", "SignalEvent", "WaitEvent",
     "BindCoverageModulationTable", "DebugGroup", "DrawTexture", "BindDeferred"};
 
-typedef struct { uint8_t *data; size_t len; uint32_t gen, model_cmd, model_ctrl, dispatches; int finalized, r_n, inv_k; uint64_t inv_off, inv_size; LONG64 created, used, inval; uint64_t r_pool[4], r_lo[4], r_hi[4]; } List;   /* r_*: the game's command memory the list occupies; inval: frame + 1 at which the game gave that memory out again */
+typedef struct { uint8_t *data; size_t len; uint32_t gen, model_cmd, model_ctrl, dispatches; int finalized, r_n, inv_k; uint64_t inv_off, inv_size; LONG64 created, used, inval; uint64_t r_pool[4], r_lo[4], r_hi[4]; uint64_t *bind; } List;   /* r_*: the game's command memory the list occupies; inval: frame + 1 at which the game gave that memory out again */
 static LONG64 g_list_bytes;
 static int g_listlog_dbg;      /* TOMO_LISTLOG=1: calls of lists whose memory the game had given out again */
 static List *g_lists;
@@ -4512,8 +4510,46 @@ static void lb_list(int i, int add) {               /* list i into (add) or out 
 }
 static volatile LONG64 g_lp_inv_n, g_lp_inv_t, g_lp_inv_wait, g_lp_reg_n, g_lp_reg_wait;      /* TOMO_LISTPROF=1 (TEST): list table costs */
 static int g_lp_on = -1;
+/* What the submission copies need of a list (snap_list): the small uniform and vertex ranges it binds and the lists it calls:
+ * [ranges, calls, address and size of each range ..., handles ...]. Made when the recording ends, on the thread that recorded it
+ * (the commands are in its cache); walking 4.7 MB of commands at every submission took the game's thread over 2 ms. NULL: none. */
+#define SNAP_MAX_UBO 65536
+#define SNAP_MAX_VBUF 32768
+static uint64_t *list_bind(const uint8_t *data, size_t len) {
+    static __declspec(thread) uint64_t *r, *h;
+    static __declspec(thread) size_t rc, hc;
+    size_t nr = 0, nh = 0;
+    for (size_t off = 0; data && off + sizeof(Cmd) <= len;) {
+        const Cmd *m = (const Cmd *)(data + off);
+        const uint8_t *blob = BLOB(m);
+        if (m->size < sizeof(Cmd)) break;
+        if (m->op == OP_UBO || m->op == OP_VBUF) {
+            const int n = (int)m->a[m->op == OP_UBO ? 2 : 1], top = m->op == OP_UBO ? 16 : 32;
+            const uint64_t max = m->op == OP_UBO ? SNAP_MAX_UBO : SNAP_MAX_VBUF;
+            for (int i = 0; i < n && i < top; i++) {
+                uint64_t e[2];
+                memcpy(e, blob + i * 16, 16);
+                if (!e[0] || !e[1] || e[1] > max) continue;
+                size_t k = nr > 24 ? nr - 24 : 0;      /* (a draw's bindings mostly repeat the one's before) */
+                while (k < nr && (r[k * 2] != e[0] || r[k * 2 + 1] != e[1])) k++;
+                if (k < nr) continue;
+                if (nr == rc) { rc = rc ? rc * 2 : 256; r = realloc(r, rc * 16); }
+                r[nr * 2] = e[0]; r[nr++ * 2 + 1] = e[1];
+            }
+        } else if (m->op == OP_CALL) for (int i = 0; i < (int)m->a[0]; i++) {
+            if (nh == hc) { hc = hc ? hc * 2 : 256; h = realloc(h, hc * 8); }
+            memcpy(&h[nh++], blob + i * 8, 8);
+        }
+        off += m->size;
+    }
+    if (!nr && !nh) return NULL;
+    uint64_t *b = malloc((2 + nr * 2 + nh) * 8);
+    b[0] = nr; b[1] = nh; memcpy(b + 2, r, nr * 16); memcpy(b + 2 + nr * 2, h, nh * 8);
+    return b;
+}
 static uint64_t list_register(uint8_t *data, size_t len, uint32_t model_cmd, uint32_t model_ctrl, uint32_t dispatches, const CmdBuf *cb) {
     if (!data) data = malloc(8);                       /* an empty recording is still a valid handle */
+    uint64_t *bind = list_bind(data, len);
     LONG64 lp0 = g_lp_on > 0 ? pf_now() : 0;
     AcquireSRWLockExclusive(&g_list_lock);
     if (g_lp_on > 0) { InterlockedIncrement64(&g_lp_reg_n); InterlockedExchangeAdd64(&g_lp_reg_wait, pf_now() - lp0); }
@@ -4528,7 +4564,7 @@ static uint64_t list_register(uint8_t *data, size_t len, uint32_t model_cmd, uin
         }
         i = g_list_count++;
     }
-    g_lists[i].data = data; g_lists[i].len = len; g_lists[i].created = g_st.frames; g_lists[i].used = -1;
+    g_lists[i].data = data; g_lists[i].len = len; g_lists[i].bind = bind; g_lists[i].created = g_st.frames; g_lists[i].used = -1;
     g_lists[i].model_cmd = model_cmd; g_lists[i].model_ctrl = model_ctrl; g_lists[i].dispatches = dispatches; g_lists[i].finalized = 0;
     g_lists[i].inval = 0; g_lists[i].r_n = cb->r_n;
     for (int k = 0; k < cb->r_n; k++) { g_lists[i].r_pool[k] = cb->r_pool[k]; g_lists[i].r_lo[k] = cb->r_lo[k]; g_lists[i].r_hi[k] = cb->r_hi[k]; }
@@ -4618,7 +4654,7 @@ static void list_collect(void) {
         if (l->finalized || (l->inval && g_st.frames + 1 - l->inval > 4) || (!l->r_n && g_st.frames - last > 120) || (over && g_st.frames - last > 600)) {
             g_list_bytes -= (LONG64)l->len;
             lb_list(i, 0);
-            free(l->data); l->data = NULL; l->gen++; g_list_free[g_list_free_n++] = i;
+            free(l->data); l->data = NULL; free(l->bind); l->bind = NULL; l->gen++; g_list_free[g_list_free_n++] = i;
         }
     }
     if (over) { static int nlog; logf_limited(&nlog, 5, "nvn_gl: recorded command lists above %lld MB: lists unused for 20 s dropped (%lld MB left)\n", (long long)(cap >> 20), (long long)(g_list_bytes >> 20)); }
@@ -7895,19 +7931,20 @@ static void snap_range(SnapSet *s, uint64_t addr, uint64_t size, uint64_t max) {
 }
 /* The ranges a batch binds: uniform and vertex buffers. Not the arrays of deferred binds (the game may fill those after the
  * submission) nor storage buffers (the GPU writes them). */
+#define SNAP_SEEN 16384                                   /* by handle, hashed; a collision walks a list twice, nothing else */
 static void snap_list(SnapSet *s, uint64_t handle, int depth) {
-    size_t len = 0;
-    uint8_t *data = list_lookup(handle, &len);
-    for (size_t off = 0; data && off + sizeof(Cmd) <= len;) {
-        const Cmd *m = (const Cmd *)(data + off);
-        const uint8_t *blob = BLOB(m);
-        uint64_t r[2];
-        if (m->size < sizeof(Cmd)) break;
-        if (m->op == OP_UBO) for (int i = 0; i < (int)m->a[2] && i < 16; i++) { memcpy(r, blob + i * 16, 16); snap_range(s, r[0], r[1], SNAP_MAX_UBO); }
-        else if (m->op == OP_VBUF) for (int i = 0; i < (int)m->a[1] && i < 32; i++) { memcpy(r, blob + i * 16, 16); snap_range(s, r[0], r[1], SNAP_MAX_VBUF); }
-        else if (m->op == OP_CALL && depth < 8) for (int i = 0; i < (int)m->a[0]; i++) { uint64_t h; memcpy(&h, blob + i * 8, 8); snap_list(s, h, depth + 1); }
-        off += m->size;
-    }
+    /* once a batch: a model's list is called for every shadow cascade and pass, ~10,400 calls a frame on a busy island (3.3 ms
+     * on the game's thread, and the render thread waits for the copies before its first draw) */
+    if (s->seen) { uint64_t *k = &s->seen[(handle * 0x9E3779B97F4A7C15ULL) >> 50]; if (*k == handle) return; *k = handle; }
+    const uint64_t *b = NULL;
+    const uint32_t i = (uint32_t)handle - 1;
+    AcquireSRWLockShared(&g_list_lock);
+    if (handle && i < (uint32_t)g_list_count && g_lists[i].data && (g_lists[i].gen & 0x7fffffff) == (uint32_t)(handle >> 32)) { b = g_lists[i].bind; g_lists[i].used = g_st.frames; }
+    ReleaseSRWLockShared(&g_list_lock);
+    if (!b) return;
+    const uint64_t nr = b[0], nh = b[1];
+    for (uint64_t k = 0; k < nr; k++) snap_range(s, b[2 + k * 2], b[3 + k * 2], SNAP_MAX_UBO);
+    if (depth < 8) for (uint64_t k = 0; k < nh; k++) snap_list(s, b[2 + nr * 2 + k], depth + 1);
 }
 static struct { uint64_t addr, size, h; } g_sfc[8192];      /* TEST: TOMO_SNAP_FLUSHCHECK=1: copied ranges the game changes before its next flush, sync wait or present */
 static int g_sfc_n, g_sfc_on = -1;
@@ -7937,6 +7974,7 @@ static SnapSet *snap_begin(void) {                         /* game thread, at th
 }
 static void snap_fill(SnapSet *s, const uint64_t *handles, int count) {      /* game thread, after the batch is posted */
     LONG64 t0 = pf_now();
+    if (!s->seen) s->seen = calloc(SNAP_SEEN, sizeof *s->seen); else memset(s->seen, 0, SNAP_SEEN * sizeof *s->seen);
     for (int i = 0; i < count; i++) snap_list(s, handles[i], 0);
     if (g_sfc_on < 0) g_sfc_on = getenv("TOMO_SNAP_FLUSHCHECK") != NULL;
     if (g_sfc_on > 0) for (unsigned i = 0; i < s->cap && g_sfc_n < 8192; i++) if (s->e[i].addr) { g_sfc[g_sfc_n].addr = s->e[i].addr; g_sfc[g_sfc_n].size = s->e[i].size; g_sfc[g_sfc_n++].h = mem_hash(s->data + s->e[i].off, (size_t)s->e[i].size, 1); }
