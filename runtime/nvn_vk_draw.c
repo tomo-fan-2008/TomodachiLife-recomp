@@ -6738,7 +6738,8 @@ static void prep_first_hold(LONG64 frame) {
     }
     fflush(stdout);
 }
-static void vk_present(void *arg) { vk_present2(arg, 0); ef_frame_end(); }
+static void dq_frame(long long frame);
+static void vk_present(void *arg) { vk_present2(arg, 0); ef_frame_end(); dq_frame(nvn_front_frame_next()); }
 #ifdef __ANDROID__
 /* The app in the background: its surface is dead. The render thread stands here, so the game's threads wait for it as for a long
  * frame; when the app is back it draws to a new surface of the window Android gave it. */
@@ -7265,6 +7266,7 @@ static void pcache_save(void) {
 }
 #endif
 #include "nvn_vk_wd.c"                             /* session 12: the freeze watchdog (wd_start / wd_stop) */
+#include "nvn_vk_dq.c"                             /* 2027-01-02: the driver thread (dq_init, dq_frame) */
 static void vkd_init(void) {
 #define X(n) n = (PFN_##n)vkGetDeviceProcAddr(V.device, #n); if (!n) vkd_fail("the device has no " #n);
     VKD(X)
@@ -7286,6 +7288,7 @@ static void vkd_init(void) {
 #undef X3
     }
     printf("nvn_vk: descriptors: buffers (set 0) %s, textures (set 1) one set per distinct binding list per command buffer\n", D.has_push ? "pushed (VK_KHR_push_descriptor)" : "one allocated set per draw");
+    dq_init();                                     /* (after the last function pointer) */
     vkGetPhysicalDeviceMemoryProperties(V.gpu, &D.mp);
     for (int i = 0; i < NSLOT; i++) {
         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
