@@ -332,6 +332,9 @@ static struct {
 
 static void probe_pass(void);
 static void bc_rt_flush(void);
+static Tex *g_el_pend[4]; static int g_el_npend;      /* early landing: targets of the open pass the game will read back */
+static void el_record(void);
+static void el_target(Tex *t);
 /* Graphics-stage SSBO writes (2026-12-16 barrier audit): a vertex/fragment stage that writes a storage buffer
  * (671 fragment variants in the prepared cache, the occlusion-flag writers; no vertex writers) used to be bound the
  * ring copy like a reader, so its writes vanished with the ring slot. OpenGL binds a kept CBuf instead and copies it
@@ -356,7 +359,7 @@ static void pass_end_at(int line) {
     if (!R.in_pass) return;
     if (g_pe_on < 0) g_pe_on = getenv("SSBU_VK_PASSWHY") && atoi(getenv("SSBU_VK_PASSWHY"));
     if (g_pe_on && line > 0 && line < 8192) g_pe_n[R.pass_w <= 4 && R.pass_h <= 4 ? 0 : 1][line]++;
-    vkCmdEndRendering(R.cmd); R.in_pass = 0; R.pk_valid = 0; R.vi_dirty = 1; CKPT_OP("pass end (w, h)", 0, R.pass_w, R.pass_h, 0); probe_pass(); bc_rt_flush();
+    vkCmdEndRendering(R.cmd); R.in_pass = 0; R.pk_valid = 0; R.vi_dirty = 1; CKPT_OP("pass end (w, h)", 0, R.pass_w, R.pass_h, 0); probe_pass(); bc_rt_flush(); if (g_el_npend) el_record();
 }
 #define pass_end() pass_end_at(__LINE__)
 static void pass_why_report(void) {
@@ -413,6 +416,10 @@ static LONG64 g_fu_frames, g_fu_total, g_fu_linked, g_fu_made, g_fu_newsig, g_fu
  * GPU wait was similar. Default NVIDIA to the lower CPU overhead; retain 250 elsewhere until measured there. The
  * override remains available for both. 0 disables only draw-count-triggered splits; non-NVIDIA behavior is unchanged. */
 #define VK_SPLIT_DEFAULT 250
+/* NVIDIA, 2027-01-02: off since 2026-12-28, when the game's read-backs (EARLY LANDING) hid the gain. With nothing submitted
+ * before the replay ended, replay and GPU ran one after the other: ~14 + 12 ms a frame on the island. One run, 4,400 draws a
+ * frame: 150 draws 40.9 fps, 300 39.8, 600 35.3, 1000 34.8. */
+#define VK_SPLIT_NV 150
 static LONG64 g_tl_t0, g_tl_first, g_tl_last, g_tl_sum[8], g_tl_n;      /* sums: 0 first submission, 1 last submission, 2 present job, 3 fence waits (count), 4 fence wait ticks, 5 end of a fence wait after the batch start */
 static void slot_wait(Slot *s) {
     if (!s->pending) return;
@@ -1721,7 +1728,7 @@ static int alias_copy(Tex *from, Tex *to) {          /* every level and layer of
     vt_layout(s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); vt_layout(d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdCopyImage(R.cmd, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)n, rg);
     d->shadow_ok = 0;                    /* the destination's texels just changed: its sampled-while-bound copy is stale (issue #41) */
-    to->gpu_written = 1; g_alias_copies++;
+    to->gpu_written = 1; to->rb_landed = 0; g_alias_copies++;
     if (bdlog_on() && (bd_tex(from) || bd_tex(to))) printf("bdlog: frame %lld alias_copy %llx(rt%lld) -> %llx %dx%d fmt0x%x\n", (long long)nvn_front_frame_next(), (unsigned long long)from->guest, from->rt_tick, (unsigned long long)to->guest, to->b.width, to->b.height, (int)to->b.format);
     return 1;
 }
@@ -2569,7 +2576,7 @@ static int pass_begin(void) {
     if (R.in_pass) return 1;
     g_discard_gen++;
     LONG64 pb0 = g_dprof > 0 ? tk() : 0;   /* DRAWPROF sub-split of this pass begin (see PB_ADD) */
-    if (g_split < 0) { const char *e = getenv("SSBU_VK_SPLIT"); g_split = e ? atoi(e) : V.props.vendorID == 0x10DE ? 0 : VK_SPLIT_DEFAULT; }
+    if (g_split < 0) { const char *e = getenv("SSBU_VK_SPLIT"); g_split = e ? atoi(e) : V.props.vendorID == 0x10DE ? VK_SPLIT_NV : VK_SPLIT_DEFAULT; }
     if (g_split > 0 && R.recording && g_cmd_draws >= g_split) { cmd_submit(NULL, NULL); g_splits++; }      /* round 16: the GPU starts on what is recorded so far (a pass has just ended: nothing is cut in two) */
     /* issue #45: drivers that charge a pool for every descriptor of a layout (Mesa: 61 KB per texture set of the stage libraries' layout) filled 16 pools in one frame. A slot keeps its pools, so this bounds what they hold */
     if (R.recording && R.slot[R.cur].ipool >= 16) { cmd_submit(NULL, NULL); g_pool_splits++; }
@@ -2609,7 +2616,7 @@ static int pass_begin(void) {
         VTex *vt = vt_get(t);
         PB_ADD(DPP_PB_VTGET);
         if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { nvn_vk_missing("a depth format bound as colour target"); continue; }
-        alias_pull_vk(t); nvn_front_rt_note(t); rt_note_cpu_read_vk(t, target_level(&R.col[i]));
+        alias_pull_vk(t); nvn_front_rt_note(t); rt_note_cpu_read_vk(t, target_level(&R.col[i])); if (t->cpu_read) el_target(t);
         PB_ADD(DPP_PB_ALIAS);
         t->gpu_written = 1;
         if (bdlog_on() && bd_tex(t)) { static LONG64 bf = -1; static Tex *bt; LONG64 bf_now = nvn_front_frame_next(); if (bf_now != bf || bt != t) { bf = bf_now; bt = t; printf("bdlog: frame %lld pass target%d mem %p guest %llx level %d rt %lld\n", (long long)bf_now, i, (void *)t->mem, (unsigned long long)t->guest, target_level(&R.col[i]), t->rt_tick); if (t == g_bd_fresh && bf_now > 2500 && bf_now - g_bd_fresh_frame < 30) { g_bd_dump = t; if (!g_flk_log) { CreateDirectoryA("flicker", NULL); printf("bdlog: frame %lld fresh-capture draw log on%c", (long long)bf_now, 10); fflush(stdout); g_flk_log = 3; } } } }
@@ -4053,6 +4060,52 @@ static int cb_overlap(uint64_t addr, uint64_t size) {
 /* CPU-side commands that read or overwrite guest memory must first observe any compute
  * writes held in a Vulkan buffer. Match OpenGL's cbuf_flush_if: land only overlapping
  * kept ranges, and submit/wait only when a live or pending buffer overlaps. */
+/* EARLY LANDING (2027-01-02). The game reads a small target back each frame (the picking texture), always last frame's copy of
+ * two: finished long ago. nvnMemoryPoolInvalidateMappedRange still queued behind the replay of the frame being drawn and then
+ * waited for the whole GPU; a compute result of the frame before (the shadow fit) stood behind the whole replay in the same way.
+ * Ranges the game invalidates are remembered; a target inside one is copied to host memory in the submission that drew it, and
+ * both kinds go to guest memory when the GPU has finished them: at the game's own fence wait (as rb_land on OpenGL) and at the
+ * start of a batch. The invalidate then finds nothing outstanding; otherwise it takes the old path.
+ * SSBU_VK_EARLYLAND=0: as before, 2: in-run A/B (off in the odd 300-frame windows), check: compared with the old path. */
+static int el_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_EARLYLAND"); on = e && !strcmp(e, "check") ? 3 : e ? atoi(e) : 1; } return on == 2 ? !((nvn_front_frame_next() / 300) & 1) : on; }
+#define EL_RANGES 16
+static struct { volatile LONG64 addr, size; volatile LONG landed, writes; LONG seen; } g_el_range[EL_RANGES];      /* written by guest threads, read here: a torn pair only misses */
+static volatile LONG g_el_next;
+static LONG64 g_el_tex, g_el_cb;
+void nvn_vk_inval_learn(uint64_t addr, uint64_t size) {
+    if (!el_on() || size > (256u << 10)) return;
+    for (int i = 0; i < EL_RANGES; i++) if ((uint64_t)g_el_range[i].addr == addr && (uint64_t)g_el_range[i].size >= size) return;
+    int i = (int)((uint32_t)(InterlockedIncrement(&g_el_next) - 1) % EL_RANGES);
+    g_el_range[i].size = 0; g_el_range[i].addr = (LONG64)addr; g_el_range[i].size = (LONG64)size;
+}
+static int el_known(uint64_t addr, uint64_t size) {      /* one remembered range holds all of it */
+    for (int i = 0; i < EL_RANGES; i++) {
+        uint64_t a = (uint64_t)g_el_range[i].addr, s = (uint64_t)g_el_range[i].size;
+        if (s && a <= addr && addr + size <= a + s) return 1;
+    }
+    return 0;
+}
+static void el_written(uint64_t addr, uint64_t size) {      /* =check: the GPU is given the range to write again */
+    if (el_on() == 3) for (int i = 0; i < EL_RANGES; i++) if (g_el_range[i].size && (uint64_t)g_el_range[i].addr < addr + size && addr < (uint64_t)(g_el_range[i].addr + g_el_range[i].size)) g_el_range[i].writes++;
+}
+static int el_mark(uint64_t addr, uint64_t size) {      /* the remembered ranges this overlaps: landed now (for =check) */
+    int n = 0;
+    for (int i = 0; i < EL_RANGES; i++) {
+        uint64_t a = (uint64_t)g_el_range[i].addr, s = (uint64_t)g_el_range[i].size;
+        if (s && a < addr + size && addr < a + s) { InterlockedExchange(&g_el_range[i].landed, 1); n++; }
+    }
+    return n;
+}
+static void cb_land_known(void) {                  /* between batches: finished compute results over a remembered range */
+    if (g_cb_live) return;
+    cb_poll();
+    for (int i = 0; i < 256 && g_cb_nkept; i++) {
+        CB *c = &g_cb[i];
+        if (c->state < 3 || c->touch || !(c->stale || c->dirty) || R.done < (c->state == 3 ? c->kserial : c->lserial) || !el_mark(c->addr, c->size)) continue;
+        if (c->state == 3) cb_kept_land(c, 1); else cb_land_finish(c);
+        g_el_cb++;
+    }
+}
 static void cb_cpu_access(uint64_t addr, uint64_t size, int land_cause, int sync_cause) {
     if (!addr || !size) return;
     if (g_cb_nkept) cb_kept_range(addr, size, land_cause);
@@ -4069,6 +4122,7 @@ static void cb_cpu_access(uint64_t addr, uint64_t size, int land_cause, int sync
 }
 static CB *cb_new(uint64_t addr, uint64_t size) {
     CB *c = NULL, *empty = NULL, *victim = NULL;
+    el_written(addr, size);
     if (cb_keep_mode() && g_cb_nkept) {            /* SSBU_VK_CBKEEP: the buffer of the last dispatch into this very range, as the GPU left it */
         for (int i = 0; i < g_cb_hi; i++) {
             CB *k = &g_cb[i];
@@ -5455,7 +5509,7 @@ static void write_region(Tex *t, const View *vp, const int *r, const void *data,
     memset(&v, 0, sizeof v);
     if (vp) v = *vp;
     VTex *vt = vt_get2(t, 0);
-    t->cb_landed = 0;
+    t->cb_landed = 0; t->rb_landed = 0;
     if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT || vt->decode || vt->expand) { nvn_vk_missing("CopyBufferToTexture / WriteTexels into a depth, ASTC-decoded or 3-component texture"); return; }
     int level = (v.set & 0x81) == 0x81 ? v.lvl0 : 0, layer = (v.set & 0x82) == 0x82 ? v.lay0 : 0, depth = r[5] > 0 ? r[5] : 1;
     if (t->b.target != 2 && t->b.target != 4 && t->b.target != 9 && t->b.target != 8) layer = 0; else if (t->b.target != 2) layer += r[2];
@@ -5563,7 +5617,65 @@ static int copyback_on(void) { static int on = -1; if (on < 0) { const char *e =
  * GPU cursor-pick textures land (or not) through vk_copy_back, and a gate there left the game reading zeros
  * ("clicks seen, nothing under the cursor") with nothing in the log. */
 static int vk_copylog(void) { static int on = -1; if (on < 0) on = getenv("TOMO_COPYLOG") != NULL; return on; }
+#define EL_TEX 8
+static struct { Tex *t; VTex *vt; uint64_t serial; VkBuffer buf; VMem mem; uint64_t cap; } g_el_tx[EL_TEX];      /* t NULL: free */
+static void el_cancel(const Tex *t) { for (int i = 0; i < EL_TEX; i++) if (g_el_tx[i].t == t) g_el_tx[i].t = NULL; }
+static void el_target(Tex *t) {                    /* t is about to be drawn into */
+    t->rb_landed = 0; if (t->mem) el_written((uint64_t)(uintptr_t)t->mem, t->storage);
+    if (!el_on() || !copyback_on() || !t->cpu_read || !t->mem || !el_known((uint64_t)(uintptr_t)t->mem, t->storage)) return;
+    for (int i = 0; i < g_el_npend; i++) if (g_el_pend[i] == t) return;
+    if (g_el_npend < 4) g_el_pend[g_el_npend++] = t;
+}
+static void el_record(void) {                      /* the pass has ended: what it drew goes to host memory, in this command buffer */
+    int n = g_el_npend;
+    Tex *list[4];
+    memcpy(list, g_el_pend, sizeof list); g_el_npend = 0;
+    for (int k = 0; k < n; k++) {
+        Tex *t = list[k];
+        VTex *vt = t->dead ? NULL : t->vk;
+        if (!vt || vt->decode || vt->expand || vt->samples > 1 || vt->rs || vt->is3d || vt->layers != 1 || vt->levels != 1 || vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT || t->b.packaged || (t->b.flags & 0x10)) continue;
+        int r[6] = {0, 0, 0, t->b.width, t->b.height, 1}, at = -1;
+        CopyLayout L;
+        copy_layout(vt, r, 0, 0, 1, &L);
+        if (!L.size || !L.direct || L.size > (256u << 10)) continue;
+        el_cancel(t);                              /* an older copy of it must not land over this one */
+        for (int i = 0; i < EL_TEX && at < 0; i++) if (!g_el_tx[i].t && g_el_tx[i].serial <= R.done) at = i;
+        if (at < 0) continue;
+        if (g_el_tx[at].cap < L.size) {
+            if (g_el_tx[at].buf) { vkDestroyBuffer(V.device, g_el_tx[at].buf, NULL); vmem_free(g_el_tx[at].mem); }
+            g_el_tx[at].cap = (L.size + 65535) & ~(uint64_t)65535;
+            g_el_tx[at].buf = vbuf_new(g_el_tx[at].cap, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &g_el_tx[at].mem);
+        }
+        cmd_begin();
+        VkImageLayout was = vt->layout;
+        vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy c;
+        memset(&c, 0, sizeof c);
+        c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; c.imageSubresource.layerCount = 1; c.imageExtent.width = (uint32_t)r[3]; c.imageExtent.height = (uint32_t)r[4]; c.imageExtent.depth = 1;
+        vkCmdCopyImageToBuffer(R.cmd, vt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_el_tx[at].buf, 1, &c);
+        VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        if (was != VK_IMAGE_LAYOUT_UNDEFINED) vt_layout(vt, was);
+        g_el_tx[at].t = t; g_el_tx[at].vt = vt; g_el_tx[at].serial = R.serial + 1;      /* the number this command buffer gets at its submission */
+    }
+}
+static void el_land(void) {                        /* between batches: everything the GPU has finished; never waits */
+    if (!el_on() || !V.alive) return;
+    int open = 0;
+    for (int i = 0; i < EL_TEX; i++) if (g_el_tx[i].t && g_el_tx[i].serial > R.done) open = 1;
+    if (open) for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && vkGetFenceStatus(V.device, R.slot[i].fence) == VK_SUCCESS) slot_wait(&R.slot[i]);
+    for (int i = 0; i < EL_TEX; i++) {
+        Tex *t = g_el_tx[i].t;
+        if (!t || g_el_tx[i].serial > R.done) continue;
+        g_el_tx[i].t = NULL;
+        if (t->dead || t->vk != g_el_tx[i].vt) continue;
+        if (nvn_front_tex_land(t, 0, 0, g_el_tx[i].mem.map)) { nvn_front_ww_note((uint64_t)(uintptr_t)t->mem, t->storage); t->rb_landed = 1; el_mark((uint64_t)(uintptr_t)t->mem, t->storage); g_el_tex++; }
+    }
+    cb_land_known();
+}
 static void vk_copy_back(Tex *t, int level) {
+    if (t) el_cancel(t);                           /* what is copied now is as new or newer */
     VTex *vt = t && !t->dead ? t->vk : NULL;
     if (!copyback_on() || !vt || !t->mem || t->b.packaged || level < 0 || level >= vt->levels) {
         if (vk_copylog() && t && (t->cpu_read || t->gpu_written))
@@ -5668,6 +5780,25 @@ void nvn_vk_memory_invalidate(void *arg) {
     if (vk_copylog()) printf("vk-invalidate: %llx+%llx, %lld texture level(s) written back, %d overlap(s) skipped before copy-back, %zu overlap(s) in all\n",
                              (unsigned long long)range->addr, (unsigned long long)range->size, (long long)(g_copybacks - landed0), skipped, n);
 }
+int nvn_vk_el_check(uint64_t addr, uint64_t size) {      /* any thread: this read was spared its wait by an early landing */
+    if (el_on() != 3) return 0;
+    for (int i = 0; i < EL_RANGES; i++) if ((uint64_t)g_el_range[i].addr == addr && (uint64_t)g_el_range[i].size == size) { g_el_range[i].seen = g_el_range[i].writes; return InterlockedExchange(&g_el_range[i].landed, 0) != 0; }
+    return 0;
+}
+void nvn_vk_el_compare(void *arg) {
+    const Range *r = arg;
+    static LONG64 n, bad, skipped;
+    for (int i = 0; i < EL_RANGES; i++) if ((uint64_t)g_el_range[i].addr == r->addr && (uint64_t)g_el_range[i].size == r->size && g_el_range[i].writes != g_el_range[i].seen) { skipped++; return; }      /* a batch queued before this job wrote it again: a newer result, not the one that was read */
+    if (!V.alive || r->size > (256u << 10) || !el_known(r->addr, r->size)) return;
+    uint8_t *was = malloc((size_t)r->size);
+    if (!was) return;
+    memcpy(was, P(r->addr), (size_t)r->size);
+    nvn_vk_memory_invalidate(arg);
+    n++;
+    if (memcmp(was, P(r->addr), (size_t)r->size)) { if (bad++ < 20) printf("SSBU_VK_EARLYLAND=check: frame %lld range %llx+%llu: the early result differs from the old path's\n", (long long)nvn_front_frame_next(), (unsigned long long)r->addr, (unsigned long long)r->size); }
+    if (n % 200 == 0) printf("SSBU_VK_EARLYLAND=check: %lld early results read, %lld of them different from the old path's; %lld not comparable (written again meanwhile)\n", (long long)n, (long long)bad, (long long)skipped);
+    free(was);
+}
 int album_movie_push_frame(const uint8_t *rgba, int w, int h, int stride, int bottom_up);      /* nnalbum.c, as nvn_gl.c job_present_movie */
 static void vk_present_movie(void *arg) {
     PresentJob *j = arg;
@@ -5689,7 +5820,7 @@ static void blit_tex(Tex *s, const View *sv, const int *sr, Tex *d, const View *
     VTex *vs = vt_get(s), *vd = vt_get(d);
     if (bdlog_on() && (bd_tex(d) || bd_tex(s))) printf("bdlog: frame %lld blit src %llx fmt0x%x %dx%d mem %p -> dst %llx fmt0x%x %dx%d mem %p rect_s %d,%d,%d,%d rect_d %d,%d,%d,%d lin %d\n", (long long)nvn_front_frame_next(), (unsigned long long)s->guest, (int)s->b.format, s->b.width, s->b.height, (void *)s->mem, (unsigned long long)d->guest, (int)d->b.format, d->b.width, d->b.height, (void *)d->mem, sr[0], sr[1], sr[3], sr[4], dr[0], dr[1], dr[3], dr[4], linear);
     VkImageBlit b;
-    d->gpu_written = 1; d->cb_landed = 0;
+    d->gpu_written = 1; d->cb_landed = 0; d->rb_landed = 0; el_cancel(d);
     vd->shadow_ok = 0;                     /* the copy sampled while bound (colour_copy_on) no longer matches this texture (issue #41) */
     const int same = vs == vd;                     /* a copy inside one texture (another level or layer): both ends in the GENERAL layout */
     const VkImageLayout sl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -6129,6 +6260,7 @@ static void vk_submit(void *arg) {
     if (!V.alive) return;                          /* after the shutdown at exit: the device is gone */
     prewarm_wait();
     LONG64 t0 = tk();
+    el_land();
     cb_batch_start();                              /* what the last batch's dispatches wrote is kept, or in guest memory, before this batch reads it */
     g_cb_batch++;
     if (g_cb_nkept) cb_kept_age();
@@ -6164,7 +6296,7 @@ static void vk_sync_wait(void *arg) {
     uint64_t want = (uint64_t)(uintptr_t)j->o->s;
     if (!want || !V.alive) { j->result = 3; return; }       /* never fenced */
     want--;
-    if (want <= R.done) { j->result = 0; return; }
+    if (want <= R.done) { j->result = 0; el_land(); return; }
     for (int i = 0; i < NSLOT; i++) {
         Slot *s = &R.slot[i];
         if (!s->pending || s->serial != want) continue;
@@ -6173,10 +6305,10 @@ static void vk_sync_wait(void *arg) {
         if (g_tl_t0 && j->timeout) { LONG64 now = tk(); g_tl_sum[3]++; g_tl_sum[4] += now - tw0; g_tl_sum[5] += now - g_tl_t0; }
         { static int sl = -1; if (sl < 0) sl = getenv("TOMO_SYNCLOG") != NULL;      /* TEST: the p99 tail correlates with fence waits (r=0.80, 2026-12-16) but no per-wait durations were logged; report the long ones */
           if (sl) { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); double ms = (double)(tk() - tw0) * 1000.0 / (double)fq.QuadPart; if (ms > 20.0) printf("vk_sync_wait: frame %lld waited %.2f ms on serial %llu result %d\n", (long long)nvn_front_frame_next(), ms, (unsigned long long)want, (int)r); } }
-        if (r == VK_SUCCESS) { if (s->serial > R.done) R.done = s->serial; j->result = 1; cb_poll(); } else j->result = r == VK_TIMEOUT ? 2 : 3;
+        if (r == VK_SUCCESS) { if (s->serial > R.done) R.done = s->serial; j->result = 1; cb_poll(); el_land(); } else j->result = r == VK_TIMEOUT ? 2 : 3;
         return;
     }
-    j->result = 0;                                  /* its command buffer was reused: finished long ago */
+    j->result = 0; el_land();                       /* its command buffer was reused: finished long ago */
 }
 static void vk_server_wait(void *arg) { SyncJob *j = arg; j->timeout = ~0ull; if (j->o->s) vk_sync_wait(j); j->result = j->o->s != NULL; }
 static void vk_sync_drop(void *arg) { SyncObj *o = arg; o->s = NULL; }
@@ -6865,9 +6997,9 @@ swap: ;
         memcpy(last, g_tm, sizeof last); last_sets = R.sets; last_flush = R.flushes; last_reused = R.sets_reused; last_disp = R.dispatches;
     }
     if (frame % 600 == 0)
-        printf("nvn_vk: totals at frame %lld: %lld images made (%lld live, %lld views), %lld uploads (%lld MB), %lld shader modules, %lld pipelines, %lld descriptor sets, %lld command buffers, %lld ring wraps (%lld draws collected again), %lld feedback passes, %lld target syncs, %lld MB device memory\n",
+        printf("nvn_vk: totals at frame %lld: %lld images made (%lld live, %lld views), %lld uploads (%lld MB), %lld shader modules, %lld pipelines, %lld descriptor sets, %lld command buffers, %lld ring wraps (%lld draws collected again), %lld feedback passes, %lld target syncs, %lld + %lld read-backs landed early, %lld MB device memory\n",
                (long long)frame, (long long)R.images, (long long)R.images_live, (long long)R.views, (long long)R.uploads, (long long)(R.upload_bytes >> 20), (long long)R.modules, (long long)R.pipelines, (long long)R.sets,
-               (long long)R.flushes, (long long)R.ring_wraps, (long long)g_ring_redo, (long long)R.feedback, (long long)g_target_syncs, (long long)(g_mem_total >> 20));
+               (long long)R.flushes, (long long)R.ring_wraps, (long long)g_ring_redo, (long long)R.feedback, (long long)g_target_syncs, (long long)g_el_tex, (long long)g_el_cb, (long long)(g_mem_total >> 20));
     if (frame % 600 == 0) printf("nvn_vk: image pool at frame %lld: %lld taken over the same memory, %lld from other memory, %d waiting\n", (long long)frame, (long long)g_vpool_same, (long long)g_vpool_other, g_vpool_n);
     if (frame % 600 == 0 && R.dispatches) {
         LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);

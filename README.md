@@ -17,13 +17,13 @@ dump, with your own console keys. Not affiliated with or endorsed by Nintendo.
 
 The port boots, runs its intro, reaches the island, and runs gameplay. Performance is the main open work item,
 especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. The newest captures (OpenGL
-2026-12-14; Vulkan 2026-12-28, RTX 3070, 2560x1440 windowed, mailbox pacing) are summarized in
+2026-12-14; Vulkan 2027-01-02, RTX 3070, 2560x1440 windowed, mailbox pacing) are summarized in
 [docs/RENDERER_PERFORMANCE_LOG.md](docs/RENDERER_PERFORMANCE_LOG.md):
 
 | Renderer | Menus (~10 draws/frame) | Busy island (~2,000-5,000 draws/frame) | Log |
 |---|---|---|---|
 | OpenGL | ~59 fps | 50.9-56.9 fps at 2,515-3,216 draws/frame (steady-state windows from frame 3000; worst 50.9 fps at 3,149 sampled draws/frame) | `build/logs/game_20261214_151442.log` |
-| Vulkan | 60.0 fps | 26.5-60.0 fps at 2,445-4,723 draws/frame (steady-state windows from frame 3000+ in the 2026-12-28 recorded-route capture; 2560x1440 windowed, resolution scale 1.50, vsync=mailbox, latency=normal; recorded camera route replayed from a pristine save copy; worst 26.5 fps at 4,723 draws/frame; worst steady p99 320.1 ms, 1% lows 3.1-27.4 fps) | `build/logs/game_20261228_070720.log` |
+| Vulkan | 120 fps | 37.4-44.4 fps at 4,122-4,430 draws/frame (19 steady windows from frame 3000, average 41.5; 2560x1440 windowed, resolution scale 1.50, vsync=mailbox, latency=normal, RTX 3070; recorded camera route, copied save; worst p99 43.29 ms, 1% lows 23.1-34.6 fps) | `build/logs/game_20270102_070737.log` |
 
 - In the 2026-12-14 paired captures, at matched draw counts OpenGL delivered roughly **1.2x** Vulkan's
   busy-scene frame rate at ~2,600-2,800 draws/frame (54.4 fps OpenGL at 2,759 draws vs 44.2 fps Vulkan at

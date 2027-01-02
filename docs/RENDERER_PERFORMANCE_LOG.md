@@ -799,3 +799,26 @@ A/B run and the machine was 5-14% busy before it.
 
 Not tested: other GPUs, the validation layer (not installed), and the three-frame cycle of issues #29 and #34. Those reports
 should be retried with this build.
+
+### 2027-01-02 (later still) - replay and GPU side by side
+
+**Finding.** A busy frame was the replay (~14 ms) and then the GPU (~12 ms), one after the other: nothing was submitted before
+the replay ended, and the game waits for the last frame's fence before it submits the next. Its read-backs hid this: two small
+results of the frame *before* (an 8 KB picking texture, a 5 KB compute result) queued behind the whole replay, 9-16 ms a frame.
+
+**Changes.** Early landing (`SSBU_VK_EARLYLAND`): those results go to guest memory when the GPU has finished them.
+`SSBU_VK_EARLYLAND=check`: 3,600 early results compared with the old path, 0 different (183 written again meanwhile, not
+comparable). Submission every 150 draws on NVIDIA (`SSBU_VK_SPLIT`; it was off). Neither helps alone: early landing by itself
+26.6 ms against 25.9 without (`game_20270102_064944.log`, in-run A/B).
+
+Chunk size, rotated every 300 frames in one run at ~4,400 draws/frame: 150: 40.9 fps, 300: 39.8, 600: 35.3, 1000: 34.8.
+
+Playtest `game_20270102_070737.log` (defaults, route `play_20261225_002306.rec`, copied save, 2560x1440, scale 1.50, mailbox,
+machine 2-14% busy before; 8,803 frames, clean exit, 0 Vulkan call failures): 19 windows from frame 3000, 37.4-44.4 fps, average
+41.5 at 4,279 draws/frame. The same route gave 31.0-36.0 fps at about 4,000 draws/frame earlier that day. Updates the README row.
+
+Regression checks with these defaults: contact shading 0 flickering frames of 521, 0 draws on a dropped texture, 0 corrupted
+draws with the 64 MB ring.
+
+**Open.** One `VK_ERROR_DEVICE_LOST` ("write to an invalid address") in an earlier version of early landing, which also landed
+buffers that draws still read. Not seen in 15 later runs; the cause is likely but not proven.

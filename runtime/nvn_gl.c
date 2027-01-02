@@ -11247,7 +11247,7 @@ void nvn_front_memory_invalidate(uint64_t addr, uint64_t size) {
         while (lo < hi) { size_t mid = lo + (hi - lo) / 2; if (g_tex_ranges[mid].prefix_end <= j.addr) lo = mid + 1; else hi = mid; }
         for (size_t i = lo; i < g_tex_range_count && g_tex_ranges[i].begin < end && !hit; i++) {
             Tex *t = g_tex_ranges[i].tex;
-            hit = g_tex_ranges[i].end > j.addr && t->cpu_read && t->gpu_written;
+            hit = g_tex_ranges[i].end > j.addr && t->cpu_read && t->gpu_written && !(t->rb_landed && g_rb == &rb_vk);      /* landed already: nothing to wait for */
         }
     }
     ReleaseSRWLockShared(&g_tex_range_lock);
@@ -11258,6 +11258,11 @@ void nvn_front_memory_invalidate(uint64_t addr, uint64_t size) {
      * frames). Compute ranges keep their own hint (nvn_vk_cb_hint): a range a compute buffer may hold
      * writes to still takes the job, which lands them there as before. */
     if (g_rb == &rb_vk && !hit && nvn_vk_cb_hint(addr, size)) hit = 1;
+    if (g_rb == &rb_vk) { void nvn_vk_inval_learn(uint64_t, uint64_t); nvn_vk_inval_learn(addr, size); }
+    {   /* SSBU_VK_EARLYLAND=check: a read that needs no wait takes the old path too, and both must give the same bytes */
+        int nvn_vk_el_check(uint64_t, uint64_t); void nvn_vk_el_compare(void *);
+        if (g_rb == &rb_vk && !hit && nvn_vk_el_check(addr, size)) { gl_run(nvn_vk_el_compare, &j); return; }
+    }
     LONG64 w0 = pf_now();
     /* TOMO_VK_INVAL_DEFER=1 (TEST, 2026-12-16 hitch attribution): post the Vulkan invalidate instead of running it, so
      * AppJob threads stop stalling behind batch replays (measured 6.3 ms/frame of guest wait, present in 97% of steady
