@@ -9433,6 +9433,9 @@ static void job_tex_retire(void *arg) {                  /* ordered with the sub
     TexRetireJob *j = arg;
     Tex *t = j->t;
     if (!t || t->dead) return;
+    /* made and finalized within a frame, before any draw: it has no image yet, but draws of the batches still to come name its
+     * pool entry (the texture streaming's short-lived ones). Its texels are still in memory now: the image is made here. */
+    if (g_rb == &rb_vk && !t->vk && t->pool_refs > 0 && GetCurrentThreadId() == g_render_tid) { void nvn_vk_tex_before_retire(Tex *); nvn_vk_tex_before_retire(t); }
     tex_range_remove(t);
     t->dead_frame = j->frame;
     InterlockedExchange(&t->dead, 1);

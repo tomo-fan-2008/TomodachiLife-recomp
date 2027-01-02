@@ -767,3 +767,35 @@ speed-up or slow-down. Windows at or above 2,000 draws/frame:
 | 7200..7500 | 37.1 | 3,502 | 42.83 ms | 23.3 |
 | 7500..7800 | 38.4 | 3,514 | 41.61 ms | 24.0 |
 | 7800..8100 | 41.4 | 3,511 | 31.65 ms | 31.6 |
+
+### 2027-01-02 (later) - flickering contact shadows, and the last dropped textures
+
+**Symptom.** Zoomed in beside a building, the soft contact shading on the ground and walls (ambient occlusion) got lighter for
+single frames, each surface on its own. The sun's shadow edges did not move: not the shadow maps.
+
+**Cause.** `vt_layout` records no barrier when an image already is in the wanted layout, so consecutive passes into one target
+had no order between them: a pass could load, blend with or sample texels the one before was still writing.
+
+**Fix.** `vt_layout_rw`: a barrier for targets (and copies inside one image) that stay in their layout, limited to target
+writes, the shaders and copies. `SSBU_VK_TARGETSYNC=0`: as before, `=2`: in-run A/B.
+
+Frames with a one-frame change of smooth areas (temporary build, every frame recorded at 320x180, recorded routes):
+
+| Scene | Off | On |
+|---|---:|---:|
+| Beside a house, switched every 24 frames in one run | 16 of 50 | 0 of 81 |
+| Wishing fountain, switched every 24 frames in one run (final barrier) | 39 of 231 | 0 of 352 (4 more were walking Miis) |
+| Wishing fountain, on throughout (final barrier) | - | 0 of 601 |
+
+Wider stages on the existing barriers alone did not help (4 of 43), nor did landing compute results at once (8 of 44).
+
+**Dropped textures.** The draws still sampling the dummy named textures made and finalized within one frame: they had no image
+yet. It is now made when the texture is finalized, if a pool entry names it. Such draws: 22 and 43 a run before, 0 in four runs.
+
+**Cost.** `game_20270102_061200.log` (route `play_20261225_002306.rec`, copied save, 2560x1440, scale 1.50, mailbox,
+`SSBU_VK_TARGETSYNC=2`; 7,684 frames, clean exit, 0 Vulkan call failures): windows from frame 3600 at about 4,000 draws/frame
+averaged 32.9 fps on (7 windows, 31.0-34.8) and 33.9 off (6 windows, 31.6-36.0). **The README fps row is not updated:** this was an
+A/B run and the machine was 5-14% busy before it.
+
+Not tested: other GPUs, the validation layer (not installed), and the three-frame cycle of issues #29 and #34. Those reports
+should be retried with this build.

@@ -940,6 +940,33 @@ static void vt_layout(VTex *vt, VkImageLayout to) {
     image_barrier(vt->img, vt->aspect, vt->layout, to);
     vt->layout = to;
 }
+/* An image about to be written again in the layout its last writes left it in (a target of consecutive passes, a target that is
+ * also sampled, copies inside one image). vt_layout does nothing there, and two passes have no order of their own: the new one
+ * could load, blend with or sample texels the old one was still writing. The soft contact shadows beside buildings came and
+ * went for single frames (2027-01-02). SSBU_VK_TARGETSYNC=0: as before (A/B). */
+static LONG64 g_target_syncs;
+static void vt_layout_rw(VTex *vt, VkImageLayout to) {
+    static int mode = -1;                          /* 2: in-run A/B, off in the odd 300-frame windows */
+    if (mode < 0) { const char *e = getenv("SSBU_VK_TARGETSYNC"); mode = e ? atoi(e) : 1; }
+    if (vt->layout != to || !mode || (mode == 2 && ((nvn_front_frame_next() / 300) & 1))) { vt_layout(vt, to); return; }
+    pass_end();
+    cmd_begin();
+    /* only what touches a target: its writes, the shaders sampling it, copies. Not ALL_COMMANDS, which a GENERAL layout gets
+     * in image_barrier: that drained the GPU at each of the ~100 passes a frame whose target is also sampled. */
+    const int colour = vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT, general = to == VK_IMAGE_LAYOUT_GENERAL;
+    const VkFlags wr = colour ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, rd = colour ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    const VkPipelineStageFlags st = (colour ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) |
+                                    (general ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT : 0);
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = vt->img;
+    b.subresourceRange.aspectMask = vt->aspect; b.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS; b.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+    b.srcAccessMask = wr | (general ? VK_ACCESS_TRANSFER_WRITE_BIT : 0);
+    b.dstAccessMask = wr | rd | (general ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT : 0);
+    b.oldLayout = b.newLayout = to;
+    CKPT_OP("target written again (image, layout)", vt->img, to, vt->aspect, 0);
+    vkCmdPipelineBarrier(R.cmd, st, st, 0, 0, NULL, 0, NULL, 1, &b);
+    g_target_syncs++;
+}
 static LONG64 g_depth_copies;                         /* depth_shadow: copies made */
 static void vt_check(VTex *vt) { if (vt->magic != 0x56544558) vkd_fail("an image is used after it was destroyed (texture record %p)", (void *)vt); }
 static void vt_destroy(VTex *vt) {
@@ -1663,6 +1690,15 @@ static VTex *vt_get2(Tex *t, int sync) {
     return vt;
 }
 static VTex *vt_get(Tex *t) { return vt_get2(t, 1); }
+/* A texture that is finalized without ever having been drawn (nvn_gl.c job_tex_retire): only what the CPU filled, never a
+ * target (tex_ahead's rule). Off with the rest of SSBU_VK_DEADTEX=0. */
+void nvn_vk_tex_before_retire(Tex *t) {
+    static int on = -1;
+    Fmt f;
+    if (on < 0) { const char *e = getenv("SSBU_VK_DEADTEX"); on = !(e && !atoi(e)); }
+    if (!on || !V.alive || t->gpu_written || (!t->mem && !t->b.packaged) || t->b.samples > 1 || t->b.width <= 0 || t->b.height <= 0 || !nvn_front_fmt(t->b.format, &f) || f.kind != 4) return;
+    vt_get(t);
+}
 /* Textures of one shape over the same memory (nvn_gl.c rt_alias_note and the rules after it): on the console they are one
  * memory; here each texture object has an image of its own, so the one shown, sampled or copied from takes the texels of the
  * one drawn into last. Without this the game's whole picture stayed black on Vulkan. TOMO_VK_ALIAS=0: off (test). */
@@ -2604,7 +2640,7 @@ static int pass_begin(void) {
         }
         VTex *bc = bc_rt(&R.col[i], vt);
         if (bc) {                                  /* a compressed texture: its scratch is the attachment */
-            vt_layout(bc, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            vt_layout_rw(bc, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             ca[i].imageView = bc->views->view; ca[i].imageLayout = bc->layout;
             if (!w) { w = bc->w; h = bc->h; }
             bound[nbound].t = t; bound[nbound].level = target_level(&R.col[i]); bound[nbound].lay = (R.col[i].view.set & 0x82) == 0x82 ? R.col[i].view.lay0 : -1;
@@ -2612,7 +2648,7 @@ static int pass_begin(void) {
             PB_ADD(DPP_PB_VIEW);
             continue;
         }
-        vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        vt_layout_rw(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         ca[i].imageView = target_view(&R.col[i], vt); ca[i].imageLayout = vt->layout;
         if (!w) { w = lvl_(vt->w, target_level(&R.col[i])); h = lvl_(vt->h, target_level(&R.col[i])); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
         {   /* remember this subresource (and the attachment drawn into it) for the duplicate test above */
@@ -2644,7 +2680,7 @@ static int pass_begin(void) {
         else if (RS_ON && rs_ui_native() && vt->rs && !R.pass_rs && w && (lvl_(vt->w, target_level(&R.depth)) != w || lvl_(vt->h, target_level(&R.depth)) != h)) g_rs_mixed++;      /* session 9 (SSBU_VK_UI_NATIVE): an unscaled colour target with a scaled depth target: the pass runs WITHOUT depth (counted, reported at exit); PR #8 review: != (not <), above 1.0 the scaled depth is LARGER than the colour */
         else if (dupj >= 0) { if (!w) { w = lvl_(vt->w, target_level(&R.depth)); h = lvl_(vt->h, target_level(&R.depth)); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } } }
         else {
-            vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            vt_layout_rw(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO; da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             da.imageView = target_view(&R.depth, vt); da.imageLayout = vt->layout;
             PB_ADD(DPP_PB_VIEW);
@@ -5658,7 +5694,7 @@ static void blit_tex(Tex *s, const View *sv, const int *sr, Tex *d, const View *
     const int same = vs == vd;                     /* a copy inside one texture (another level or layer): both ends in the GENERAL layout */
     const VkImageLayout sl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     pass_end(); cmd_begin();
-    vt_layout(vs, sl); vt_layout(vd, dl);
+    if (same) vt_layout_rw(vs, sl); else { vt_layout(vs, sl); vt_layout(vd, dl); }
     memset(&b, 0, sizeof b);
     b.srcSubresource.aspectMask = vs->aspect; b.srcSubresource.mipLevel = sv && (sv->set & 0x81) == 0x81 ? (uint32_t)sv->lvl0 : 0; b.srcSubresource.baseArrayLayer = sv && (sv->set & 0x82) == 0x82 && !vs->is3d ? (uint32_t)sv->lay0 : 0; b.srcSubresource.layerCount = 1;
     b.dstSubresource.aspectMask = vd->aspect; b.dstSubresource.mipLevel = dv && (dv->set & 0x81) == 0x81 ? (uint32_t)dv->lvl0 : 0; b.dstSubresource.baseArrayLayer = dv && (dv->set & 0x82) == 0x82 && !vd->is3d ? (uint32_t)dv->lay0 : 0; b.dstSubresource.layerCount = 1;
@@ -6829,9 +6865,9 @@ swap: ;
         memcpy(last, g_tm, sizeof last); last_sets = R.sets; last_flush = R.flushes; last_reused = R.sets_reused; last_disp = R.dispatches;
     }
     if (frame % 600 == 0)
-        printf("nvn_vk: totals at frame %lld: %lld images made (%lld live, %lld views), %lld uploads (%lld MB), %lld shader modules, %lld pipelines, %lld descriptor sets, %lld command buffers, %lld ring wraps (%lld draws collected again), %lld feedback passes, %lld MB device memory\n",
+        printf("nvn_vk: totals at frame %lld: %lld images made (%lld live, %lld views), %lld uploads (%lld MB), %lld shader modules, %lld pipelines, %lld descriptor sets, %lld command buffers, %lld ring wraps (%lld draws collected again), %lld feedback passes, %lld target syncs, %lld MB device memory\n",
                (long long)frame, (long long)R.images, (long long)R.images_live, (long long)R.views, (long long)R.uploads, (long long)(R.upload_bytes >> 20), (long long)R.modules, (long long)R.pipelines, (long long)R.sets,
-               (long long)R.flushes, (long long)R.ring_wraps, (long long)g_ring_redo, (long long)R.feedback, (long long)(g_mem_total >> 20));
+               (long long)R.flushes, (long long)R.ring_wraps, (long long)g_ring_redo, (long long)R.feedback, (long long)g_target_syncs, (long long)(g_mem_total >> 20));
     if (frame % 600 == 0) printf("nvn_vk: image pool at frame %lld: %lld taken over the same memory, %lld from other memory, %d waiting\n", (long long)frame, (long long)g_vpool_same, (long long)g_vpool_other, g_vpool_n);
     if (frame % 600 == 0 && R.dispatches) {
         LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);

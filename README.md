@@ -302,8 +302,9 @@ ONLINE** = *Same network* for PCs at home, or *Host* / *Join* over the internet.
   analysis: [docs/RENDERER_PERFORMANCE_HANDOFF.md](docs/RENDERER_PERFORMANCE_HANDOFF.md)). Vulkan in busy
   scenes is the port's biggest open performance problem; OpenGL is currently the faster renderer on
   the test machine.
-- **Black flicker on Vulkan: two causes fixed (2027-01-02).** Draws could read overwritten stream-ring data, and replaced
-  textures were dropped while still drawn. A few draws may still miss a replaced texture; details in the performance log.
+- **Flicker on Vulkan: three causes fixed (2027-01-02).** Draws could read overwritten stream-ring data; replaced textures
+  were dropped while still drawn (objects black for a frame); and consecutive passes into one target were not synchronised
+  (soft contact shadows beside buildings coming and going). Tested on one RTX 3070; details in the performance log.
 - **Three-frame flicker.** On some PCs the soft shadows under Miis and glowing things flicker in a three-frame cycle
   (issues #29, #34). It does not reproduce on the test machine. An F12 sample from a PC where it happens would help most.
 - **Face paint upscaler.** The game's upscaler compute programs are skipped on purpose; paints save and show correctly
