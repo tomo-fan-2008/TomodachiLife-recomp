@@ -281,7 +281,7 @@ static VkBuffer vbuf_new(uint64_t size, VkFlags usage, VMem *mem) {
 }
 
 /* ---------------------------------------------------------------- command buffers in flight */
-#define NSLOT 8
+#define NSLOT 16                                   /* two frames of them (a busy island frame is 8-10 submissions) */
 #define NPOOL 256                                  /* per command buffer. pass_begin hands the buffer to the GPU after 16, so only one pass can go beyond that */
 /* Universal-layout descriptor sets are recycled across frames instead of being allocated (and their pools reset) every
  * frame. A slot's sets are reused only after slot_wait() has waited for that slot's fence, so no set can be rewritten
@@ -450,7 +450,7 @@ static void slot_wait(Slot *s) {
 }
 static void garbage_collect(void);
 /* A slot's descriptor sets remain valid until that slot's fence is waited and its pools reset. */
-static uint64_t g_tset_gen[NSLOT] = {1, 1, 1, 1, 1, 1, 1, 1};
+static uint64_t g_tset_gen[NSLOT] = {[0 ... NSLOT - 1] = 1};
 static uint64_t g_cmd_epoch = 1;   /* bumped by cmd_begin: validates same-command-buffer bind caches across slot reuse */
 static int g_tset_used[NSLOT], g_tset_list_used[NSLOT];
 static int g_bset_used[NSLOT], g_bset_list_used[NSLOT];   /* set 0's cache (g_bset, below), reset with the pools in cmd_begin */
@@ -3436,7 +3436,7 @@ static void set_dynamic_state3(int samples) {
  * when the render thread is idle or a sync is waited for. The OpenGL path copies back before the next draw; what guest
  * memory holds once the batch is done is the same. Anything that reads guest memory through a range that only partly lies
  * in a CB forces the copy-back at once (cb_sync: submit, wait; counted). */
-typedef struct { uint64_t addr, size, cap, busy; VkBuffer buf; VMem mem; int state, dirty; uint8_t *snap; uint64_t snap_cap; int stale, age; uint64_t kserial, ww; VkBuffer stg; VMem stg_mem; uint64_t stg_cap, lserial; uint32_t wchk; uint8_t wrote, touch, mid_stg; uint8_t slow; } CB;  /* state: 0 free, 1 live in this batch, 2 pending (batch submitted), 3 kept (SSBU_VK_CBKEEP); snap: guest memory as it was when the CB was filled; stale: the buffer holds what compute wrote and guest memory does not; kserial: the submission that ended the last batch that used it */
+typedef struct { uint64_t addr, size, cap, busy; VkBuffer buf; VMem mem; int state, dirty; uint8_t *snap; uint64_t snap_cap; int stale, age; uint64_t kserial, ww; VkBuffer stg; VMem stg_mem; uint64_t stg_cap, lserial; uint32_t wchk; uint8_t wrote, touch, mid_stg; uint8_t slow; uint64_t wserial; } CB;  /* state: 0 free, 1 live in this batch, 2 pending (batch submitted), 3 kept (SSBU_VK_CBKEEP); snap: guest memory as it was when the CB was filled; stale: the buffer holds what compute wrote and guest memory does not; kserial: the submission that ended the last batch that used it; wserial: the one with the last dispatch that may write it */
 static int g_cb_merge = -1;                        /* SSBU_VK_CBMERGE=0: the whole range is copied back as before session 5 */
 /* Round 16 (P3 section 15), SSBU_VK_CBKEEP=1 (0 = before: every buffer is filled from guest memory at its first dispatch of
  * a batch, twice, and merged back after the batch): a compute-written buffer STAYS on the GPU side between batches.
@@ -4077,7 +4077,12 @@ static int el_on(void) { static int on = -1; if (on < 0) { const char *e = geten
 #define EL_RANGES 16
 static struct { volatile LONG64 addr, size; volatile LONG landed, writes; LONG seen; } g_el_range[EL_RANGES];      /* written by guest threads, read here: a torn pair only misses */
 static volatile LONG g_el_next;
-static LONG64 g_el_tex, g_el_cb;
+static int ef_on(void);
+static uint64_t g_fenced;                          /* the game has waited for everything up to this submission */
+static void el_land(void);
+#define EL_TEX 8
+static struct { Tex *t; VTex *vt; uint64_t serial; VkBuffer buf; VMem mem; uint64_t cap; } g_el_tx[EL_TEX];      /* t NULL: free */
+static LONG64 g_el_tex, g_el_cb, g_cb_rooms;
 void nvn_vk_inval_learn(uint64_t addr, uint64_t size) {
     if (!el_on() || size > (256u << 10)) return;
     for (int i = 0; i < EL_RANGES; i++) if ((uint64_t)g_el_range[i].addr == addr && (uint64_t)g_el_range[i].size >= size) return;
@@ -4102,12 +4107,19 @@ static int el_mark(uint64_t addr, uint64_t size) {      /* the remembered ranges
     }
     return n;
 }
+static int el_read(const CB *c) {                  /* a result the game is known to read */
+    for (int i = 0; i < EL_RANGES; i++) {
+        uint64_t a = (uint64_t)g_el_range[i].addr, n = (uint64_t)g_el_range[i].size;
+        if (n && a < c->addr + c->size && c->addr < a + n) return 1;
+    }
+    return 0;
+}
 static void cb_land_known(void) {                  /* between batches: finished compute results over a remembered range */
     if (g_cb_live) return;
     cb_poll();
     for (int i = 0; i < 256 && g_cb_nkept; i++) {
         CB *c = &g_cb[i];
-        if (c->state < 3 || c->touch || !(c->stale || c->dirty) || R.done < (c->state == 3 ? c->kserial : c->lserial) || !el_mark(c->addr, c->size)) continue;
+        if (c->state < 3 || c->touch || !(c->stale || c->dirty) || R.done < (c->state == 3 ? c->kserial : c->lserial) || (ef_on() && c->wserial > g_fenced) || !el_mark(c->addr, c->size)) continue;
         if (c->state == 3) cb_kept_land(c, 1); else cb_land_finish(c);
         g_el_cb++;
     }
@@ -4126,6 +4138,77 @@ static void cb_cpu_access(uint64_t addr, uint64_t size, int land_cause, int sync
         }
     }
 }
+static void cb_make_room(void) {                   /* (rare) kept buffers this batch has not used go back to guest memory, after a wait */
+    g_cb_rooms++;
+    for (int i = 0; i < 256; i++) {
+        CB *c = &g_cb[i];
+        if (c->state < 3 || c->touch) continue;
+        if (c->state == 3) cb_kept_land(c, 0); else cb_land_force(c, 0);
+    }
+    if (R.recording) cmd_submit(NULL, NULL);
+    for (int i = 0; i < NSLOT; i++) slot_wait(&R.slot[i]);
+}
+/* ONE FRAME IN FLIGHT (2027-01-02), as on OpenGL (nvn_gl.c, job_sync_wait). Every frame the game waits for the fence of the frame
+ * before; on the console that frees the memory the GPU read. Here the replay has copied all of it when it reaches the wait, so
+ * only what the game reads back has to be there: the targets and compute results it is known to read (EARLY LANDING), each
+ * with the submission that wrote it. Those are waited for and landed, and the whole frame BEFORE the fenced one; the GPU goes
+ * on drawing while the next frame is built. Anything else the game asks for (nvnMemoryPoolInvalidateMappedRange on a range not seen
+ * before, a texel read) waits for itself as always.
+ * And a read BEFORE that wait does not wait at all (nvn_vk_result_known). The island reads the shadow fit of the batch it has just
+ * submitted once a frame: the result carries the number of its frame, and when the newest is not there yet the game takes the
+ * one before [1.0.4: 0x71001c69e4, 0x71001c6cb0]. We made it wait for the whole replay and the whole GPU frame, and the next
+ * frame was built only after that. Such results land at the fence wait and nowhere else, so the game always sees the same age
+ * of them and the fit does not jump between two frames. SSBU_VK_EARLYFENCE=0: the full wait, 2: in-run A/B (off in the odd 300-frame windows). */
+static int ef_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_EARLYFENCE"); on = e ? atoi(e) : 1; } return on == 2 ? !((nvn_front_frame_next() / 300) & 1) : on; }
+static uint64_t g_fr_end[8];                       /* the last submission of the last presented frames */
+static unsigned g_fr_n;
+static void ef_frame_end(void) { g_fr_end[g_fr_n++ % 8] = R.serial; }
+static volatile LONG64 g_ef_n, g_ef_full, g_ef_reads;
+int nvn_vk_result_known(uint64_t addr, uint64_t size) {      /* any thread: 1 = what the game may see of this range is in guest memory */
+    static volatile LONG64 at; static volatile LONG same;
+    if (!ef_on() || el_on() != 1 || g_cb_keep <= 0 || !el_known(addr, size)) return 0;
+    const LONG64 f = (LONG64)g_fenced;      /* a game that asks again and again until the newest is there gets the wait */
+    if (at != f) { at = f; same = 0; }
+    if (InterlockedIncrement(&same) > 64) return 0;
+    InterlockedIncrement64(&g_ef_reads);
+    return 1;
+}
+static void cb_land_written(CB *c) {               /* its dispatches have finished (wserial), the batch's draws need not have */
+    const int i = (int)(c - g_cb);
+    cg_unguard(i);
+    for (int d = 0; d < g_ncdisp; d++) for (int k = 0; k < 16; k++) if (g_cdisp[d].cb[k] == i) g_cdisp[d].cb[k] = -1;      /* (its write mask is not asked any more) */
+    c->dirty = 1;
+    cb_keep_back(c, NULL);
+    if (c->state == 2) g_cb_pending--;
+    else if (--g_cb_nkept == 0) { g_kept_lo = ~0ull; g_kept_hi = 0; }
+    c->state = 0; c->stale = c->dirty = 0; c->busy = c->touch ? R.serial + 2 : c->kserial; c->touch = 0; g_cb_landver++; g_cb_epoch++; R.gen++;      /* (the batch's draws may still read the buffer) */
+    g_el_cb++;
+}
+static int ef_wait(uint64_t want) {                /* 1 = the game may go on */
+    uint64_t need = 0;
+    if (!ef_on() || !el_on() || g_cb_keep <= 0 || g_cb_live) return 0;
+    for (int i = 0; i < 8; i++) if (g_fr_end[i] < want && g_fr_end[i] > need) need = g_fr_end[i];
+    if (!need) return 0;
+    for (int i = 0; i < EL_TEX; i++) if (g_el_tx[i].t && g_el_tx[i].serial > need) need = g_el_tx[i].serial;
+    for (int i = 0; i < g_cb_hi; i++) {
+        CB *c = &g_cb[i];
+        if (c->state < 2 || (c->state == 3 && !c->stale) || c->wserial > want || !el_read(c)) continue;
+        uint64_t ser = c->state == 4 ? c->lserial : c->wserial;
+        if (ser > need) need = ser;
+    }
+    if (need >= want) return 0;
+    for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && R.slot[i].serial <= need) slot_wait(&R.slot[i]);
+    if (R.done < need) R.done = need;
+    for (int i = 0; i < g_cb_hi; i++) {
+        CB *c = &g_cb[i];
+        if (c->state < 2 || (c->state == 3 && !c->stale) || c->wserial > want || !el_read(c)) continue;
+        el_mark(c->addr, c->size);
+        if (c->state == 4) cb_land_finish(c); else cb_land_written(c);
+    }
+    if (want > g_fenced) g_fenced = want;
+    el_land();
+    return 1;
+}
 static CB *cb_new(uint64_t addr, uint64_t size) {
     CB *c = NULL, *empty = NULL, *victim = NULL;
     el_written(addr, size);
@@ -4142,12 +4225,15 @@ static CB *cb_new(uint64_t addr, uint64_t size) {
         }
         cb_kept_range(addr, size, 2);
     }
-    for (int i = 0; i < 256 && !c; i++) {
-        CB *k = &g_cb[i];
-        if (k->state || k->busy > R.done) continue;
-        if (!k->buf) { if (!empty) empty = k; }
-        else if (k->cap >= size && k->cap <= size * 2 + 4096) c = k;
-        else if (!victim) victim = k;
+    for (int pass = 0; pass < 2 && !c && !empty && !victim; pass++) {
+        if (pass) cb_make_room();                  /* every entry is kept or in flight */
+        for (int i = 0; i < 256 && !c; i++) {
+            CB *k = &g_cb[i];
+            if (k->state || k->busy > R.done) continue;
+            if (!k->buf) { if (!empty) empty = k; }
+            else if (k->cap >= size && k->cap <= size * 2 + 4096) c = k;
+            else if (!victim) victim = k;
+        }
     }
     if (!c) {
         c = empty ? empty : victim;
@@ -4590,8 +4676,9 @@ static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uin
          * as uniforms and indirect data too (the island's shadow fit is computed this way and jumped a frame when the
          * barrier missed a consumer). Without them here, a draw reading a compute-written buffer as a UBO (buf_ref
          * hands it the kept CB) had no visibility guarantee. */
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-        vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        for (int k = 0; k < 16; k++) if (wcb[k] >= 0) g_cb[wcb[k]].wserial = R.serial + 1;
         CDisp *d = &g_cdisp[g_ncdisp++];
         d->wm_off = wm_off; d->written = v->ssbo_w; memcpy(d->cb, wcb, sizeof wcb);
     }
@@ -5624,8 +5711,6 @@ static int copyback_on(void) { static int on = -1; if (on < 0) { const char *e =
  * GPU cursor-pick textures land (or not) through vk_copy_back, and a gate there left the game reading zeros
  * ("clicks seen, nothing under the cursor") with nothing in the log. */
 static int vk_copylog(void) { static int on = -1; if (on < 0) on = getenv("TOMO_COPYLOG") != NULL; return on; }
-#define EL_TEX 8
-static struct { Tex *t; VTex *vt; uint64_t serial; VkBuffer buf; VMem mem; uint64_t cap; } g_el_tx[EL_TEX];      /* t NULL: free */
 static void el_cancel(const Tex *t) { for (int i = 0; i < EL_TEX; i++) if (g_el_tx[i].t == t) g_el_tx[i].t = NULL; }
 static void el_target(Tex *t) {                    /* t is about to be drawn into */
     t->rb_landed = 0; if (t->mem) el_written((uint64_t)(uintptr_t)t->mem, t->storage);
@@ -6296,14 +6381,16 @@ static void vk_submit_async(void *arg) { SubmitJob *j = arg; j->handles = (const
 static void vk_idle(void) { if (V.alive) { cb_poll(); nvn_front_take_dead(vk_drop); } }
 static void vk_housekeeping(void *arg) { (void)arg; if (V.alive) nvn_front_take_dead(vk_drop); }
 static void vk_flush(void *arg) { (void)arg; if (V.alive) cmd_submit(NULL, NULL); }
-static void vk_finish(void *arg) { (void)arg; if (V.alive) cmd_wait_all(); }
+static void vk_finish(void *arg) { (void)arg; if (V.alive) { cmd_wait_all(); g_fenced = R.serial; cb_poll(); el_land(); } }
 static void vk_fence(void *arg) { SyncJob *j = arg; if (j->o->dead || !V.alive) return; j->o->s = (void *)(uintptr_t)(cmd_submit(NULL, NULL) + 1); }
 static void vk_sync_wait(void *arg) {
     SyncJob *j = arg;
     uint64_t want = (uint64_t)(uintptr_t)j->o->s;
     if (!want || !V.alive) { j->result = 3; return; }       /* never fenced */
     want--;
-    if (want <= R.done) { j->result = 0; el_land(); return; }
+    if (want <= R.done) { if (want > g_fenced) g_fenced = want; j->result = 0; el_land(); return; }
+    if (j->timeout && ef_wait(want)) { j->result = 1; g_ef_n++; return; }
+    g_ef_full++;
     for (int i = 0; i < NSLOT; i++) {
         Slot *s = &R.slot[i];
         if (!s->pending || s->serial != want) continue;
@@ -6312,9 +6399,10 @@ static void vk_sync_wait(void *arg) {
         if (g_tl_t0 && j->timeout) { LONG64 now = tk(); g_tl_sum[3]++; g_tl_sum[4] += now - tw0; g_tl_sum[5] += now - g_tl_t0; }
         { static int sl = -1; if (sl < 0) sl = getenv("TOMO_SYNCLOG") != NULL;      /* TEST: the p99 tail correlates with fence waits (r=0.80, 2026-12-16) but no per-wait durations were logged; report the long ones */
           if (sl) { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); double ms = (double)(tk() - tw0) * 1000.0 / (double)fq.QuadPart; if (ms > 20.0) printf("vk_sync_wait: frame %lld waited %.2f ms on serial %llu result %d\n", (long long)nvn_front_frame_next(), ms, (unsigned long long)want, (int)r); } }
-        if (r == VK_SUCCESS) { if (s->serial > R.done) R.done = s->serial; j->result = 1; cb_poll(); el_land(); } else j->result = r == VK_TIMEOUT ? 2 : 3;
+        if (r == VK_SUCCESS) { if (s->serial > R.done) R.done = s->serial; if (want > g_fenced) g_fenced = want; j->result = 1; cb_poll(); el_land(); } else j->result = r == VK_TIMEOUT ? 2 : 3;
         return;
     }
+    if (want > g_fenced) g_fenced = want;
     j->result = 0; el_land();                       /* its command buffer was reused: finished long ago */
 }
 static void vk_server_wait(void *arg) { SyncJob *j = arg; j->timeout = ~0ull; if (j->o->s) vk_sync_wait(j); j->result = j->o->s != NULL; }
@@ -6650,7 +6738,7 @@ static void prep_first_hold(LONG64 frame) {
     }
     fflush(stdout);
 }
-static void vk_present(void *arg) { vk_present2(arg, 0); }
+static void vk_present(void *arg) { vk_present2(arg, 0); ef_frame_end(); }
 #ifdef __ANDROID__
 /* The app in the background: its surface is dead. The render thread stands here, so the game's threads wait for it as for a long
  * frame; when the app is back it draws to a new surface of the window Android gave it. */
@@ -6966,9 +7054,11 @@ swap: ;
                (long long)(g_hold_n[0] + g_hold_n[1] + g_hold_n[2] + g_hold_n[3]), (double)(g_hold_tk[0] + g_hold_tk[1] + g_hold_tk[2] + g_hold_tk[3]) * k * 300.0, (double)g_hold_max * k * 300.0);
         if (g_tl_n) {
             double q = 1000.0 / (double)fq.QuadPart / (double)g_tl_n;
-            printf("nvn_vk_timeline: frames %lld..%lld, %lld frames with fighters, ms after the start of the batch replay: first submission to the GPU %.2f, last (the frame is complete on the GPU's queue) %.2f, present job begins %.2f | per frame %.2f submissions between passes (SSBU_VK_SPLIT=%d) | the game's fence waits that had to wait: %.2f per frame, %.2f ms each, ending %.2f ms after the batch start\n",
+            printf("nvn_vk_timeline: frames %lld..%lld, %lld frames with fighters, ms after the start of the batch replay: first submission to the GPU %.2f, last (the frame is complete on the GPU's queue) %.2f, present job begins %.2f | per frame %.2f submissions between passes (SSBU_VK_SPLIT=%d) | the game's fence waits that had to wait: %.2f per frame, %.2f ms each, ending %.2f ms after the batch start; %lld of %lld fence waits early, %lld reads before their fence; compute buffer table full %lld times so far\n",
                    (long long)frame - 300, (long long)frame, (long long)g_tl_n, (double)g_tl_sum[0] * q, (double)g_tl_sum[1] * q, (double)g_tl_sum[2] * q, (double)g_splits / (double)g_tl_n, g_split,
-                   (double)g_tl_sum[3] / (double)g_tl_n, g_tl_sum[3] ? (double)g_tl_sum[4] * 1000.0 / (double)fq.QuadPart / (double)g_tl_sum[3] : 0.0, g_tl_sum[3] ? (double)g_tl_sum[5] * 1000.0 / (double)fq.QuadPart / (double)g_tl_sum[3] : 0.0);
+                   (double)g_tl_sum[3] / (double)g_tl_n, g_tl_sum[3] ? (double)g_tl_sum[4] * 1000.0 / (double)fq.QuadPart / (double)g_tl_sum[3] : 0.0, g_tl_sum[3] ? (double)g_tl_sum[5] * 1000.0 / (double)fq.QuadPart / (double)g_tl_sum[3] : 0.0,
+                   (long long)g_ef_n, (long long)(g_ef_n + g_ef_full), (long long)g_ef_reads, (long long)g_cb_rooms);
+            g_ef_n = g_ef_full = g_ef_reads = 0;
             memset(g_tl_sum, 0, sizeof g_tl_sum); g_tl_n = 0; g_splits = 0;
         }
         if (g_cb_keep > 0) {

@@ -11257,7 +11257,8 @@ void nvn_front_memory_invalidate(uint64_t addr, uint64_t size) {
      * nvnMemoryPoolInvalidateMappedRange for up to 166 ms behind batch replays (the 100-227 ms hitch
      * frames). Compute ranges keep their own hint (nvn_vk_cb_hint): a range a compute buffer may hold
      * writes to still takes the job, which lands them there as before. */
-    if (g_rb == &rb_vk && !hit && nvn_vk_cb_hint(addr, size)) hit = 1;
+    int nvn_vk_result_known(uint64_t, uint64_t);
+    if (g_rb == &rb_vk && !hit && nvn_vk_cb_hint(addr, size) && !nvn_vk_result_known(addr, size)) hit = 1;      /* (a result the game reads every frame lands at its fence waits) */
     if (g_rb == &rb_vk) { void nvn_vk_inval_learn(uint64_t, uint64_t); nvn_vk_inval_learn(addr, size); }
     {   /* SSBU_VK_EARLYLAND=check: a read that needs no wait takes the old path too, and both must give the same bytes */
         int nvn_vk_el_check(uint64_t, uint64_t); void nvn_vk_el_compare(void *);
