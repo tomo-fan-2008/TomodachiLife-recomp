@@ -3436,7 +3436,7 @@ static void set_dynamic_state3(int samples) {
  * when the render thread is idle or a sync is waited for. The OpenGL path copies back before the next draw; what guest
  * memory holds once the batch is done is the same. Anything that reads guest memory through a range that only partly lies
  * in a CB forces the copy-back at once (cb_sync: submit, wait; counted). */
-typedef struct { uint64_t addr, size, cap, busy; VkBuffer buf; VMem mem; int state, dirty; uint8_t *snap; uint64_t snap_cap; int stale, age; uint64_t kserial, ww; VkBuffer stg; VMem stg_mem; uint64_t stg_cap, lserial; uint32_t wchk; uint8_t wrote, touch, mid_stg; } CB;  /* state: 0 free, 1 live in this batch, 2 pending (batch submitted), 3 kept (SSBU_VK_CBKEEP); snap: guest memory as it was when the CB was filled; stale: the buffer holds what compute wrote and guest memory does not; kserial: the submission that ended the last batch that used it */
+typedef struct { uint64_t addr, size, cap, busy; VkBuffer buf; VMem mem; int state, dirty; uint8_t *snap; uint64_t snap_cap; int stale, age; uint64_t kserial, ww; VkBuffer stg; VMem stg_mem; uint64_t stg_cap, lserial; uint32_t wchk; uint8_t wrote, touch, mid_stg; uint8_t slow; } CB;  /* state: 0 free, 1 live in this batch, 2 pending (batch submitted), 3 kept (SSBU_VK_CBKEEP); snap: guest memory as it was when the CB was filled; stale: the buffer holds what compute wrote and guest memory does not; kserial: the submission that ended the last batch that used it */
 static int g_cb_merge = -1;                        /* SSBU_VK_CBMERGE=0: the whole range is copied back as before session 5 */
 /* Round 16 (P3 section 15), SSBU_VK_CBKEEP=1 (0 = before: every buffer is filled from guest memory at its first dispatch of
  * a batch, twice, and merged back after the batch): a compute-written buffer STAYS on the GPU side between batches.
@@ -3813,10 +3813,16 @@ static int cb_guest_wrote(CB *k) {
     return nw > k->ww;
 }
 static void cb_kept_all(int cause) { for (int i = 0; i < 256 && g_cb_nkept; i++) { if (g_cb[i].state == 3) cb_kept_land(&g_cb[i], cause); else if (g_cb[i].state == 4) cb_land_force(&g_cb[i], cause); } }
+/* The GPU copy is for buffers in write-combined device memory, where a CPU read is slow. Elsewhere (no large mapped video
+ * memory: they are in cached host memory) it only cost: 220,261 of 220,369 copies were needed in the very batch that recorded
+ * them (the next dispatch fills a range over them), a submission and a wait for the GPU in each frame (2027-01-02). Those are
+ * read directly. SSBU_VK_CBASYNC=2: in-run A/B, the GPU copy for every buffer in the odd 300-frame windows, 3: always. */
+static int cb_async_on(void) { return g_cb_async != 0; }
 static void cb_kept_age(void) {                    /* at the start of a batch */
     static int lim = -1;
     if (lim < 0) lim = getenv("SSBU_VK_CBAGE") && atoi(getenv("SSBU_VK_CBAGE")) > 0 ? atoi(getenv("SSBU_VK_CBAGE")) : 2;      /* batches a kept buffer may stay without a dispatch into it */
-    if (g_cb_async < 0) g_cb_async = !(getenv("SSBU_VK_CBASYNC") && !atoi(getenv("SSBU_VK_CBASYNC")));
+    if (g_cb_async < 0) g_cb_async = getenv("SSBU_VK_CBASYNC") ? atoi(getenv("SSBU_VK_CBASYNC")) : 1;
+    const int copy_all = g_cb_async == 3 || (g_cb_async == 2 && ((nvn_front_frame_next() / 300) & 1));
     cb_landing_poll();
     for (int i = 0; i < 256 && g_cb_nkept; i++) {
         CB *c = &g_cb[i];
@@ -3826,8 +3832,8 @@ static void cb_kept_age(void) {                    /* at the start of a batch */
             cg_unguard(i);
             c->state = 0; c->dirty = 0; c->busy = c->kserial; g_ck_dropped++; g_cb_landver++;
             if (--g_cb_nkept == 0) { g_kept_lo = ~0ull; g_kept_hi = 0; }
-        } else if (g_cb_async) { g_ck_land[0]++; cb_land_start(c); }
-        else cb_kept_land(c, 0);
+        } else if (cb_async_on() && (c->slow || copy_all)) { g_ck_land[0]++; cb_land_start(c); }
+        else if (c->slow || !cb_async_on() || R.done >= c->kserial) cb_kept_land(c, 0);      /* (not finished yet: at a later batch) */
     }
 }
 static void cb_poll(void) {                        /* pending CBs whose submission has finished are copied back; never waits */
@@ -4167,6 +4173,7 @@ static CB *cb_new(uint64_t addr, uint64_t size) {
             for (uint32_t i = 0; i < D.mp.memoryTypeCount; i++)
                 if ((rq.memoryTypeBits >> i & 1) && (D.mp.memoryTypes[i].propertyFlags & dl) == dl && D.mp.memoryHeaps[D.mp.memoryTypes[i].heapIndex].size >= (2ull << 30)) { want = dl; break; }
         }
+        c->slow = !(want & VK_MEMORY_PROPERTY_HOST_CACHED_BIT);      /* (write-combined: a CPU read is slow) */
         c->mem = vmem_alloc(rq, want, want & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? 3 : 2);
         VKC(vkBindBufferMemory(V.device, c->buf, c->mem.mem, c->mem.off));
         R.cb_made++;
