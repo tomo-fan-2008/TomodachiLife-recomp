@@ -23,7 +23,7 @@ especially on Vulkan in busy scenes, which are still **nowhere near 60 fps**. Th
 | Renderer | Menus (~10 draws/frame) | Busy island (~2,000-5,000 draws/frame) | Log |
 |---|---|---|---|
 | OpenGL | ~59 fps | 50.9-56.9 fps at 2,515-3,216 draws/frame (steady-state windows from frame 3000; worst 50.9 fps at 3,149 sampled draws/frame) | `build/logs/game_20261214_151442.log` |
-| Vulkan | 120 fps | 37.4-44.4 fps at 4,122-4,430 draws/frame (19 steady windows from frame 3000, average 41.5; 2560x1440 windowed, resolution scale 1.50, vsync=mailbox, latency=normal, RTX 3070; recorded camera route, copied save; worst p99 43.29 ms, 1% lows 23.1-34.6 fps) | `build/logs/game_20270102_070737.log` |
+| Vulkan | 120 fps | 37.0-47.3 fps at 3,500-5,000 draws/frame (68 steady windows from frame 3000 in a 9-minute run, average 42.5; 2560x1440 windowed, resolution scale 1.50, vsync=mailbox, latency=normal, RTX 3070; recorded camera route, then the same view; copied save; worst p99 45.6 ms) | `build/logs/game_20270102_074822.log` |
 
 - In the 2026-12-14 paired captures, at matched draw counts OpenGL delivered roughly **1.2x** Vulkan's
   busy-scene frame rate at ~2,600-2,800 draws/frame (54.4 fps OpenGL at 2,759 draws vs 44.2 fps Vulkan at
@@ -119,7 +119,7 @@ slot (addr/size/off with matching gen and wrap count) like the arlast fast path.
   [docs/VULKAN_PERFORMANCE_PLAN.md](docs/VULKAN_PERFORMANCE_PLAN.md),
   [docs/VULKAN_PERFORMANCE_VALIDATION.md](docs/VULKAN_PERFORMANCE_VALIDATION.md).
 
-**Still open:** Vulkan performance on large/busy islands (CPU draw preparation), three-frame flicker on some
+**Still open** (Vulkan: [docs/VULKAN_OPEN_ISSUES.md](docs/VULKAN_OPEN_ISSUES.md)): Vulkan performance on large/busy islands (CPU draw preparation), three-frame flicker on some
 GPUs, and the face-paint upscaler (see [Known issues](#known-issues)).
 
 ---

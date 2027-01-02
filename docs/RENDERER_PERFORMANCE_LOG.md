@@ -822,3 +822,16 @@ draws with the 64 MB ring.
 
 **Open.** One `VK_ERROR_DEVICE_LOST` ("write to an invalid address") in an earlier version of early landing, which also landed
 buffers that draws still read. Not seen in 15 later runs; the cause is likely but not proven.
+
+### 2027-01-02 (end of the day) - smaller gains, and a soak test
+
+- Compute results read directly where the memory is cached (`SSBU_VK_CBASYNC=2`, in-run A/B):
+  24.5 against 25.3 ms a frame, 4.62 against 4.80 us a draw.
+- The renderer's two files compiled with `-O2`: 4.40 us a draw in the next run on the same route, against 4.62 (two runs).
+- Soak `game_20270102_074822.log`: committed defaults, 543 s, 23,688 frames, clean exit, 0 Vulkan call failures, video memory steady at
+  ~4.3 GB. From frame 3000: 13 windows at 3,500-4,500 draws/frame 40.4-47.3 fps (average 44.8, worst p99 39.9 ms), 55 windows above
+  4,500 draws 37.0-46.4 fps (average 42.0, worst p99 45.6 ms). Updates the README row.
+- Regression checks on this code: contact shading 0 real flickers in 1,130 frames (one flagged frame was camera movement), 0 draws on a
+  dropped texture, 0 corrupted draws with the 64 MB ring, 2,200 early results all equal to the old path's.
+
+Open issues and experiments without a gain: [VULKAN_OPEN_ISSUES.md](VULKAN_OPEN_ISSUES.md).
