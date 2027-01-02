@@ -720,3 +720,50 @@ Steady busy-island windows from that run, at or above 2,000 draws/frame:
 
 This run updates the Vulkan README row. It does not update OpenGL numbers. The 250-vs-0 split A/B
 comparison above remains directional because the replay scenes were not frame-matched.
+
+## 2027-01-02 - Vulkan black flicker: two causes found and fixed (RTX 3070)
+
+Method: temporary builds (not committed) recorded every presented frame at 320x180 and flagged solid areas that changed
+for one frame only, beside counters in the draw path. Scene: the title screen's island view, hidden window, copied save.
+
+1. **Stream ring wrap inside a draw.** A draw collects its ranges one by one, many as hits at old offsets. When a later
+   range or upload wrapped the ring, the offsets already collected were overwritten before the GPU read them. Visible as
+   large dark areas for one frame. The ranges are now collected again (draws and dispatches). `SSBU_VK_RINGREDO=0`: as before.
+2. **Finalized textures still being drawn.** The game's streaming replaces a texture while draws still name the old one.
+   Vulkan refused finalized textures at the handle look-up, and never set `last_bind`, so the retention rule of d5b8a62
+   never held: a wall, stairs or sea wall went black for one frame. `SSBU_VK_DEADTEX=0`: as before.
+
+| Check | Before | After |
+|---|---:|---:|
+| Draws submitted with overwritten ranges, 64 MB test ring (`SSBU_VK_RINGMB=64`) | 20-28 a run | 0 |
+| Draws sampling the dummy for a finalized texture | 453 | 4 (33 with the 64 MB ring) |
+| Solid one-frame changes, all fixes on | 2-6 a run | 0 in 848 island frames |
+
+The draws left name a texture whose image was already gone; none was visible. Ruled out on the way: kept ring ranges
+(`SSBU_VK_RINGKEEP=0`), submission timing (`SSBU_SYNC_SUBMIT=1`) and the bindless candidate list. Also fixed:
+`SSBU_VK_RPLAST=0` switched that cache on and `=1` off. Not tested: the three-frame shadow cycle (issues #29, #34),
+other GPUs, and the validation layer (not installed).
+
+Playtest `game_20270102_051421.log`: route `play_20261225_002306.rec`, copied save, 2560x1440, scale 1.50, mailbox; 8,217
+frames, clean exit, 0 Vulkan call failures, 236 ring wraps (223 draws collected again). **The README row is not updated:** the
+machine was about 20% busy before the run, and the replay took another path than on 2026-12-28, so this shows no
+speed-up or slow-down. Windows at or above 2,000 draws/frame:
+
+| Frames | FPS | Draws/frame | p99 | 1% low |
+|---|---:|---:|---:|---:|
+| 3300..3600 | 38.7 | 2,033 | 86.23 ms | 11.6 |
+| 3600..3900 | 36.8 | 3,591 | 44.58 ms | 22.4 |
+| 3900..4200 | 34.7 | 3,541 | 50.42 ms | 19.8 |
+| 4200..4500 | 36.8 | 3,524 | 45.83 ms | 21.8 |
+| 4500..4800 | 40.8 | 3,489 | 32.75 ms | 30.5 |
+| 4800..5100 | 41.5 | 3,461 | 32.16 ms | 31.1 |
+| 5100..5400 | 40.9 | 3,453 | 32.57 ms | 30.7 |
+| 5400..5700 | 37.4 | 3,446 | 44.90 ms | 22.3 |
+| 5700..6000 | 37.2 | 3,445 | 48.77 ms | 20.5 |
+| 6000..6300 | 36.9 | 3,446 | 49.70 ms | 20.1 |
+| 6300..6600 | 38.6 | 3,445 | 40.61 ms | 24.6 |
+| 6600..6900 | 41.6 | 3,444 | 31.80 ms | 31.4 |
+| 6900..7200 | 40.8 | 3,451 | 33.44 ms | 29.9 |
+| 7200..7500 | 37.1 | 3,502 | 42.83 ms | 23.3 |
+| 7500..7800 | 38.4 | 3,514 | 41.61 ms | 24.0 |
+| 7800..8100 | 41.4 | 3,511 | 31.65 ms | 31.6 |

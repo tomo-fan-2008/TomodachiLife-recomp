@@ -10937,7 +10937,13 @@ int nvn_front_tex_read(Tex *t, int decode, nvn_front_put_fn *put) {
     tex_release_packaged(t);
     return 1;
 }
+/* A finalized texture goes on being sampled while its Vulkan image is kept (handle_make's rule on OpenGL): the game replaces a
+ * texture (its streaming moves them every few frames) while draws still name the old one's pool entry, and the GPU reads the
+ * texels still in memory. Refused here, those draws sampled the dummy: a wall, the stairs or the sea wall black for one frame
+ * (2027-01-02). last_bind is what keeps the image (nvn_front_take_dead); nothing on Vulkan set it. SSBU_VK_DEADTEX=0: as before. */
 int nvn_front_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, Tex **t, View *v, SamplerParams *p) {
+    static int deadtex = -1;
+    if (deadtex < 0) { const char *e = getenv("SSBU_VK_DEADTEX"); deadtex = !(e && !atoi(e)); }
     uint32_t tid = (uint32_t)nh & 0xfffff, sid = (uint32_t)(nh >> 20) & 0xfff;
     int r = 0;
     *t = NULL;
@@ -10946,7 +10952,7 @@ int nvn_front_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, Tex **t, View *v
     if (tid < (uint32_t)tp->count) { *t = tp->e[tid].tex; *v = tp->e[tid].view; }
     if (sp && sid < (uint32_t)sp->count && sp->used[sid]) { *p = sp->e[sid]; r |= 2; }
     ReleaseSRWLockShared(&g_pool_lock);
-    if (*t && !(*t)->dead) r |= 1; else *t = NULL;
+    if (*t && (!(*t)->dead || (deadtex && (*t)->vk))) { r |= 1; if (deadtex) (*t)->last_bind = g_st.frames; } else *t = NULL;
     return r;
 }
 long long nvn_front_frame_next(void) { return (long long)g_st.frames + 1; }
@@ -11068,10 +11074,11 @@ void nvn_front_take_dead(void (*drop)(int kind, void *host)) {
          * backend object for a while (as in gl_housekeeping): the game goes on drawing through that
          * entry for up to a second (the GPU reads the descriptor and the texels still in memory)
          * before it registers the moved texture there; freeing it at once left those draws sampling
-         * the black dummy (objects going dark / blank for a frame). */
+         * the black dummy (objects going dark / blank for a frame). Also for two frames after it was
+         * finalized when nothing drew it lately: the batch that names it may still be queued. */
         if (g_dead[i].kind == K_TEX) {
             Tex *dt = g_dead[i].p;
-            if (dt->pool_refs > 0 && dt->last_bind >= g_st.frames - 2 && g_st.frames - dt->dead_frame < 300) { g_dead[kept++] = g_dead[i]; continue; }
+            if (dt->pool_refs > 0 && (dt->last_bind >= g_st.frames - 2 || dt->dead_frame >= g_st.frames - 2) && g_st.frames - dt->dead_frame < 300) { g_dead[kept++] = g_dead[i]; continue; }
         }
         drop(g_dead[i].kind, g_dead[i].p);
         if (g_dead[i].kind == K_TEX) tex_release_packaged(g_dead[i].p);

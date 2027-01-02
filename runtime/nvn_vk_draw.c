@@ -513,6 +513,13 @@ static void cmd_wait_all(void) { cmd_submit(NULL, NULL); for (int i = 0; i < NSL
 /* ---------------------------------------------------------------- stream ring */
 #define RING_ALIGN 256
 static void cb_ring_wrap(void);
+/* A draw (or dispatch) collects its ranges one by one, and many are hits: offsets of bytes copied long ago, anywhere in the
+ * ring. When a later range (or a texture upload in pass_begin) wraps the ring, the offsets collected before it are dead: the
+ * copies after the wrap overwrite those bytes before the GPU reads them, and the object is drawn black or exploded for one
+ * frame (2027-01-02). The ranges are then collected again. SSBU_VK_RINGREDO=0: as before (A/B). */
+static LONG64 g_ring_redo;                         /* draws and dispatches whose ranges were collected again */
+static int ring_redo_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_RINGREDO"); on = !(e && !atoi(e)); } return on; }
+static struct { uint64_t addr, size, align; struct BufRef_ *out; } g_draw_ib;      /* the index range of the draw being prepared (out NULL: none) */
 static uint64_t ring_raw(const void *p, uint64_t n) {
     R.ring_pos = (R.ring_pos + RING_ALIGN - 1) & ~(uint64_t)(RING_ALIGN - 1);
     if (n > R.ring_size / 4) vkd_fail("a range of %llu bytes does not fit the stream ring (%llu MB)", (unsigned long long)n, (unsigned long long)(R.ring_size >> 20));
@@ -632,7 +639,7 @@ static LONG64 g_rp_total;   /* DRAWPROF: ring_put whole (probe + look-ups + copi
 static uint64_t g_rp_last_addr[8], g_rp_last_size[8], g_rp_last_off[8];
 static uint32_t g_rp_last_slot[8];
 static int g_rp_last_n;
-static int rp_last_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_RPLAST"); on = e ? !atoi(e) : 1; } return on; }
+static int rp_last_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_RPLAST"); on = e ? atoi(e) != 0 : 1; } return on; }
 static void rp_last_add(uint64_t addr, uint64_t size, uint64_t off, uint32_t slot) {
     if (!rp_last_on()) return;
     int i = g_rp_last_n++ & 7;
@@ -1634,7 +1641,7 @@ static VTex *vt_get2(Tex *t, int sync) {
     vt_check(vt);
     if (made) alias_inherit_vk(t);
     if (vt->decode == 3 && vt->is3d) vt->decode = 1;      /* astc_decode_vk.comp is 2D: a 3D ASTC texture keeps the software decoder */
-    if (sync && nvn_front_tex_changed(t)) {
+    if (sync && !t->dead && nvn_front_tex_changed(t)) {      /* (finalized: its memory may hold something else now; the image keeps the texels) */
         if (!tu0) tu0 = tk();
         LONG64 read0 = td ? tk() : 0;
         g_put_vt = vt;
@@ -3187,7 +3194,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
                    t ? "texture" : "none", t ? t->b.width : 0, t ? t->b.height : 0, t ? t->b.format : 0, t ? t->b.target : 0, t && t->dead ? " DEAD" : "", t ? t->rt_tick : 0, t ? (void *)t->alias_from : NULL);
     }
     if (r & 1) {
-        if (t->alias_from) alias_refresh_vk(t, 0);
+        if (t->alias_from && !t->dead) alias_refresh_vk(t, 0);
         LONG64 _mt = g_dprof > 0 ? tk() : 0;
         VTex *vt = vt_get(t);
         if (g_dprof > 0) g_res_vtget_t += tk() - _mt;
@@ -4094,7 +4101,7 @@ static CB *cb_new(uint64_t addr, uint64_t size) {
     g_cb_live++;
     return c;
 }
-typedef struct { uint64_t off, size; int zero; VkBuffer buf; } BufRef;
+typedef struct BufRef_ { uint64_t off, size; int zero; VkBuffer buf; } BufRef;
 /* V 2026-10-21, SSBU_VK_CBASM (default 1; 0 = as before: the buffers land first): a range a draw or dispatch reads that
  * overlaps compute buffers (live in this batch, or kept) without lying inside one, or lies inside one at an offset its
  * descriptor cannot take, is put together ON THE GPU: guest memory is streamed into a fresh ring slot as for any range,
@@ -4415,6 +4422,7 @@ static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uin
     uint64_t wm_off = 0;
     for (int attempt = 0; ; attempt++) {           /* a copy-back in here (cb_sync) frees the CBs chosen before it: everything is then chosen again */
         uint32_t epoch = g_cb_epoch;
+        const LONG64 wraps0 = R.ring_wraps;
         nbuf = 0;
         memset(wcb, 0xff, sizeof wcb);
         for (unsigned n = 0; n < 18; n++) {
@@ -4439,7 +4447,9 @@ static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uin
             b->buf = c->buf; b->off = r.addr - c->addr; b->size = r.size; wcb[k] = (int16_t)(c - g_cb);
         }
         if (v->ssbo_w) { static const uint32_t zero[4]; wm_off = ring_raw(zero, 16); }
-        if (epoch == g_cb_epoch) break;
+        const int wrapped = R.ring_wraps != wraps0 && ring_redo_on();
+        if (epoch == g_cb_epoch && (!wrapped || attempt == 3)) break;
+        if (wrapped) g_ring_redo++;
         if (attempt == 3) vkd_fail("compute program #%d: its buffers cannot be bound without a copy-back in between", p->serial);
     }
     nvn_front_ccmp_dispatch(R.ubo[5], R.ssbo[5], v->ssbo_w, st->code, st->code_len, gx, gy, gz);      /* SSBU_COMPUTE_CMP */
@@ -4832,8 +4842,13 @@ static int draw_prepare(unsigned prim) {
     /* 2. buffers: every range the draw reads, into the ring (may wrap the ring = submit) */
     static BufRef bufs[80];
     static uint32_t bufs_bind[80];   /* the set-0 binding of bufs[i], recorded where the entry is made (SSBU_VK_BSET0FAST, below) */
-    int nbuf = 0;
+    int nbuf, redo = 0;
     uint64_t sal = V.props.limits.minStorageBufferOffsetAlignment ? V.props.limits.minStorageBufferOffsetAlignment : 1;
+    LONG64 wraps0;
+collect:                                           /* again when the ring wrapped before the draw was complete (g_ring_redo) */
+    wraps0 = R.ring_wraps;
+    nbuf = 0;
+    if (g_draw_ib.out) buf_ref(g_draw_ib.addr, g_draw_ib.size, g_draw_ib.align, g_draw_ib.out);
     DPP_BEG();
     for (int s = 0; s < (fs ? 2 : 1); s++) {
         VStage *v = s ? fs : vs;
@@ -4886,12 +4901,13 @@ static int draw_prepare(unsigned prim) {
     }
     DPP_ADD(DPP_VBUF);
     if (nvn_front_draw_tag()) { memcpy(g_dt_voff, voff, sizeof g_dt_voff); memcpy(g_dt_vb, vbufs, sizeof g_dt_vb); }      /* round 17, test (SSBU_DRAWTAG) */
-    R.cb_draws += from_cb;
     DPROF(2);
     /* 3. pass and pipeline */
     DPP_BEG();
     if (!pass_begin()) return 0;
     DPP_ADD(DPP_PASS_BEGIN);
+    if (R.ring_wraps != wraps0 && ring_redo_on() && redo++ < 3) { g_ring_redo++; goto collect; }
+    R.cb_draws += from_cb;
     PKey k;
     memset(&k, 0, sizeof k);
     k.vs = vs->id; k.fs = fs ? fs->id : 0; k.topo_class = tclass[prim]; k.logic = R.logic; k.sshade = fs ? (uint8_t)R.prog[1]->sample_shading : 0;
@@ -5973,9 +5989,9 @@ static void exec(const Cmd *m, int depth) {
         int count = (int)a[2];
         if (count <= 0 || !a[3]) { int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), 0, m, 0, NULL); R.frame_skipped++; nvn_front_count(1, 1); break; }
         if (t == 0 && !D.has_iu8) { nvn_vk_missing("8-bit indices on a GPU without VK_EXT_index_type_uint8"); break; }
-        BufRef ib;
-        buf_ref(a[3], (uint64_t)count << t, (uint64_t)1 << t, &ib);    /* before the draw is prepared: a ring wrap submits */
-        { LONG64 t0 = tk(); int ok = draw_prepare((unsigned)a[0]); g_tm[8] += tk() - t0; { int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), ok, m, 1, &ib); } if (!ok) { R.frame_skipped++; nvn_front_count(1, 1); break; } }
+        BufRef ib = {0};
+        g_draw_ib.addr = a[3]; g_draw_ib.size = (uint64_t)count << t; g_draw_ib.align = (uint64_t)1 << t; g_draw_ib.out = &ib;      /* collected with the draw's other ranges (draw_prepare) */
+        { LONG64 t0 = tk(); int ok = draw_prepare((unsigned)a[0]); g_draw_ib.out = NULL; g_tm[8] += tk() - t0; { int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), ok, m, 1, &ib); } if (!ok) { R.frame_skipped++; nvn_front_count(1, 1); break; } }
         bind_index_buffer(ib.buf, ib.off, t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         if (D.has_ckpt) ckpt_mark(1, (unsigned)a[0], (uint32_t)count, (uint32_t)a[6], 0, (int32_t)a[4], t);
         vkCmdDrawIndexed(R.cmd, (uint32_t)count, (uint32_t)a[6], 0, (int32_t)a[4], (uint32_t)a[5]);
@@ -6813,9 +6829,9 @@ swap: ;
         memcpy(last, g_tm, sizeof last); last_sets = R.sets; last_flush = R.flushes; last_reused = R.sets_reused; last_disp = R.dispatches;
     }
     if (frame % 600 == 0)
-        printf("nvn_vk: totals at frame %lld: %lld images made (%lld live, %lld views), %lld uploads (%lld MB), %lld shader modules, %lld pipelines, %lld descriptor sets, %lld command buffers, %lld ring wraps, %lld feedback passes, %lld MB device memory\n",
+        printf("nvn_vk: totals at frame %lld: %lld images made (%lld live, %lld views), %lld uploads (%lld MB), %lld shader modules, %lld pipelines, %lld descriptor sets, %lld command buffers, %lld ring wraps (%lld draws collected again), %lld feedback passes, %lld MB device memory\n",
                (long long)frame, (long long)R.images, (long long)R.images_live, (long long)R.views, (long long)R.uploads, (long long)(R.upload_bytes >> 20), (long long)R.modules, (long long)R.pipelines, (long long)R.sets,
-               (long long)R.flushes, (long long)R.ring_wraps, (long long)R.feedback, (long long)(g_mem_total >> 20));
+               (long long)R.flushes, (long long)R.ring_wraps, (long long)g_ring_redo, (long long)R.feedback, (long long)(g_mem_total >> 20));
     if (frame % 600 == 0) printf("nvn_vk: image pool at frame %lld: %lld taken over the same memory, %lld from other memory, %d waiting\n", (long long)frame, (long long)g_vpool_same, (long long)g_vpool_other, g_vpool_n);
     if (frame % 600 == 0 && R.dispatches) {
         LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
@@ -7014,6 +7030,9 @@ static void vkd_init(void) {
         VKC(vkCreateFence(V.device, &fi, NULL, &R.slot[i].fence));
     }
     R.ring_size = 256ull << 20;
+    {   const char *e = getenv("SSBU_VK_RINGMB");      /* TEST: a smaller ring (64..256 MB) wraps more often */
+        int mb = e ? atoi(e) : 0;
+        if (mb >= 64 && mb < 256) R.ring_size = (uint64_t)mb << 20; }
     R.ring = vbuf_new(R.ring_size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &R.ring_mem);      /* TRANSFER_DST: cb_assemble */
     R.zero = vbuf_new(65536 + 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &R.zero_mem);
     memset(R.zero_mem.map, 0, 65536 + 64);
