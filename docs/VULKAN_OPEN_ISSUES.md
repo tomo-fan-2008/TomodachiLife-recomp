@@ -11,6 +11,7 @@ tested on one PC only (RTX 3070, i9-9900KF, 2560x1440, resolution scale 1.50).
 | Walls, stairs, sea wall black for a frame | Replaced textures dropped while still drawn | 453 such draws a run to 0 |
 | Contact shadows flickering beside buildings | No barrier between passes into the same target | 16 of 50 frames to 0 of 81, one run |
 | Crash with `SSBU_VK_CHECKPOINTS=1` | Array overflow in the diagnostics | Found by a crash; the option runs clean since |
+| Rare crash during start-up (04:35), in text layout | Two game threads shared a font engine; one changed the font while the other used it | Same crash, same place, forced twice by widening the gap; 0 overlaps in 3 runs with the lock |
 | Busy island at ~33 fps | Replay and GPU ran one after the other | ~42 fps at 4,500+ draws/frame |
 
 Soak: 9 minutes, 23,688 frames, clean exit, 0 Vulkan call failures, video memory steady at about 4.3 GB.
@@ -21,9 +22,9 @@ Soak: 9 minutes, 23,688 frames, clean exit, 0 Vulkan call failures, video memory
    limit: ~20 ms a frame, ~4.5 us a draw, with no single hot spot left. The GPU needs ~11 ms.
 2. **One lost device**, in a version of early landing that was never committed. Not seen since (about 20 runs and the soak); the
    likely cause was removed, not proven.
-3. **Startup crash of 2027-01-02 04:35** in the game's text layout (Scene Prepare Thread). Seen once, never reproduced, cause unknown.
-4. **Three-frame shadow cycle** (issues #29, #34): never reproduced here. Worth a retry by the reporters with these fixes.
-5. **Not tested:** AMD, Intel, Linux, Android, and the Khronos validation layer (not installed here).
+3. **Three-frame shadow cycle** (issues #29, #34): never reproduced here. Worth a retry by the reporters with these fixes.
+4. **Not tested:** AMD, Intel, Linux, Android, and the Khronos validation layer (not installed here). The font
+   fix covers the current game update only; version 1.0.0 has the same code at addresses not looked up yet.
 
 ## Tried without a gain (not kept)
 

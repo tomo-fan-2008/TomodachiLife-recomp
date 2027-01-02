@@ -2021,9 +2021,36 @@ void tomo_pick_stats(double *avg, double *mx, double *raw) { *avg = g_pick_n ? g
  * the upscaler. 16 of its compute programs stay untranslated (docs/DEVELOPMENT.md: run, they tore the strokes), so here every try failed: 20 seconds
  * and more of a frozen window each time, a minute on a slower PC (issue #43). Now the first try fails at once; the game's way without the upscaler
  * is what players have always had. */
+/* The game keeps one font engine per console core and picks it by the core number: select a font in it, then ask it for a
+ * character. Prepare Thread, Scene Prepare Thread and the first job pool thread all belong to core 0 and share one; on the
+ * console they do not run at the same time there. Here they do (Windows divides time between threads of one processor too, so
+ * also with TOMO_CC_RELAX=0): the glyph job changed the font between another thread's two steps, the character was "not in the
+ * font", nor was the fallback character, and the text layout read the glyph it did not get: a rare crash at start-up (reading
+ * 0x4c in 0x710105d8d0, 2027-01-02; every time once the gap between the steps is widened). So: the functions that select and
+ * then use an engine run one at a time. They take no lock of the game's and wait for no thread. The cache's tree of glyphs is
+ * searched and grown by the same threads without a lock as well: its own one, held for the search alone.
+ * v262144's addresses (the version the crash was seen on). TOMO_FONT_LOCK=0: off. */
+static CRITICAL_SECTION g_font_lock;
+static SRWLOCK g_glyph_lock = SRWLOCK_INIT;
+static ImportFn g_font_orig[4], g_glyph_orig[3];
+static void font_hook(Ctx *c, void *orig) { EnterCriticalSection(&g_font_lock); (*(ImportFn *)orig)(c); LeaveCriticalSection(&g_font_lock); }
+static void glyph_find_hook(Ctx *c, void *orig) { AcquireSRWLockShared(&g_glyph_lock); (*(ImportFn *)orig)(c); ReleaseSRWLockShared(&g_glyph_lock); }
+static void glyph_change_hook(Ctx *c, void *orig) { AcquireSRWLockExclusive(&g_glyph_lock); (*(ImportFn *)orig)(c); ReleaseSRWLockExclusive(&g_glyph_lock); }
+static void font_lock_install(void) {
+    static const uint64_t font[4] = {0x710105e680ull, 0x710105ed1cull, 0x710105ef3cull, 0x7100815b50ull};      /* the font that has a character; its size; kerning; the glyph job */
+    static const uint64_t glyph[3] = {0x710105f490ull, 0x710105f4dcull, 0x710105f720ull};                       /* search, insert, remove */
+    const char *e = getenv("TOMO_FONT_LOCK");
+    if (g_main.text_size != 0x256d250 || (e && e[0] == '0')) return;
+    InitializeCriticalSection(&g_font_lock);
+    int ok = 1;
+    for (int i = 0; i < 4; i++) ok &= hook_install(font[i], font_hook, &g_font_orig[i], &g_font_orig[i]) != 0;
+    for (int i = 0; i < 3; i++) ok &= hook_install(glyph[i], i ? glyph_change_hook : glyph_find_hook, &g_glyph_orig[i], &g_glyph_orig[i]) != 0;
+    if (!ok) printf("tomo: the font locks are not all installed (a rare crash at start-up)%c", 10);
+}
 static ImportFn g_upscale_try;
 static void upscale_try_hook(Ctx *c, void *user) { (void)user; void nvn_wide_editor_169_hold_ms(int ms); nvn_wide_editor_169_hold_ms(2000); RET(1); }
 static void rate_install(void) {
+    font_lock_install();
     if (!tomo_hook(0x710028b2b8ull, rate_pick_hook, &g_rate_pick)) printf("display: the frame-rate pick hook is not installed (the game judges its frame time with the refresh wait in it)%c", 10);
     if (!tomo_hook(0x7100ab7090ull, upscale_try_hook, &g_upscale_try)) printf("tomo: the face paint upscaler hook is not installed (opening the canvas takes a long time)%c", 10);
 }
