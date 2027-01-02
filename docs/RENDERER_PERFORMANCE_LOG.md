@@ -835,3 +835,37 @@ buffers that draws still read. Not seen in 15 later runs; the cause is likely bu
   dropped texture, 0 corrupted draws with the 64 MB ring, 2,200 early results all equal to the old path's.
 
 Open issues and experiments without a gain: [VULKAN_OPEN_ISSUES.md](VULKAN_OPEN_ISSUES.md).
+
+### 2027-01-02 (second session) - one frame in flight, and a driver thread
+
+**How it was measured.** The display clock turns a frame into 16.7 or 33.3 ms, and the game's own controller picks 30 fps when its last
+frame took over ~16 ms, so average fps hid most changes. Comparisons below: a held busy view, no pacing (`TOMO_INTERVAL=0`), each
+option on and off in turns of 300 frames within one run. Runs differ by more than most of these effects.
+
+| Change | Off | On | Kept |
+|---|---:|---:|---|
+| One frame in flight and the driver thread (21 windows, ~5,100 draws) | 28.3 ms, 4.59 us/draw | 25.5 ms, 3.73 us/draw | yes |
+| Submission copies from a list's own table | 3.3 ms a batch | 1.55 ms | yes (two runs) |
+| Look-ahead beside the replay, write scan in pieces, no wait for the submission copies, one cut in the first pass (together, 22 windows) | 24.4 ms | 24.7 ms | no |
+| Write scan in pieces alone | 25.1 ms | 26.4 ms | no |
+| Cutting passes every 200 draws | 24.7 ms | 26.4 ms | no |
+| A physical core each for the render and driver threads (20 windows) | 24.4 ms | 24.3 ms | no |
+
+**Why the first one.** The game's fence wait covered the whole GPU frame, and once a frame a game thread read the shadow fit of the
+batch just submitted and stood behind the replay and the GPU, 7-20 ms, with the next frame's work behind it. The game checks a frame
+number in that result and takes the older one if the newest is missing, so it never needed to wait.
+
+**What a frame is now** (1,300 frames, ~4,750 draws): the game's next frame is ready after ~17-19 ms, the replay takes ~17-19 ms beside
+it, the GPU 12-14 ms; then ~3 ms until the next replay starts. The game's time is spread over 2,600 of its functions.
+
+**Playtest** `game_20270102_110955.log` (defaults, route `play_20261225_002306.rec`, copied save, 2560x1440, scale 1.50, mailbox; CPU
+6-15% and GPU ~25% at idle clocks before, remote desktop and other programs open; 12,263 frames, clean exit, 0 Vulkan call failures):
+30 windows from frame 3000, 39.4-48.5 fps, average 44.5 at 5,023 draws/frame, worst p99 41.3 ms. At like draw counts the soak of the
+morning gave 43.5 fps at ~4,750 draws (now 48.1) and 38.9 at ~5,070 (now ~42.6 at 5,040-5,370). Updates the README row.
+
+**Regression checks:** beside a house 0 of 5,448 still frames flicker; wishing fountain 0 flagged in three runs, one of them with the
+64 MB ring; 2,200 early results equal to the old path's; the checkpoint diagnostics run; 0 Vulkan call failures throughout. A short
+run each with the driver thread and early fence on and off starts and exits cleanly. Soak on this code (hidden window, 545 s on the same
+route): 22,268 frames, clean exit, 0 Vulkan call failures, the compute buffer table never full. Every 600th frame of the hidden runs takes ~390 ms: the
+statistics lines written through the test shell's redirected output (before these changes too); the longest present of the visible playtest
+was 25 ms.
