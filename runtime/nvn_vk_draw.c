@@ -2827,7 +2827,7 @@ static int g_ndtex;
  *     reached the top and the bottom of the pipe, which names what the GPU was executing.
  * With the markers off the draw path does nothing more than before (every addition here is behind D.has_ckpt). */
 typedef struct { uint16_t fmt, w, h, d; uint8_t lv, target, dim, unit, stage, dummy; } DTexInfo;      /* what a draw sampled: one entry per entry of g_dtex */
-static DTexInfo g_dtex_info[140];
+static DTexInfo g_dtex_info[sizeof g_dtex / sizeof g_dtex[0]];      /* one per entry: 140 overflowed with TEX.B arrays (128 slots each), markers on */
 typedef struct { LONG64 frame; uint32_t seq; uint8_t kind, prim, itype, ntex; int prog; uint32_t vs, fs; uint64_t vs_hb, fs_hb; uint32_t count, inst, first; int32_t base; uint64_t serial; const char *what; uint64_t obj; DTexInfo tex[12]; } DrawRec;
 #define DREC_N 16384
 static DrawRec g_drec[DREC_N];                     /* 256 bytes a record, a ring (zero-filled: only the pages written take memory) */
